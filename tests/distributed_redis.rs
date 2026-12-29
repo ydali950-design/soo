@@ -208,13 +208,45 @@ async fn idle_sessions_renew_and_expired_sessions_recover_with_same_identity() {
     let first_node = coordinator(&ns);
     let second_node = coordinator(&ns);
     let first = first_node.acquire(1, source(1), 1, 1, 0.0).await.unwrap();
+    assert!(
+        !first.is_degraded(),
+        "idle renewal test requires a healthy initial admission"
+    );
     sleep(lease_ttl() + Duration::from_millis(1200)).await;
-    assert!(matches!(
-        second_node.acquire(1, source(2), 1, 1, 0.0).await,
-        Err(LimitError::IpLimit)
-    ));
     let mut redis = redis_connection().await;
     let leases = format!("soo:{{{ns}:u:1}}:leases");
+    let outcome = second_node.acquire(1, source(2), 1, 1, 0.0).await;
+    if first.is_degraded() || !matches!(outcome, Err(LimitError::IpLimit)) {
+        // Failure evidence contains only counters and relative timing, never
+        // session identities, addresses or connection credentials.
+        let snapshot: (i64, i64, i64) = Script::new(
+            "local t=redis.call('TIME'); local n=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000); \
+             local s=redis.call('ZRANGE',KEYS[1],0,0,'WITHSCORES'); \
+             return {redis.call('ZCARD',KEYS[1]),redis.call('PTTL',KEYS[1]),tonumber(s[2] or n)-n}")
+            .key(&leases).invoke_async(&mut redis).await.unwrap();
+        let result = match outcome {
+            Ok(lease) => {
+                if lease.is_degraded() {
+                    "accepted_local"
+                } else {
+                    "accepted_shared"
+                }
+            }
+            Err(error) => match error {
+                LimitError::IpLimit => "ip_limit",
+                LimitError::ConnectionLimit => "connection_limit",
+                _ => "other_error",
+            },
+        };
+        panic!(
+            "idle quota mismatch: first_degraded={} second_degraded={} result={result} count={} key_ttl_ms={} earliest_lease_remaining_ms={}",
+            first.is_degraded(),
+            second_node.is_degraded(),
+            snapshot.0,
+            snapshot.1,
+            snapshot.2
+        );
+    }
     let ids: Vec<String> = redis.zrange(&leases, 0, -1).await.unwrap();
     assert_eq!(ids.len(), 1);
     let _: usize = redis.zadd(&leases, &ids[0], 0).await.unwrap();
@@ -650,11 +682,12 @@ async fn configured_deadline_applies_to_library_response_timeout() {
         }
     });
     let url = format!("redis://127.0.0.1:{port}/");
+    let configured_timeout = request_timeout().max(Duration::from_secs(3));
     let node = Coordinator::new(
         &url,
         namespace(),
-        Duration::from_secs(12),
-        Duration::from_secs(3),
+        configured_timeout * 4,
+        configured_timeout,
     )
     .unwrap();
     let lease = node.acquire(1, source(1), 1, 1, 0.0).await.unwrap();
