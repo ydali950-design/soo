@@ -181,7 +181,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             ))?;
             let (padding, mask) = self.crypto.lengths();
             let size = usize::from(u16::from_be_bytes(self.length) ^ mask);
-            if size < padding + TAG {
+            if size < padding + TAG || size > MAX_WIRE {
                 return Poll::Ready(Err(invalid()));
             }
             self.padding = padding;
@@ -436,12 +436,14 @@ mod tests {
                     Direction::new(cipher, &[3; 16], &[4; 16], true, padding).unwrap(),
                 );
                 assert!(PacketWriter::write_packet(&mut writer, &[]).await.is_err());
-                assert!(
-                    PacketWriter::write_packet(&mut writer, &vec![0; 65536])
-                        .await
-                        .is_err()
-                );
                 let max = writer.crypto.max_payload();
+                for size in [max + 1, 60000, 65536] {
+                    assert!(
+                        PacketWriter::write_packet(&mut writer, &vec![0; size])
+                            .await
+                            .is_err()
+                    );
+                }
                 for size in [12000, max, 1] {
                     let payload: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
                     PacketWriter::write_packet(&mut writer, &payload)
@@ -462,6 +464,68 @@ mod tests {
                         .unwrap()
                         .is_none()
                 );
+            }
+        }
+    }
+    #[tokio::test]
+    async fn maximum_wire_frame_is_accepted_with_each_length_mode() {
+        for cipher in [Cipher::Aes, Cipher::ChaCha] {
+            for (mask, padded) in [(false, false), (true, false), (true, true)] {
+                let mut encoder = Direction::new(cipher, &[3; 16], &[4; 16], mask, padded).unwrap();
+                let (padding, length_mask) = encoder.lengths();
+                let payload = vec![42; MAX_WIRE - TAG - padding];
+                let mut body = payload.clone();
+                let nonce = encoder.nonce().unwrap();
+                encoder
+                    .key
+                    .seal_in_place_append_tag(nonce, Aad::empty(), &mut body)
+                    .unwrap();
+                body.resize(MAX_WIRE, 0);
+                let (mut client, server) = tokio::io::duplex(MAX_WIRE + 2);
+                client
+                    .write_all(&((MAX_WIRE as u16) ^ length_mask).to_be_bytes())
+                    .await
+                    .unwrap();
+                client.write_all(&body).await.unwrap();
+                let mut reader = Reader::new(
+                    server,
+                    Direction::new(cipher, &[3; 16], &[4; 16], mask, padded).unwrap(),
+                );
+                assert_eq!(
+                    PacketReader::read_packet(&mut reader).await.unwrap(),
+                    Some(payload)
+                );
+            }
+        }
+    }
+    #[tokio::test]
+    async fn oversized_wire_length_is_rejected_before_waiting_for_body() {
+        for cipher in [Cipher::Aes, Cipher::ChaCha] {
+            for (mask, padded) in [(false, false), (true, false), (true, true)] {
+                for size in [MAX_WIRE + 1, 60000, usize::from(u16::MAX)] {
+                    let mut encoder =
+                        Direction::new(cipher, &[3; 16], &[4; 16], mask, padded).unwrap();
+                    let (_, length_mask) = encoder.lengths();
+                    let (mut client, server) = tokio::io::duplex(2);
+                    client
+                        .write_all(&((size as u16) ^ length_mask).to_be_bytes())
+                        .await
+                        .unwrap();
+                    let mut reader = Reader::new(
+                        server,
+                        Direction::new(cipher, &[3; 16], &[4; 16], mask, padded).unwrap(),
+                    );
+                    let result = tokio::time::timeout(
+                        std::time::Duration::from_millis(100),
+                        PacketReader::read_packet(&mut reader),
+                    )
+                    .await
+                    .expect("oversized frame must fail without receiving its body");
+                    assert!(result.is_err());
+                    assert!(reader.body.is_empty());
+                    assert!(reader.failed);
+                    drop(client);
+                }
             }
         }
     }
