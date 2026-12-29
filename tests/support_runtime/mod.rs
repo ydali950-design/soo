@@ -199,8 +199,18 @@ pub struct Process {
     events: Arc<Events>,
 }
 impl Process {
-    async fn start(config: &Path) -> Self {
+    async fn start(config: &Path, log_path: Option<&Path>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut log = log_path.map(|path| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap()
+        });
+        let stderr = log.as_ref().map_or_else(Stdio::inherit, |file| {
+            Stdio::from(file.try_clone().unwrap())
+        });
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "runtime_daemon_process_helper", "--nocapture"])
             .env("SOO_RUNTIME_CONFIG", config)
@@ -211,7 +221,7 @@ impl Process {
             .env("SOO_RUNTIME_KEY", KEY)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(stderr)
             .kill_on_drop(true)
             .spawn()
             .unwrap();
@@ -220,6 +230,11 @@ impl Process {
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
         let reader = tokio::spawn(async move {
             while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(file) = &mut log {
+                    use std::io::Write;
+                    writeln!(file, "{line}").unwrap();
+                    file.flush().unwrap();
+                }
                 captured.lines.lock().unwrap().push(line);
                 captured.changed.notify_waiters();
             }
@@ -278,16 +293,20 @@ pub struct Fixture {
     case: Case,
     binary: PathBuf,
     fingerprint: String,
+    log_directory: Option<PathBuf>,
     pub panel: Panel,
 }
 impl Fixture {
     pub async fn new(case: Case, binary: &Path) -> Self {
-        Self::with_proxy(case, binary, false).await
+        Self::with_proxy(case, binary, false, 120).await
     }
     pub async fn new_ssr_proxy(binary: &Path) -> Self {
-        Self::with_proxy(Case::Ssr, binary, true).await
+        Self::with_proxy(Case::Ssr, binary, true, 120).await
     }
-    async fn with_proxy(case: Case, binary: &Path, required_proxy: bool) -> Self {
+    pub async fn new_sustained(case: Case, binary: &Path) -> Self {
+        Self::with_proxy(case, binary, false, 5).await
+    }
+    async fn with_proxy(case: Case, binary: &Path, required_proxy: bool, report_secs: u64) -> Self {
         let files = tempfile::tempdir().unwrap();
         let panel = Panel::new(case).await;
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -318,7 +337,7 @@ key_env='SOO_RUNTIME_KEY'
 node_id=42
 request_timeout_secs=5
 sync_secs=60
-report_secs=120
+report_secs={report_secs}
 stale_secs=180
 allow_http_loopback=true
 [server]
@@ -351,11 +370,20 @@ database='traffic.sqlite3'
             case,
             binary: binary.to_owned(),
             fingerprint,
+            log_directory: None,
             panel,
         }
     }
     pub async fn start(&self) -> Process {
-        Process::start(&self.config_path).await
+        let log = self
+            .log_directory
+            .as_ref()
+            .map(|dir| dir.join("daemon.log"));
+        Process::start(&self.config_path, log.as_deref()).await
+    }
+    pub fn capture_logs(&mut self, directory: &Path) {
+        std::fs::create_dir_all(directory).unwrap();
+        self.log_directory = Some(directory.to_owned());
     }
     pub fn address(&self) -> SocketAddr {
         self.config.server.listen
@@ -377,7 +405,13 @@ database='traffic.sqlite3'
         let path = dir.join("mihomo.yaml");
         std::fs::write(&path,format!("mixed-port: {}\nallow-lan: false\nbind-address: 127.0.0.1\nmode: rule\nlog-level: warning\nipv6: false\nproxies:\n{}rules:\n  - MATCH,soo-runtime\n",address.port(),self.case.proxy(proxy_port,&self.fingerprint))).unwrap();
         drop(reservation);
-        let log = std::fs::File::create(dir.join("client.log")).unwrap();
+        let log = std::fs::File::create(
+            self.log_directory
+                .as_ref()
+                .unwrap_or(&dir)
+                .join("client.log"),
+        )
+        .unwrap();
         let mut child = Command::new(&self.binary)
             .arg("-d")
             .arg(dir)
@@ -634,6 +668,134 @@ pub async fn udp_echo(mixed: SocketAddr) -> u64 {
     drop(control);
     backend.await.unwrap();
     total
+}
+
+pub struct SustainedSample {
+    pub bytes_each_direction: u64,
+    pub evidence: Value,
+}
+
+/// An explicitly bounded TCP load sample. Rotate every 8 MiB so every VMess
+/// connection stays well below its 16-bit frame sequence limit.
+pub async fn sustained_load(
+    mixed: SocketAddr,
+    concurrency: usize,
+    duration: Duration,
+) -> SustainedSample {
+    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = echo.local_addr().unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let stopped = stop.clone();
+    let backend = tokio::spawn(async move {
+        let mut jobs = JoinSet::new();
+        let mut completed = 0u64;
+        let mut bytes = 0u64;
+        loop {
+            tokio::select! {
+                biased;
+                _=stopped.cancelled()=>break,
+                done=jobs.join_next(),if !jobs.is_empty()=>{
+                    bytes+=done.unwrap().unwrap(); completed+=1;
+                },
+                accepted=echo.accept()=>{
+                    let(mut stream,_)=accepted.unwrap();
+                    stream.set_nodelay(true).unwrap();
+                    jobs.spawn(async move{
+                        let(mut read,mut write)=stream.split();
+                        tokio::io::copy(&mut read,&mut write).await.unwrap()
+                    });
+                },
+            }
+        }
+        while let Some(done) = jobs.join_next().await {
+            bytes += done.unwrap();
+            completed += 1;
+        }
+        (completed, bytes)
+    });
+    struct Abort(tokio::task::AbortHandle);
+    impl Drop for Abort {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _guard = Abort(backend.abort_handle());
+    let payload = Arc::new(
+        (0..BYTES_PER_CONNECTION)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let mut clients = Vec::new();
+    for _ in 0..concurrency {
+        clients.push(socks(mixed, 1, target).await.0);
+    }
+    let started = Instant::now();
+    let deadline = started + duration;
+    let mut workers = JoinSet::new();
+    for first in clients {
+        let payload = payload.clone();
+        workers.spawn(async move {
+            let mut next = Some(first);
+            let mut completed = 0u64;
+            loop {
+                let mut client = if let Some(first) = next.take() {
+                    first
+                } else {
+                    socks(mixed, 1, target).await.0
+                };
+                let (mut read, mut write) = client.split();
+                let upload = async {
+                    write.write_all(&payload).await.unwrap();
+                    write.flush().await.unwrap();
+                };
+                let download = async {
+                    let mut received = 0;
+                    let mut buffer = [0; 16384];
+                    while received < payload.len() {
+                        let length = (payload.len() - received).min(buffer.len());
+                        read.read_exact(&mut buffer[..length]).await.unwrap();
+                        assert_eq!(
+                            &buffer[..length],
+                            &payload[received..received + length],
+                            "sustained echo payload corrupted"
+                        );
+                        received += length;
+                    }
+                };
+                tokio::join!(upload, download);
+                drop(client);
+                completed += 1;
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            completed
+        });
+    }
+    let mut completed = 0u64;
+    while let Some(worker) = workers.join_next().await {
+        completed += worker.unwrap();
+    }
+    let elapsed = started.elapsed();
+    assert!(elapsed >= duration);
+    let bytes = completed * BYTES_PER_CONNECTION as u64;
+    stop.cancel();
+    let echoed = timeout(Duration::from_secs(15), backend)
+        .await
+        .expect("sustained echo shutdown deadline")
+        .unwrap();
+    assert_eq!(echoed, (completed, bytes));
+    SustainedSample {
+        bytes_each_direction: bytes,
+        evidence: json!({
+            "target_duration_seconds":duration.as_secs_f64(),
+            "elapsed_seconds":elapsed.as_secs_f64(), "concurrent_workers":concurrency,
+            "completed_connections":completed,"bytes_per_connection_each_direction":BYTES_PER_CONNECTION,
+            "upload_bytes":bytes,"download_bytes":bytes,
+            "effective_upload_plus_download_mbps":bytes as f64*16.0/elapsed.as_secs_f64()/1_000_000.0,
+            "measurement":"initial connections and process startup excluded; connection rotation, verified application payload and completion of in-flight transfers included"
+        }),
+    }
 }
 
 pub fn metadata(binary: &Path) -> Value {

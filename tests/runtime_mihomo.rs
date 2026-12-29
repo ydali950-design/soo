@@ -4,8 +4,11 @@ mod support_runtime;
 
 use serde_json::json;
 use soo::{config::Config, daemon};
-use std::{path::Path, time::Duration};
-use support_runtime::{Case, Fixture, ProxyDatagramRelay, performance, udp_echo};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use support_runtime::{Case, Fixture, ProxyDatagramRelay, performance, sustained_load, udp_echo};
 use tokio::{io::AsyncReadExt, net::TcpStream, time::timeout};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{filter::Targets, prelude::*};
@@ -149,4 +152,97 @@ async fn independent_runtime_ssr_udp_through_trusted_proxy_v2() {
         std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     }
     println!("runtime_proxy_acceptance {report}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires independent SOO_TEST_MIHOMO; four 30-second 8-worker sustained TCP samples, use --release"]
+async fn independent_runtime_sustained_30_seconds_eight_connections() {
+    let binary = std::env::var_os("SOO_TEST_MIHOMO").expect("SOO_TEST_MIHOMO is required");
+    let root = std::env::var_os("SOO_TEST_SUSTAINED_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(".local/runtime-sustained"));
+    let run = root.join(format!(
+        "{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&run).unwrap();
+    println!("runtime_sustained_logs {}", run.display());
+    let mut report = json!({
+        "kind":"runtime-30-second-sustained-load", "status":"started",
+        "metadata":support_runtime::metadata(Path::new(&binary)), "results":[],
+        "scope":"four separate 30-second loopback samples; not a long-duration soak test or public-network throughput",
+        "load_deadline_seconds":90,"overall_deadline_seconds":420,
+        "panel_report_interval_seconds":5
+    });
+    let report_path = run.join("results.json");
+    std::fs::write(&report_path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+    timeout(Duration::from_secs(420), async {
+        for case in [Case::VmessAes, Case::VmessChacha, Case::Ssr, Case::Trojan] {
+            let case_logs = run.join(case.name());
+            let mut fixture = Fixture::new_sustained(case, Path::new(&binary)).await;
+            fixture.capture_logs(&case_logs);
+            report["active_protocol"] = json!(case.name());
+            std::fs::write(&report_path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+            let process = fixture.start().await;
+            let mut peer = fixture.peer().await;
+            let sample = timeout(
+                Duration::from_secs(90),
+                sustained_load(peer.address, 8, Duration::from_secs(30)),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{} sustained load timed out; logs: {}",
+                    case.name(),
+                    case_logs.display()
+                )
+            });
+            let udp_bytes = timeout(Duration::from_secs(20), udp_echo(peer.address))
+                .await
+                .expect("post-load UDP verification timed out");
+            peer.stop().await;
+            // Periodic reports are allowed; sum every acknowledged increment.
+            process.stop().await;
+            fixture.assert_empty_journal();
+            let expected = sample.bytes_each_direction + udp_bytes;
+            assert_eq!(fixture.panel.totals(), (expected, expected));
+            let before_restart = fixture.panel.traffic();
+            let restarted = fixture.start().await;
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            restarted.stop().await;
+            fixture.assert_empty_journal();
+            assert_eq!(
+                fixture.panel.traffic(),
+                before_restart,
+                "sustained-load traffic replayed on restart"
+            );
+            let result = json!({
+                "protocol":case.name(),"sample":sample.evidence,
+                "udp_verification_bytes_each_direction":udp_bytes,
+                "expected_upload_bytes":expected,"expected_download_bytes":expected,
+                "reported_upload_bytes":fixture.panel.totals().0,
+                "reported_download_bytes":fixture.panel.totals().1,
+                "traffic_requests":before_restart,"shutdown_journal_pending":0,
+                "shutdown_journal_quarantined":0,"restart_replayed_traffic":false
+            });
+            println!("runtime_sustained_case {result}");
+            report["results"].as_array_mut().unwrap().push(result);
+            std::fs::write(&report_path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "sustained acceptance exceeded total deadline; logs: {}",
+            run.display()
+        )
+    });
+    report["status"] = json!("passed");
+    report.as_object_mut().unwrap().remove("active_protocol");
+    std::fs::write(&report_path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+    println!("runtime_sustained_report {}", report_path.display());
 }
