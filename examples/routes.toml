@@ -1,0 +1,14 @@
+# 显式 TCP/UDP 直连兜底。启用路由但没有匹配项时会拒绝请求。
+enable = true
+
+[[routes]]
+rules = ["*"]
+protocol = "tcp,udp"
+balance = "random"
+health_check = false
+
+[[routes.Outs]]
+type = "direct"
+listen_strategy = "ipv4_first"
+send_tcp_proxy_protocol = false
+send_udp_proxy_protocol = false

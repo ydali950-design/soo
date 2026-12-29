@@ -1,0 +1,39 @@
+[Unit]
+Description=soo native Trojan TLS node
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=soo
+Group=soo
+EnvironmentFile=/etc/soo/soo.env
+WorkingDirectory=/var/lib/soo
+StateDirectory=soo
+StateDirectoryMode=0700
+UMask=0077
+ExecStartPre=/usr/local/bin/soo check --config /etc/soo/config.toml
+ExecStart=/usr/local/bin/soo run --config /etc/soo/config.toml
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+KillMode=control-group
+TimeoutStopSec=120s
+LimitNOFILE=65536
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

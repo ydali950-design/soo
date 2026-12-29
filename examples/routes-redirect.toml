@@ -1,0 +1,29 @@
+# 可选策略示例，默认配置不会读取此文件。
+# .invalid 域名必须替换；redirect 是目标改写，不是代理协议出站。
+enable = true
+
+[[routes]]
+rules = ["full:service.example.invalid"]
+protocol = "tcp"
+balance = "round_robin"
+health_check = false
+
+[[routes.Outs]]
+type = "redirect"
+server = "upstream-a.example.invalid"
+port = 0
+listen_strategy = "ipv4_first"
+
+[[routes.Outs]]
+type = "redirect"
+server = "upstream-b.example.invalid"
+port = 0
+listen_strategy = "ipv6_first"
+
+[[routes]]
+rules = ["*"]
+protocol = "tcp,udp"
+health_check = false
+
+[[routes.Outs]]
+type = "direct"

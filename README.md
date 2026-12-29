@@ -1,14 +1,131 @@
 # soo
 
-Rust 原生 SSPanel 节点服务端。首版开发范围：Trojan + TLS，TCP/UDP，授权用户同步与撤销，路由分流和增量流量上报。
+Rust 原生 SSPanel 节点服务端。代理数据由本进程处理，TLS 使用 rustls / AWS-LC，不调用外置代理核心。当前版本为 `0.1.0`，处于首版验收阶段，尚未发布生产版本。
 
-当前处于实现和验收阶段，尚未发布生产版本。代理进程不调用外置代理核心。
+## 支持范围
 
-构建和测试：
+| 项目 | 首版行为 |
+| --- | --- |
+| 入站 | Trojan over TLS，承载 TCP 和 UDP；UDP 数据封装在同一条 TLS/TCP 连接中 |
+| 面板 | 本项目核验的 SSPanel `/mod_mu` 契约，节点 `sort=14`、`type="ss-panel-v3-mod_Uim"` |
+| 用户授权 | 同步用户、撤销连接、来源 IP 数限制、指定来源 IP 断开、目的 IP/端口限制 |
+| 限速 | 每用户及节点总限速；上下行共享额度，单位 Mbps，`0` 表示不限速 |
+| 出站 | `direct`、`redirect`，IPv4/IPv6 绑定和地址族优先顺序 |
+| 流量 | 计量转发成功的有效载荷字节，SQLite 账本记录待发送批次；不包含 TLS/协议封装开销 |
+| 运维 | 本地配置检查、JSON 日志、SIGTERM/Ctrl+C 停机、路由和证书定时重载 |
+
+**soo 不是完整的 soga 替代品。** 首版未实现其他入站协议、gRPC、XTLS、WebSocket、ACME 自动证书、geoip/geosite/node_id 路由、代理型出站、出站健康检查及 PROXY protocol。不要把其他软件的整份配置直接复制进来；字段大小写严格，未知字段会被拒绝。
+
+## 获取与构建
+
+仓库为私有仓库，需要已获授权的 GitHub 账号：
 
 ```sh
-cargo test --locked
-cargo build --release --locked
+gh repo clone ydali950-design/soo
+cd soo
 ```
 
-密钥、证书与真实面板配置不得提交。线上计费接口不幂等，发送结果未知的批次不得自动重放。
+也可从 [GitHub 仓库](https://github.com/ydali950-design/soo) 使用自己的 Git 凭据克隆。不要把访问令牌写进克隆 URL。
+
+已使用的本地编译器为 **Rust 1.96.0**；CI 固定同一版本。`Cargo.toml` 声明 `rust-version = "1.89"`，但 Rust 1.89 尚未实测，不作为当前可用构建版本的承诺。
+
+Linux（Debian/Ubuntu）安装 C/C++ 工具链。当前 AWS-LC 非 FIPS 构建不要求 CMake、Go 或额外 bindgen；这些要求会随依赖和功能选择变化，参见 [AWS-LC Linux 构建说明](https://aws.github.io/aws-lc-rs/requirements/linux.html)。
+
+```sh
+sudo apt-get update
+sudo apt-get install --yes build-essential ca-certificates
+rustup toolchain install 1.96.0 --profile minimal --component rustfmt --component clippy
+cargo +1.96.0 fmt --all -- --check
+cargo +1.96.0 clippy --locked --all-targets -- -D warnings
+cargo +1.96.0 test --locked
+cargo +1.96.0 build --release --locked
+```
+
+Windows x64 使用 Rust MSVC 工具链和 Visual Studio C++ Build Tools / Windows SDK。按照 [AWS-LC Windows 构建说明](https://aws.github.io/aws-lc-rs/requirements/windows.html) 安装 NASM，或在当前非 FIPS x64 构建中显式启用依赖提供的预编译 NASM 对象：
+
+```powershell
+$env:AWS_LC_SYS_PREBUILT_NASM = '1'
+rustup toolchain install 1.96.0 --profile minimal --component rustfmt --component clippy
+cargo +1.96.0 fmt --all -- --check
+cargo +1.96.0 clippy --locked --all-targets -- -D warnings
+cargo +1.96.0 test --locked
+cargo +1.96.0 build --release --locked
+```
+
+如果已安装 NASM，依赖仍优先使用本机 NASM。CMake 不是当前非 FIPS 配置的硬性要求；切换 FIPS 或其他目标必须重新核对上游依赖，不能仅靠这组命令。输出分别为 `target/release/soo` 和 `target/release/soo.exe`，均是服务端命令行程序，没有客户端安装器。
+
+## 配置
+
+从 [examples/config.toml](examples/config.toml) 和 [examples/routes.toml](examples/routes.toml) 开始；Linux 服务的完整安装步骤见 [deploy/README.md](deploy/README.md)。示例域名使用 `.invalid`，必须替换为自己的面板和节点配置。
+
+- `panel.base_url` 为面板 HTTPS 根地址，例如 `https://panel.example.invalid/`；不能包含 `/mod_mu`、账号、query 或 fragment。程序按固定契约拼接接口，不跟随重定向，也不使用系统代理。
+- `panel.key_env` 只填环境变量名。密钥通过该变量传入，配置文件中没有明文 `key` 字段。生产保持 `allow_http_loopback = false`；该开关只允许测试环境的 HTTP 回环 IP。
+- `panel.node_id` 必须对应面板中的 Trojan TLS 节点。客户端连接域名、端口及证书须由部署者保持一致；程序监听端口以 `server.listen` 为准，不自动照搬面板端口。Trojan 客户端密码为该用户的原始 UUID，服务端校验面板给出的 `sha224uuid` 与原始 UUID 一致。
+- `server.certificate` 使用 PEM 完整证书链，`server.private_key` 使用匹配的 PEM 私钥。客户端应验证证书域名和信任链。不要关闭客户端证书验证。
+- `server.block_private_addresses = true` 默认限制回环、私网等目的地址。检查发生在实际 DNS 解析结果以及重定向目标上；单一地址族绑定不会回退到未绑定的另一地址族。
+- `state.database` 是当前节点专用账本；不要与其他实例共享，不要删库来处理上报错误。数据库绑定面板根地址和节点 ID，更改这两项需先核对原账本。
+- 所有相对文件路径以**配置文件所在目录**为基准。顶层 `routes` 必须放在 TOML 表之前，不能误放到 `[state]` 里面。
+
+只检查本地文件，不联系面板、不需要设置面板密钥：
+
+```sh
+soo check --config /etc/soo/config.toml
+```
+
+成功输出 `configuration_valid`。该命令不验证面板密钥是否正确、域名是否可达或真实节点互通。启动使用 `soo run --config /etc/soo/config.toml`，生产建议通过 systemd 方式传入密钥。
+
+### 授权快照和重载
+
+默认每 `60` 秒同步面板。`ret=0`、网络错误、无效 JSON 或无效用户快照不会替换已有授权；从**最后一次成功同步**起最多保留 `stale_secs = 180` 秒，期限到达后撤销授权并终止现有连接。新进程没有磁盘授权缓存，启动时必须成功获取节点和用户信息。
+
+面板成功响应 `ret=1` 且用户 `data=[]` 或 `data=null`，收到后立即撤权，不等待 TTL；明确撤权也不受节点限速参数校验失败影响。用户删除或策略变化在成功同步时应用；独立 TTL 任务按约一秒间隔检查，不能作为毫秒级计时保证。
+
+每次同步周期还会读取指定路由文件及证书文件。内容未变不替换对象，因此不会重置路由轮询；新内容解析失败时保留旧配置。证书与私钥应配套替换。**主配置文件不会自动重载**，修改面板地址、监听端口、超时、密钥等需重启服务。
+
+### 路由规则
+
+[默认示例](examples/routes.toml) 显式放行 TCP/UDP 直连；[重定向示例](examples/routes-redirect.toml) 展示指定域名的双出口轮询。重定向只改变目标地址，不提供 SOCKS、HTTP CONNECT 或其他上游代理协议。
+
+- `enable=true` 后按配置顺序使用第一条命中路由；同一条 `rules` 是 OR，`protocol` 与规则是 AND。未匹配请求被拒绝，不隐式直连。需要兜底时显式配置 `rules=["*"]`。
+- 支持 `*`、域名子串、`full:`、`domain:`、`regexp:`、`ip:`（IP/CIDR）、`port:`（例如 `port:1-1024,12345`）。域名按 DNS 语义忽略大小写并规范末尾点；`ip:` 不会主动对域名做 DNS 查询。
+- `protocol` 支持 `tcp`、`udp`、`tcp,udp`。`balance` 支持 `random`、`round_robin`、`ip_hash`、`user_id_hash`；后两者采用本项目 FNV-1a 规则，不承诺与其他软件出口编号一致。
+- 出站表名必须是 `[[routes.Outs]]`。`direct` 保留目标；`redirect` 需要 `server` 和 `port`，其中 `port=0` 保留原端口。
+- `listen`、`listen_ipv4`、`listen_ipv6` 是**出站源地址**，不是入站监听端口。独立地址族字段覆盖同族 `listen`；值必须是服务器实际拥有的 IP。`listen_strategy` 为 `ipv4_first` 或 `ipv6_first`。
+- `health_check` 缺省为关闭，这是 soo 的首版行为；显式启用会报错。`send_tcp_proxy_protocol`、`send_udp_proxy_protocol` 只接受关闭。禁用整个路由表（`enable=false`）或省略主配置的 `routes` 时使用直连。
+
+配置文件上限为 256 KiB；路由最多 256 条，规则总数最多 4096，单路由最多 512 条规则、64 个出口。复杂正则有额外编译限制，超限会拒绝加载。
+
+## 流量账本和停机
+
+流量先在内存计量，默认每 `report_secs = 60` 秒收集并落盘，再向面板报告。**异常断电或强制杀进程可能丢失最近一次成功落盘后的内存字节**，通常涉及一个采集周期；上报阻塞等情况下窗口可能更长。当前实现不承诺零丢失计费。
+
+建议保持流量上报间隔 `60` 秒。当前面板按每日 `NodeOnlineLog` 条数除以 `1440` 计算可用率，将上报周期改成 `30` 秒可能让统计达到约 `200%`。在线 IP 另有独立的 `30` 秒上报周期和 `20` 秒请求期限；没有在线 IP 时跳过，不需要为此缩短流量上报周期。
+
+面板流量接口不是幂等接口，且请求可能部分提交。批次进入发送状态后，只要结果不能确认成功，就进入 `quarantined`；进程重启也不会自动重放这类批次。`pending` 表示还没进入发送阶段的已落盘批次，可在后续运行中发送。
+
+`quarantined` 必须由管理员结合面板记录人工核对。当前 CLI 仅提供数量检查，没有一键重发、解锁或自动补账命令。不要把隔离状态直接改回 `pending`，也不要自行重放 HTTP 请求，否则可能重复计费。
+
+Linux 使用 `systemctl stop soo` 发送 SIGTERM；前台运行可使用 Ctrl+C。程序停止接收连接、撤权并尝试最后一次落盘和上报，最终流量上报的网络等待最多 `20` 秒；超时只隔离已经进入发送阶段的批次，未发送的 `pending` 保留。不要用 `kill -9` 代替正常停机。停止后可查看账本：
+
+```sh
+sudo -u soo /usr/local/bin/soo batches --config /etc/soo/config.toml
+```
+
+输出 `pending=<数量> quarantined=<数量>`。该命令持有独占锁，运行服务期间调用会失败；它会将遗留的发送中批次标记为待核对。备份或人工检查数据库前停止服务，并保留账本文件及备份，不在运行中复制或编辑数据库。
+
+## CI 与验收
+
+[CI 工作流](.github/workflows/ci.yml) 在 Linux x64 和 Windows x64 上执行格式检查、Clippy、测试、release 构建，上传对应二进制和示例配置。Action 固定到经 GitHub API 核验的完整提交 SHA；仅授予 `contents: read`，不部署节点、不发布 Release、不向面板发送请求。推送工作流后，以实际 Actions 结果确认平台验证状态。
+
+现有测试使用本地模拟面板、合成用户和临时 TLS 证书，不依赖生产凭据。自动化测试通过不等同于真实客户端、真实面板、不同发行版或生产负载已验收；部署前还需完成目标环境的端到端验收。
+
+已使用 Windows amd64 的 Mihomo Meta `v1.19.34` 完成独立客户端互通测试：隔离临时配置及回环 mixed port，不修改系统代理、不启用 TUN；固定临时测试证书指纹并保持 `skip-cert-verify: false`，验证真实 HTTP TCP 和 SOCKS5 UDP 请求。该测试默认标记为 `#[ignore]`，**默认 CI 不执行它**。自行准备 Mihomo 二进制后，将下方路径替换为其绝对路径，在仓库根目录运行：
+
+```powershell
+$env:SOO_TEST_MIHOMO = 'C:\tools\mihomo.exe'
+cargo +1.96.0 test --locked --test mihomo -- --ignored
+```
+
+Linux 对应命令为 `SOO_TEST_MIHOMO=/absolute/path/to/mihomo cargo +1.96.0 test --locked --test mihomo -- --ignored`；这给出验证方法，不表示该平台的外部客户端互通已完成。
+
+日志以固定错误类别、操作事件和必要的节点/批次标识为主，不输出完整面板 URL、密钥和响应正文。面板自身仍需对访问日志中的 `key` 查询参数脱敏；上游反向代理的日志不受 soo 控制。

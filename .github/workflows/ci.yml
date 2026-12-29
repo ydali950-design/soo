@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux-x86_64-gnu
+            target: x86_64-unknown-linux-gnu
+            binary: soo
+          - os: windows-2022
+            platform: windows-x86_64-msvc
+            target: x86_64-pc-windows-msvc
+            binary: soo.exe
+    env:
+      CARGO_TERM_COLOR: always
+      AWS_LC_SYS_USE_SYSTEM: '0'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes build-essential ca-certificates
+      - name: Windows assembly fallback
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"AWS_LC_SYS_PREBUILT_NASM=1" >> $env:GITHUB_ENV'
+      - name: Rust 1.96.0
+        run: rustup toolchain install 1.96.0 --profile minimal --component rustfmt --component clippy --target ${{ matrix.target }}
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: rust-1.96.0-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+      - name: Format
+        run: cargo +1.96.0 fmt --all -- --check
+      - name: Clippy
+        run: cargo +1.96.0 clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
+      - name: Test
+        run: cargo +1.96.0 test --locked --target ${{ matrix.target }}
+      - name: Release build
+        run: cargo +1.96.0 build --release --locked --target ${{ matrix.target }}
+      - name: Upload binary and examples
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: soo-${{ matrix.platform }}-${{ github.sha }}
+          path: |
+            target/${{ matrix.target }}/release/${{ matrix.binary }}
+            examples/
+            deploy/
+            README.md
+          if-no-files-found: error
+          retention-days: 14
