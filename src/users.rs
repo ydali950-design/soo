@@ -1,0 +1,336 @@
+use crate::{
+    Error,
+    model::{AliveIp, Traffic, User, UserSnapshot},
+};
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::IpAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+/// Aggregate upload+download rate. One bounded chunk may burst per active stream.
+pub struct Limiter {
+    rate: f64,
+    next: tokio::sync::Mutex<Instant>,
+}
+impl Limiter {
+    pub fn new(mbps: f64) -> Self {
+        Self {
+            rate: mbps * 1_000_000.0 / 8.0,
+            next: tokio::sync::Mutex::new(Instant::now()),
+        }
+    }
+    async fn wait_one(&self, n: usize) {
+        if self.rate == 0.0 {
+            return;
+        }
+        let mut next = self.next.lock().await;
+        let now = Instant::now();
+        let burst = Duration::from_secs_f64((16_384.0 / self.rate).min(0.1));
+        let earliest = now.checked_sub(burst).unwrap_or(now);
+        let due = (*next).max(earliest) + Duration::from_secs_f64(n as f64 / self.rate);
+        if due > now {
+            tokio::time::sleep_until(due).await;
+        }
+        *next = due;
+    }
+    pub async fn wait(&self, other: &Self, n: usize) {
+        self.wait_one(n).await;
+        other.wait_one(n).await;
+    }
+    pub fn chunk_size(&self) -> usize {
+        if self.rate == 0.0 {
+            16 * 1024
+        } else {
+            (self.rate * 0.1).clamp(1.0, 16_384.0) as usize
+        }
+    }
+}
+pub struct AuthorizedUser {
+    pub policy: User,
+    pub cancel: CancellationToken,
+    pub limiter: Limiter,
+    ips: Mutex<HashMap<IpAddr, usize>>,
+}
+pub struct Lease {
+    pub user: Arc<AuthorizedUser>,
+    pub node_limiter: Arc<Limiter>,
+    pub source: IpAddr,
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut ips = self.user.ips.lock().unwrap();
+        if let Some(n) = ips.get_mut(&self.source) {
+            *n -= 1;
+            if *n == 0 {
+                ips.remove(&self.source);
+            }
+        }
+    }
+}
+struct RegistryState {
+    users: HashMap<String, Arc<AuthorizedUser>>,
+    speed: f64,
+    node_limiter: Arc<Limiter>,
+}
+pub struct Registry {
+    state: Mutex<RegistryState>,
+}
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(RegistryState {
+                users: HashMap::new(),
+                speed: 0.0,
+                node_limiter: Arc::new(Limiter::new(0.0)),
+            }),
+        }
+    }
+}
+impl Registry {
+    pub fn apply(&self, snapshot: UserSnapshot, node_speed: f64) -> Result<(), Error> {
+        if !node_speed.is_finite() || !(0.0..=1_000_000.0).contains(&node_speed) {
+            return Err(Error::Policy);
+        }
+        let list = match snapshot {
+            UserSnapshot::Disabled => Vec::new(),
+            UserSnapshot::Active(v) => v,
+        };
+        let mut credentials = std::collections::HashSet::new();
+        let mut ids = std::collections::HashSet::new();
+        if list.len() > 100_000 {
+            return Err(Error::Policy);
+        }
+        for u in &list {
+            if u.id == 0
+                || !ids.insert(u.id)
+                || !credentials.insert(&u.credential)
+                || u.credential.len() != 56
+                || !u
+                    .credential
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                || !u.speed_mbps.is_finite()
+                || u.speed_mbps < 0.0
+                || u.speed_mbps > 1_000_000.0
+                || (u.speed_mbps > 0.0 && u.speed_mbps < 0.001)
+                || (node_speed > 0.0 && node_speed < 0.001)
+            {
+                return Err(Error::Policy);
+            }
+        }
+        let mut state = self.state.lock().unwrap();
+        let changed = state.speed != node_speed;
+        let mut next = HashMap::new();
+        for policy in list {
+            let existing = state
+                .users
+                .get(&policy.credential)
+                .filter(|u| !changed && u.policy == policy);
+            let user = existing.cloned().unwrap_or_else(|| {
+                Arc::new(AuthorizedUser {
+                    limiter: Limiter::new(policy.speed_mbps),
+                    policy,
+                    cancel: CancellationToken::new(),
+                    ips: Mutex::new(HashMap::new()),
+                })
+            });
+            next.insert(user.policy.credential.clone(), user);
+        }
+        for (key, old) in &state.users {
+            if !next.get(key).is_some_and(|new| Arc::ptr_eq(new, old)) {
+                old.cancel.cancel();
+            }
+        }
+        state.users = next;
+        if changed {
+            state.speed = node_speed;
+            state.node_limiter = Arc::new(Limiter::new(node_speed));
+        }
+        Ok(())
+    }
+    pub fn revoke_all(&self) {
+        let mut s = self.state.lock().unwrap();
+        for u in s.users.values() {
+            u.cancel.cancel();
+        }
+        s.users.clear();
+    }
+    pub fn acquire(&self, credential: &str, source: IpAddr) -> Result<Lease, Error> {
+        let source = canonical_ip(source);
+        let s = self.state.lock().unwrap();
+        let user = s.users.get(credential).ok_or(Error::Auth)?;
+        if user.cancel.is_cancelled()
+            || user
+                .policy
+                .disconnect_ips
+                .iter()
+                .any(|ip| canonical_ip(*ip) == source)
+        {
+            return Err(Error::Policy);
+        }
+        let mut ips = user.ips.lock().unwrap();
+        if !ips.contains_key(&source)
+            && user.policy.max_ips != 0
+            && ips.len() >= user.policy.max_ips as usize
+        {
+            return Err(Error::Policy);
+        }
+        *ips.entry(source).or_default() += 1;
+        Ok(Lease {
+            user: user.clone(),
+            node_limiter: s.node_limiter.clone(),
+            source,
+        })
+    }
+    pub fn alive(&self) -> Vec<AliveIp> {
+        let s = self.state.lock().unwrap();
+        let mut result = Vec::new();
+        for user in s.users.values() {
+            for ip in user.ips.lock().unwrap().keys() {
+                result.push(AliveIp {
+                    user_id: user.policy.id,
+                    ip: *ip,
+                });
+            }
+        }
+        result
+    }
+}
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v) => v.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        _ => ip,
+    }
+}
+
+#[derive(Default)]
+pub struct Meter {
+    values: Mutex<BTreeMap<u64, Traffic>>,
+}
+impl Meter {
+    pub fn add(&self, user: u64, upload: bool, bytes: usize) -> Result<(), Error> {
+        let mut m = self.values.lock().unwrap();
+        let v = m.entry(user).or_insert(Traffic {
+            user_id: user,
+            u: 0,
+            d: 0,
+        });
+        let counter = if upload { &mut v.u } else { &mut v.d };
+        *counter = counter
+            .checked_add(bytes as u64)
+            .filter(|v| *v <= i64::MAX as u64)
+            .ok_or(Error::Accounting)?;
+        Ok(())
+    }
+    pub fn take(&self, alive: &[AliveIp]) -> Vec<Traffic> {
+        let mut map = std::mem::take(&mut *self.values.lock().unwrap());
+        for a in alive {
+            map.entry(a.user_id).or_insert(Traffic {
+                user_id: a.user_id,
+                u: 0,
+                d: 0,
+            });
+        }
+        map.into_values().collect()
+    }
+    pub fn restore(&self, batch: &[Traffic]) -> Result<(), Error> {
+        let mut current = self.values.lock().unwrap();
+        let mut next = current.clone();
+        for v in batch {
+            let entry = next.entry(v.user_id).or_insert(Traffic {
+                user_id: v.user_id,
+                u: 0,
+                d: 0,
+            });
+            entry.u = entry
+                .u
+                .checked_add(v.u)
+                .filter(|v| *v <= i64::MAX as u64)
+                .ok_or(Error::Accounting)?;
+            entry.d = entry
+                .d
+                .checked_add(v.d)
+                .filter(|v| *v <= i64::MAX as u64)
+                .ok_or(Error::Accounting)?;
+        }
+        *current = next;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn user() -> User {
+        User {
+            id: 7,
+            credential: "a".repeat(56),
+            speed_mbps: 0.0,
+            max_ips: 1,
+            forbidden_ips: vec![],
+            forbidden_ports: vec![],
+            disconnect_ips: Default::default(),
+        }
+    }
+    #[test]
+    fn refresh_preserves_sessions_but_delete_readd_revokes_old_generation() {
+        let r = Registry::default();
+        let u = user();
+        r.apply(UserSnapshot::Active(vec![u.clone()]), 0.0).unwrap();
+        let old = r
+            .acquire(&u.credential, "192.0.2.1".parse().unwrap())
+            .unwrap();
+        r.apply(UserSnapshot::Active(vec![u.clone()]), 0.0).unwrap();
+        assert!(!old.user.cancel.is_cancelled());
+        r.apply(UserSnapshot::Active(vec![]), 0.0).unwrap();
+        r.apply(UserSnapshot::Active(vec![u.clone()]), 0.0).unwrap();
+        assert!(old.user.cancel.is_cancelled());
+        let new = r
+            .acquire(&u.credential, "192.0.2.1".parse().unwrap())
+            .unwrap();
+        assert!(!new.user.cancel.is_cancelled());
+    }
+    #[test]
+    fn device_limit_counts_ips_not_connections_and_releases_on_drop() {
+        let r = Registry::default();
+        let u = user();
+        r.apply(UserSnapshot::Active(vec![u.clone()]), 0.0).unwrap();
+        let one = r
+            .acquire(&u.credential, "192.0.2.1".parse().unwrap())
+            .unwrap();
+        let two = r
+            .acquire(&u.credential, "::ffff:192.0.2.1".parse().unwrap())
+            .unwrap();
+        assert!(
+            r.acquire(&u.credential, "192.0.2.2".parse().unwrap())
+                .is_err()
+        );
+        drop(one);
+        drop(two);
+        assert!(
+            r.acquire(&u.credential, "192.0.2.2".parse().unwrap())
+                .is_ok()
+        );
+    }
+    #[test]
+    fn counters_survive_snapshot_and_partial_activity() {
+        let m = Meter::default();
+        m.add(1, true, 10).unwrap();
+        let batch = m.take(&[]);
+        m.add(1, false, 4).unwrap();
+        m.restore(&batch).unwrap();
+        assert_eq!(
+            m.take(&[]),
+            [Traffic {
+                user_id: 1,
+                u: 10,
+                d: 4
+            }]
+        );
+        assert!(m.take(&[]).is_empty());
+    }
+}

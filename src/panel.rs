@@ -76,6 +76,9 @@ impl PanelClient {
         {
             return Err(PanelError::Config);
         }
+        // reqwest's no-provider feature requires an explicitly installed provider.
+        // install_default is process-wide and succeeds only once, including concurrent calls.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

@@ -1,6 +1,42 @@
 #![forbid(unsafe_code)]
 
+pub mod config;
+pub mod daemon;
 pub mod journal;
 pub mod model;
 pub mod panel;
+pub mod protocol;
 pub mod routing;
+pub mod server;
+pub mod users;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("configuration_invalid")]
+    Config,
+    #[error("configuration_read_failed")]
+    ConfigRead,
+    #[error("tls_configuration_invalid")]
+    TlsConfig,
+    #[error("io_failed")]
+    Io,
+    #[error("protocol_invalid")]
+    Protocol,
+    #[error("authentication_rejected")]
+    Auth,
+    #[error("policy_rejected")]
+    Policy,
+    #[error("request_deadline_exceeded")]
+    Timeout,
+    #[error("authorization_revoked")]
+    Revoked,
+    #[error("accounting_capacity_exceeded")]
+    Accounting,
+    #[error("destination_unavailable")]
+    Destination,
+}
+impl From<std::io::Error> for Error {
+    fn from(_: std::io::Error) -> Self {
+        Self::Io
+    }
+}
