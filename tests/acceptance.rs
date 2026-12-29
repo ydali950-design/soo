@@ -193,6 +193,7 @@ impl Process {
 }
 
 struct PanelState {
+    node_protocol: AtomicU8,
     // 0 = authorized, 1 = disabled node, 2 = failed refresh, 3 = empty user list.
     users: AtomicU8,
     unknown_traffic_response: AtomicBool,
@@ -204,6 +205,7 @@ struct PanelState {
 impl Default for PanelState {
     fn default() -> Self {
         Self {
+            node_protocol: AtomicU8::new(14),
             users: AtomicU8::new(0),
             unknown_traffic_response: AtomicBool::new(false),
             hold_traffic_response: AtomicBool::new(false),
@@ -256,9 +258,15 @@ impl Drop for Panel {
         self.task.abort();
     }
 }
-async fn node() -> Json<Value> {
+async fn node(State(state): State<Arc<PanelState>>) -> Json<Value> {
+    let sort = state.node_protocol.load(Ordering::SeqCst);
+    let server = if sort == 11 {
+        "localhost;443;0;tcp;;"
+    } else {
+        "localhost;port=443"
+    };
     Json(
-        json!({"ret":1,"data":{"sort":14,"type":"ss-panel-v3-mod_Uim","node_speedlimit":0,"server":"localhost;port=443"}}),
+        json!({"ret":1,"data":{"sort":sort,"type":"ss-panel-v3-mod_Uim","node_speedlimit":0,"server":server}}),
     )
 }
 async fn users(State(state): State<Arc<PanelState>>) -> Json<Value> {
@@ -440,6 +448,33 @@ async fn idle_startup_and_shutdown_do_not_send_empty_traffic() {
     let journal = f.journal().unwrap();
     assert_eq!(journal.summary().unwrap().pending, 0);
     assert_eq!(journal.summary().unwrap().quarantined, 0);
+}
+
+#[tokio::test]
+async fn protocol_changes_revoke_immediately_instead_of_waiting_for_stale_ttl() {
+    for sort in [11, 99] {
+        let f = Fixture::new(60, None).await;
+        let process = f.start().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = f.connect(endpoint(listener.local_addr().unwrap())).await;
+        let (_upstream, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        f.panel.state.node_protocol.store(sort, Ordering::SeqCst);
+        process.events.wait("panel_sync_failed", 1).await;
+        assert_closed(&mut client).await;
+        assert!(
+            !process
+                .events
+                .values
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|v| v == "authorization_snapshot_expired")
+        );
+        process.stop().await;
+    }
 }
 
 #[tokio::test]

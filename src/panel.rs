@@ -150,15 +150,25 @@ impl PanelClient {
             )
             .await?;
         let node = object(&value)?;
-        let protocol = match node.get("sort").and_then(Value::as_u64) {
-            Some(14) => InboundProtocol::Trojan,
-            Some(11) => InboundProtocol::Vmess,
-            Some(0 | 10) if node.get("mu_only").and_then(Value::as_u64) == Some(1) => {
+        let protocol = match node
+            .get("sort")
+            .and_then(Value::as_u64)
+            .ok_or(PanelError::Response)?
+        {
+            14 => InboundProtocol::Trojan,
+            11 => InboundProtocol::Vmess,
+            0 | 10
+                if node
+                    .get("mu_only")
+                    .and_then(Value::as_u64)
+                    .ok_or(PanelError::Response)?
+                    == 1 =>
+            {
                 InboundProtocol::Ssr
             }
             _ => return Err(PanelError::Unsupported),
         };
-        if node.get("type").and_then(Value::as_str) != Some("ss-panel-v3-mod_Uim") {
+        if required_text(node, "type")? != "ss-panel-v3-mod_Uim" {
             return Err(PanelError::Unsupported);
         }
         let server = required_text(node, "server")?;
@@ -205,9 +215,13 @@ impl PanelClient {
         if protocol == InboundProtocol::Ssr {
             for row in rows {
                 let row = object(row)?;
-                match row.get("is_multi_user").and_then(Value::as_u64) {
-                    Some(0) => {}
-                    Some(2) if carrier.is_none() => {
+                match row
+                    .get("is_multi_user")
+                    .and_then(Value::as_u64)
+                    .ok_or(PanelError::Response)?
+                {
+                    0 => {}
+                    2 if carrier.is_none() => {
                         if required_text(row, "method")? != "chacha20-ietf"
                             || required_text(row, "protocol")? != "auth_aes128_sha1"
                             || required_text(row, "obfs")? != "tls1.2_ticket_auth"
@@ -303,7 +317,7 @@ impl PanelClient {
                     .collect::<Result<_, _>>()?,
                 forbidden_ports: list(nullable_text(row, "forbidden_port")?)?
                     .into_iter()
-                    .map(port)
+                    .map(|v| port(v).map_err(|_| PanelError::Response))
                     .collect::<Result<_, _>>()?,
                 disconnect_ips: list(nullable_text(row, "disconnect_ip")?)?
                     .into_iter()

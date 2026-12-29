@@ -44,6 +44,11 @@ pub struct Authenticator {
     replay: Arc<ReplayCache>,
 }
 
+/// UDP responses retain only the carrier key, never an old user snapshot.
+pub struct UdpResponder {
+    key: [u8; 32],
+}
+
 impl Authenticator {
     pub fn new(carrier: Carrier, identities: Vec<Identity>) -> Result<Self, Error> {
         Self::with_replay_cache(carrier, identities, Arc::new(ReplayCache::default_shared()))
@@ -81,6 +86,10 @@ impl Authenticator {
 
     pub fn replay_cache(&self) -> Arc<ReplayCache> {
         self.replay.clone()
+    }
+
+    pub fn udp_responder(&self) -> UdpResponder {
+        UdpResponder { key: self.key }
     }
 }
 
@@ -267,19 +276,25 @@ pub fn encode_udp(
     destination: &Endpoint,
     payload: &[u8],
 ) -> Result<Vec<u8>, Error> {
-    let mut body = serialize_endpoint(destination)?;
-    if 12 + body.len() + payload.len() + 4 > protocol::MAX_UDP_PAYLOAD {
-        return Err(Error::Protocol);
+    auth.udp_responder().encode(destination, payload)
+}
+
+impl UdpResponder {
+    pub fn encode(&self, destination: &Endpoint, payload: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut body = serialize_endpoint(destination)?;
+        if 12 + body.len() + payload.len() + 4 > protocol::MAX_UDP_PAYLOAD {
+            return Err(Error::Protocol);
+        }
+        body.extend_from_slice(payload);
+        body.extend_from_slice(&crypto::mac(&self.key, &body)[..4]);
+        let mut iv = [0; 12];
+        rand::rng().fill_bytes(&mut iv);
+        let mut cipher = ChaCha20::new((&self.key).into(), (&iv).into());
+        cipher
+            .try_apply_keystream(&mut body)
+            .map_err(|_| Error::Protocol)?;
+        let mut output = iv.to_vec();
+        output.extend_from_slice(&body);
+        Ok(output)
     }
-    body.extend_from_slice(payload);
-    body.extend_from_slice(&crypto::mac(&auth.key, &body)[..4]);
-    let mut iv = [0; 12];
-    rand::rng().fill_bytes(&mut iv);
-    let mut cipher = ChaCha20::new((&auth.key).into(), (&iv).into());
-    cipher
-        .try_apply_keystream(&mut body)
-        .map_err(|_| Error::Protocol)?;
-    let mut output = iv.to_vec();
-    output.extend_from_slice(&body);
-    Ok(output)
 }

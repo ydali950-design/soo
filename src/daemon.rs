@@ -3,7 +3,7 @@ use crate::{
     config::Config,
     inbound::{Inbound, ReplayCaches},
     journal::Journal,
-    panel::PanelClient,
+    panel::{PanelClient, PanelError},
     routing::RouteTable,
     server::{self, ServerState},
     users::{Meter, Registry},
@@ -298,7 +298,10 @@ async fn sync_loop(
     loop {
         timer.tick().await;
         let update = async {
-            let node = panel.node().await.map_err(|e| e.to_string())?;
+            let node = panel
+                .node()
+                .await
+                .map_err(|e| sync_panel_error(e, state, last_sync))?;
             if node.protocol != config.server.protocol {
                 state.users.revoke_all();
                 *last_sync.lock().unwrap() = None;
@@ -307,7 +310,7 @@ async fn sync_loop(
             let snapshot = panel
                 .users_for(config.server.protocol)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| sync_panel_error(e, state, last_sync))?;
             let inbound = Inbound::build(&snapshot, &state.replays).map_err(|e| e.to_string())?;
             let mut synced = last_sync.lock().unwrap();
             state
@@ -331,6 +334,17 @@ async fn sync_loop(
             tracing::warn!(event = "tls_reload_rejected");
         }
     }
+}
+fn sync_panel_error(
+    error: PanelError,
+    state: &ServerState,
+    last_sync: &Mutex<Option<Instant>>,
+) -> String {
+    if matches!(error, PanelError::Unsupported) {
+        state.users.revoke_all();
+        *last_sync.lock().unwrap() = None;
+    }
+    error.to_string()
 }
 async fn stale_loop(config: &Config, state: &ServerState, last_sync: &Mutex<Option<Instant>>) {
     let mut timer = tokio::time::interval(Duration::from_secs(1));

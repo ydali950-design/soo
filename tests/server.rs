@@ -21,6 +21,11 @@ use tokio::{
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use tokio_util::sync::CancellationToken;
 
+#[path = "support_server/proxy.rs"]
+mod proxy_acceptance;
+#[path = "support_server/redis.rs"]
+mod redis_acceptance;
+
 struct Fixture {
     address: SocketAddr,
     state: Arc<ServerState>,
@@ -35,6 +40,16 @@ impl Fixture {
         Self::with_udp_limits(private, idle, 8, 16).await
     }
     async fn with_udp_limits(private: bool, idle: u64, targets: usize, sockets: usize) -> Self {
+        Self::with_network_limits(private, idle, targets, sockets, None, Default::default()).await
+    }
+    async fn with_network_limits(
+        private: bool,
+        idle: u64,
+        targets: usize,
+        sockets: usize,
+        distributed: Option<server::SharedLimits>,
+        proxy_protocol: soo::config::ProxyProtocolConfig,
+    ) -> Self {
         let files = tempfile::tempdir().unwrap();
         let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = files.path().join("server.pem");
@@ -62,7 +77,7 @@ impl Fixture {
             tls: RwLock::new(Some(server::tls_config(&cert, &key).unwrap())),
             inbound: RwLock::new(Arc::new(soo::inbound::Inbound::trojan())),
             replays: Default::default(),
-            distributed: None,
+            distributed,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -73,13 +88,13 @@ impl Fixture {
             certificate: cert,
             private_key: key,
             max_connections: 32,
-            handshake_timeout_secs: 1,
+            handshake_timeout_secs: if state.distributed.is_some() { 30 } else { 1 },
             connect_timeout_secs: 1,
             idle_timeout_secs: idle,
             max_udp_targets: targets,
             max_udp_sockets: sockets,
             block_private_addresses: private,
-            proxy_protocol: Default::default(),
+            proxy_protocol,
         };
         let task = tokio::spawn(server::serve(listener, config, state.clone(), stop.clone()));
         Self {

@@ -27,6 +27,10 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(test)]
+#[path = "server_tests.rs"]
+mod tests;
+
 pub struct ServerState {
     pub users: Arc<Registry>,
     pub meter: Arc<Meter>,
@@ -173,8 +177,9 @@ async fn connection(
                     .map_err(|_| Error::Protocol)?;
                 let mut tls = tls;
                 let request = protocol::read_request(&mut tls).await?;
-                let mut lease = state.users.acquire(&request.credential, source.ip())?;
+                let mut lease = state.users.reserve(&request.credential, source.ip())?;
                 lease.distributed = distributed_lease(&state, &lease).await?;
+                lease.admit()?;
                 Ok::<_, Error>((
                     Channel::Tcp(Box::new(tls)),
                     request.destination,
@@ -186,8 +191,9 @@ async fn connection(
             (Kind::Vmess(auth), InboundProtocol::Vmess) => {
                 let session = crate::vmess::accept(Box::new(socket), auth).await?;
                 let credential = inbound.credential(session.user_id)?;
-                let mut lease = state.users.acquire(credential, source.ip())?;
+                let mut lease = state.users.reserve(credential, source.ip())?;
                 lease.distributed = distributed_lease(&state, &lease).await?;
+                lease.admit()?;
                 Ok((
                     session.channel,
                     session.destination,
@@ -199,8 +205,9 @@ async fn connection(
             (Kind::Ssr(auth), InboundProtocol::Ssr) => {
                 let session = crate::ssr::accept(Box::new(socket), auth).await?;
                 let credential = inbound.credential(session.user_id)?;
-                let mut lease = state.users.acquire(credential, source.ip())?;
+                let mut lease = state.users.reserve(credential, source.ip())?;
                 lease.distributed = distributed_lease(&state, &lease).await?;
+                lease.admit()?;
                 Ok((
                     session.channel,
                     session.destination,
@@ -466,12 +473,18 @@ async fn write_counted<W: AsyncWrite + Unpin>(
             if n == 0 {
                 return Err(Error::Io);
             }
+            // Protocol writers may accept plaintext into an encrypted frame
+            // buffer. Only a completed flush has forwarded that payload.
+            w.flush().await?;
             sent += n;
             meter.add(lease.user.policy.id, upload, n)?;
             activity.touch();
         }
     }
-    w.flush().await?;
+    // Empty UDP payloads still have an already-buffered protocol header.
+    if bytes.is_empty() {
+        w.flush().await?;
+    }
     Ok(())
 }
 async fn wait_rate(lease: &Lease, bytes: usize, activity: &Activity) -> Result<(), Error> {
@@ -552,9 +565,16 @@ impl DatagramInput {
 enum DatagramOutput {
     Trojan(tokio::io::WriteHalf<BoxIo>),
     Fixed(Box<dyn PacketWriter>),
-    Ssr(Arc<UdpSocket>, SocketAddr, Arc<crate::ssr::Authenticator>),
+    Ssr(Arc<UdpSocket>, SocketAddr, crate::ssr::UdpResponder),
 }
 impl DatagramOutput {
+    async fn shutdown(&mut self) -> Result<(), Error> {
+        match self {
+            Self::Trojan(writer) => writer.shutdown().await.map_err(Error::from),
+            Self::Fixed(writer) => writer.shutdown().await,
+            Self::Ssr(..) => Ok(()),
+        }
+    }
     async fn write(
         &mut self,
         frame: Datagram,
@@ -576,7 +596,7 @@ impl DatagramOutput {
                 activity.touch();
             }
             Self::Ssr(socket, peer, auth) => {
-                let packet = crate::ssr::encode_udp(auth, &frame.destination, &frame.payload)?;
+                let packet = auth.encode(&frame.destination, &frame.payload)?;
                 wait_rate(lease, frame.payload.len(), activity).await?;
                 if socket.send_to(&packet, *peer).await? != packet.len() {
                     return Err(Error::Io);
@@ -600,26 +620,30 @@ async fn udp(
 ) -> Result<(), Error> {
     let (send, mut receive) = mpsc::channel::<Datagram>(4);
     let (failed, mut failures) = mpsc::channel::<()>(1);
+    let writing = std::sync::atomic::AtomicBool::new(false);
     let upload = async {
         let mut sockets: HashMap<(SocketAddr, SocketAddr), UdpTarget> = HashMap::new();
+        let mut cleanup = tokio::time::interval_at(
+            Instant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let Some(frame) = reader.read().await? else {
+            // Keep a partially read Trojan/VMess packet alive across cleanup
+            // ticks; canceling and restarting it would corrupt framing.
+            let next = reader.read();
+            tokio::pin!(next);
+            let frame = loop {
+                tokio::select! {
+                    result = &mut next => break result?,
+                    _ = cleanup.tick(), if !sockets.is_empty() => reap_udp_targets(&mut sockets).await,
+                }
+            };
+            let Some(frame) = frame else {
                 return Ok(());
             };
             activity.touch();
-            let stale: Vec<_> = sockets
-                .iter()
-                .filter(|(_, target)| {
-                    target.last.lock().unwrap().elapsed() >= Duration::from_secs(60)
-                })
-                .map(|(key, _)| *key)
-                .collect();
-            for key in stale {
-                if let Some(mut target) = sockets.remove(&key) {
-                    target.task.abort();
-                    let _ = (&mut target.task).await;
-                }
-            }
+            reap_udp_targets(&mut sockets).await;
             let out = select(state, &frame.destination, Transport::Udp, lease)?;
             let remotes = timeout(
                 Duration::from_secs(config.connect_timeout_secs),
@@ -669,12 +693,39 @@ async fn udp(
     };
     let download = async {
         while let Some(frame) = receive.recv().await {
+            writing.store(true, std::sync::atomic::Ordering::Relaxed);
             writer.write(frame, lease, &state.meter, activity).await?;
+            writing.store(false, std::sync::atomic::Ordering::Relaxed);
         }
         Ok::<(), Error>(())
     };
     // Failure cancels DNS, throttling and both relay halves, including any partial frame.
-    tokio::select! {biased;_=failures.recv()=>Err(Error::Io),result=upload=>result,result=download=>result}
+    let result = tokio::select! {biased;_=failures.recv()=>Err(Error::Io),result=upload=>result,result=download=>result};
+    // If EOF canceled an in-flight response, dropping the channel is an abort.
+    // Do not let shutdown flush a buffered, now-unaccounted response afterward.
+    if result.is_ok() && !writing.load(std::sync::atomic::Ordering::Relaxed) {
+        timeout(
+            Duration::from_secs(config.connect_timeout_secs),
+            writer.shutdown(),
+        )
+        .await
+        .map_err(|_| Error::Timeout)??;
+    }
+    result
+}
+
+async fn reap_udp_targets(sockets: &mut HashMap<(SocketAddr, SocketAddr), UdpTarget>) {
+    let stale: Vec<_> = sockets
+        .iter()
+        .filter(|(_, target)| target.last.lock().unwrap().elapsed() >= Duration::from_secs(60))
+        .map(|(key, _)| *key)
+        .collect();
+    for key in stale {
+        if let Some(mut target) = sockets.remove(&key) {
+            target.task.abort();
+            let _ = (&mut target.task).await;
+        }
+    }
 }
 
 /// Each authenticated SSR UDP association shares the same policy, meter and
@@ -717,16 +768,17 @@ async fn ssr_datagrams(
                     continue;
                 }
                 let Ok(permit) = limit.clone().try_acquire_owned() else { continue; };
-                let Ok(mut lease) = state.users.acquire(credential, source.ip()) else { continue; };
+                let Ok(mut lease) = state.users.reserve(credential, source.ip()) else { continue; };
                 let (send, receive) = mpsc::channel(4);
                 if send.try_send(frame).is_err() { continue; }
                 associations.insert(key.clone(), send);
                 let config = config.clone(); let state = state.clone(); let budget = budget.clone();
-                let socket = socket.clone(); let auth = auth.clone();
+                let socket = socket.clone(); let auth = auth.udp_responder();
                 tasks.spawn(async move {
                     let _permit = permit;
                     let session = async {
                         lease.distributed = distributed_lease(&state, &lease).await?;
+                        lease.admit()?;
                         let activity = Activity::new();
                         let shared_cancel = shared_cancel(&lease);
                         let result = tokio::select! { biased;

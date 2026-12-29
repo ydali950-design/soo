@@ -134,6 +134,40 @@ fn traffic() -> Vec<Traffic> {
     }]
 }
 
+#[tokio::test]
+async fn malformed_fields_are_response_errors_not_protocol_changes() {
+    for value in [
+        json!({"ret":1,"data":{"type":"ss-panel-v3-mod_Uim","server":"localhost"}}),
+        json!({"ret":1,"data":{"sort":14,"server":"localhost;port=443"}}),
+        json!({"ret":1,"data":{"sort":"14","type":"ss-panel-v3-mod_Uim","server":"localhost"}}),
+    ] {
+        let server = Server::json(value).await;
+        assert!(matches!(
+            server.client().node().await,
+            Err(PanelError::Response)
+        ));
+    }
+    for invalid in [json!(null), json!("0")] {
+        let mut ordinary = user();
+        ordinary["is_multi_user"] = invalid;
+        let server = Server::json(json!({"ret":1,"data":[ordinary]})).await;
+        assert!(matches!(
+            server
+                .client()
+                .users_for(soo::model::InboundProtocol::Ssr)
+                .await,
+            Err(PanelError::Response)
+        ));
+    }
+    let mut ordinary = user();
+    ordinary["forbidden_port"] = json!("invalid");
+    let server = Server::json(json!({"ret":1,"data":[ordinary]})).await;
+    assert!(matches!(
+        server.client().users().await,
+        Err(PanelError::Response)
+    ));
+}
+
 #[test]
 fn configuration_enforces_https_and_explicit_literal_loopback_http() {
     for (url, allow, valid) in [

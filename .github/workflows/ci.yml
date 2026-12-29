@@ -60,6 +60,21 @@ jobs:
         run: cargo +1.96.0 clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
       - name: Test
         run: cargo +1.96.0 test --locked --target ${{ matrix.target }}
+      - name: Start isolated Redis acceptance instance
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install --yes redis-server
+          redis-server --bind 127.0.0.1 --port 6389 --save '' --appendonly no --daemonize yes --maxmemory-policy noeviction --pidfile "$RUNNER_TEMP/soo-redis.pid" --logfile "$RUNNER_TEMP/soo-redis.log"
+      - name: Redis coordinator and live relay acceptance
+        if: runner.os == 'Linux'
+        env:
+          SOO_TEST_REDIS_URL: redis://127.0.0.1:6389/
+        run: |
+          cargo +1.96.0 test --locked --target ${{ matrix.target }} --test distributed_redis -- --ignored --test-threads=1
+          cargo +1.96.0 test --locked --target ${{ matrix.target }} --test server -- --ignored --test-threads=1
+      - name: Stop isolated Redis
+        if: always() && runner.os == 'Linux'
+        run: redis-cli -p 6389 shutdown nosave || true
       - name: Release build
         run: cargo +1.96.0 build --release --locked --target ${{ matrix.target }}
       - name: Upload binary and examples

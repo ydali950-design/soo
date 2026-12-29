@@ -54,12 +54,32 @@ pub struct AuthorizedUser {
     pub cancel: CancellationToken,
     pub limiter: Limiter,
     ips: Mutex<HashMap<IpAddr, usize>>,
+    admitted_ips: Mutex<HashMap<IpAddr, usize>>,
 }
 pub struct Lease {
     pub user: Arc<AuthorizedUser>,
     pub node_limiter: Arc<Limiter>,
     pub source: IpAddr,
     pub distributed: Option<crate::distributed::DistributedLease>,
+    admitted: bool,
+}
+impl Lease {
+    pub(crate) fn admit(&mut self) -> Result<(), Error> {
+        if self.user.cancel.is_cancelled() {
+            return Err(Error::Revoked);
+        }
+        if !self.admitted {
+            *self
+                .user
+                .admitted_ips
+                .lock()
+                .unwrap()
+                .entry(self.source)
+                .or_default() += 1;
+            self.admitted = true;
+        }
+        Ok(())
+    }
 }
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -68,6 +88,15 @@ impl Drop for Lease {
             *n -= 1;
             if *n == 0 {
                 ips.remove(&self.source);
+            }
+        }
+        if self.admitted {
+            let mut active = self.user.admitted_ips.lock().unwrap();
+            if let Some(n) = active.get_mut(&self.source) {
+                *n -= 1;
+                if *n == 0 {
+                    active.remove(&self.source);
+                }
             }
         }
     }
@@ -143,6 +172,7 @@ impl Registry {
                     policy,
                     cancel: CancellationToken::new(),
                     ips: Mutex::new(HashMap::new()),
+                    admitted_ips: Mutex::new(HashMap::new()),
                 })
             });
             next.insert(user.policy.credential.clone(), user);
@@ -167,6 +197,11 @@ impl Registry {
         s.users.clear();
     }
     pub fn acquire(&self, credential: &str, source: IpAddr) -> Result<Lease, Error> {
+        let mut lease = self.reserve(credential, source)?;
+        lease.admit()?;
+        Ok(lease)
+    }
+    pub(crate) fn reserve(&self, credential: &str, source: IpAddr) -> Result<Lease, Error> {
         let source = canonical_ip(source);
         let s = self.state.lock().unwrap();
         let user = s.users.get(credential).ok_or(Error::Auth)?;
@@ -192,13 +227,14 @@ impl Registry {
             node_limiter: s.node_limiter.clone(),
             source,
             distributed: None,
+            admitted: false,
         })
     }
     pub fn alive(&self) -> Vec<AliveIp> {
         let s = self.state.lock().unwrap();
         let mut result = Vec::new();
         for user in s.users.values() {
-            for ip in user.ips.lock().unwrap().keys() {
+            for ip in user.admitted_ips.lock().unwrap().keys() {
                 result.push(AliveIp {
                     user_id: user.policy.id,
                     ip: *ip,
@@ -273,6 +309,32 @@ impl Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reserved_sessions_are_not_online_until_admitted() {
+        let registry = Registry::default();
+        let policy = user();
+        registry
+            .apply(UserSnapshot::Active(vec![policy.clone()]), 0.0)
+            .unwrap();
+        let mut lease = registry
+            .reserve(&policy.credential, "192.0.2.1".parse().unwrap())
+            .unwrap();
+        assert!(registry.alive().is_empty());
+        assert!(
+            registry
+                .reserve(&policy.credential, "192.0.2.2".parse().unwrap())
+                .is_err()
+        );
+        lease.admit().unwrap();
+        assert_eq!(registry.alive().len(), 1);
+        drop(lease);
+        assert!(registry.alive().is_empty());
+        let mut revoked = registry
+            .reserve(&policy.credential, "192.0.2.2".parse().unwrap())
+            .unwrap();
+        registry.revoke_all();
+        assert!(revoked.admit().is_err());
+    }
     #[test]
     fn explicit_disabled_snapshot_revokes_even_with_invalid_speed() {
         for snapshot in [UserSnapshot::Disabled, UserSnapshot::Active(vec![])] {
