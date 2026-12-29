@@ -15,7 +15,24 @@
 - [x] CI、部署说明、发布构建并同步 GitHub。
 
 ## Next Step
-隔离验收及双平台构建完成。生产面板、公网同条件对照和长时间容量测试仍单列为未执行范围，详见 docs/PROTOCOL_ACCEPTANCE.md。
+落实用户新要求：Redis 故障时自动降级到本机限制，完成审计与真实故障验收后继续测试机迁移。
+
+## 新增：Redis 故障不影响代理
+- [x] 读取准入、续租、转发、限制与已有故障测试；6.3 Astra Ultra 只读设计审计。
+- [x] 实现协调故障降级、后台恢复、本机限制持续生效与独立握手预算。
+- [ ] 真实 TCP/UDP 已有和新会话、黑洞超时、恢复、撤权、限速与计费验收。
+- [ ] 交叉审计、完整测试、双平台构建及 GitHub 同步；继续测试机替换。
+- 基准 bc784f64d7ccef26aa222f64fef21020080c5e43。主任务负责 src/server.rs、src/users.rs、文档及远程环境。
+- redis_fallback：codex/20261230-042213/redis_fallback；worktree 位于 C:/Users/barne/.codex/worktrees/parallel/soo/20261230-042213/redis_fallback；仅 src/distributed/、tests/distributed.rs、tests/distributed_redis.rs；验证 fmt、distributed 测试、Clippy。独立实现，无前置依赖。
+- redis_runtime_tests：codex/20261230-042213/redis_runtime_tests；同运行目录下 redis_runtime_tests；仅 tests/server.rs、tests/support_server/；验证 fmt 和 server 测试编译，验收依赖主任务集成协调器。禁止共享写入、远程变更；子任务仅提交，主任务审查集成。
+
+## 新增：测试机替换部署
+- 用户明确授权用 soo 替换此前观察的测试机 soga；取代此前“仅观察/不覆盖 soga”的任务限制，仅限这台已授权测试机。
+- [x] 核对现场配置、监听、活跃连接、面板协议与限制行为；识别阻断差异。
+- [ ] 备份原服务、配置及状态；准备匹配配置、权限、独立账本与回滚脚本。
+- [ ] 验证 Linux 产物和配置，逐个停止原实例并启动对应 soo，避免同节点重复计费。
+- [ ] 验证真实链路、面板同步/上报、重启与回滚可用性，记录最终状态。
+- 不猜中转可信网段，不静默取消原有限制；无法从现场确认的关键配置再询问用户。
 
 ## 新增：协议补齐与实际验收
 - [x] 从实际配置/面板源码核对协议、用户字段、中转和限制语义。

@@ -10,7 +10,7 @@ Rust 原生 SSPanel 节点服务端。代理数据由本进程处理，TLS 使�
 | 面板 | 核验的 SSPanel `/mod_mu` 契约，`type="ss-panel-v3-mod_Uim"`；Trojan `sort=14`，VMess `sort=11`，SSR `sort=0/10, mu_only=1` |
 | 用户授权 | 同步用户、撤销连接、来源 IP 数限制、指定来源 IP 断开、目的 IP/端口限制 |
 | 限速 | 每用户及节点总限速；上下行共享额度，单位 Mbps，`0` 表示不限速 |
-| 跨节点 | 可选 Redis 共享来源 IP 数、连接数和用户上下行总速率；失联拒绝准入并终止失去租约的会话 |
+| 跨节点 | 可选 Redis 共享来源 IP 数、连接数和用户上下行总速率；故障自动降级为本机限制，已有连接继续、新连接按本机限制准入 |
 | PROXY protocol | 可信来源白名单，TCP 入站 v1/v2；SSR UDP 入站 v2 DGRAM |
 | 出站 | `direct`、`redirect`，IPv4/IPv6 绑定和地址族优先顺序 |
 | 流量 | 计量转发成功的有效载荷字节，SQLite 账本记录待发送批次；不包含 TLS/协议封装开销 |
@@ -83,7 +83,8 @@ soo check --config /etc/soo/config.toml
 - VMess/SSR 不读取 Trojan 证书文件。可参考 [VMess 配置](examples/config-vmess.toml) 和 [SSR 配置](examples/config-ssr.toml)。
 - `[server.proxy_protocol]` 的 `mode="required"` 要求每次连接携带头部；`trusted_cidrs` 必须明确列出实际中转端。默认 `disabled`。没有自动混用直连/中转模式，源 IP 仅在可信传输对端校验通过后用于授权、限额和在线上报。
 - `[distributed]` 的 `url_env` 是 Redis URL 环境变量名；`namespace` 只在同一个面板的 soo 节点间共享，不能与其他程序共用状态。IP 上限来自 `node_connector`，连接上限来自 `max_connections_per_user`，`0` 不限；同用户活跃会话采用最严格的非零速率。节点自身速率限制同时生效。
-- Redis 使用专用实例/容量预算与 `maxmemory-policy noeviction`；启用访问认证，跨主机使用验证证书的 `rediss://`。请求期限同时应用于驱动和外层操作；失联不降级为无限制。活跃租约元数据部分丢失或计数不一致时闭锁；全部键同时丢失无法与新用户区分，短连接关闭不重置速率额度。
+- Redis 使用专用实例/容量预算与 `maxmemory-policy noeviction`；启用访问认证，跨主机使用验证证书的 `rediss://`。Redis 不可用、超时或租约失效时自动使用本机限制，保留已有连接并允许本机额度内的新连接；本机 IP 数、连接数、用户/节点上下行总限速与实际流量计费继续生效。故障期间无法保证跨节点总额度，后台恢复协调，不补扣失联期间的速率额度。
+- 恢复时按原会话身份登记仍存续的连接，避免重复计数；既有连接不会因恢复时总数超限而被关闭，健康协调状态下超限的新连接仍拒绝。元数据不一致时使用本机限制并告警，不擅自清空 Redis 状态。全部键丢失无法与新用户区分；短连接关闭不重置仍有效的速率额度。
 
 ### 授权快照和重载
 
