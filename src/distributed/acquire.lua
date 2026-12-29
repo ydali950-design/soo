@@ -1,0 +1,26 @@
+local now = clock_ms()
+local ttl = tonumber(ARGV[1])
+cleanup_expired(now)
+local max_ips = tonumber(ARGV[2])
+local max_connections = tonumber(ARGV[3])
+local ip = ARGV[4]
+local session = ARGV[5]
+if max_ips > 0 and redis.call('HEXISTS', KEYS[3], ip) == 0
+    and tonumber(redis.call('HGET', KEYS[3], '__ip_count') or '0') >= max_ips then
+    return 2
+end
+if max_connections > 0
+    and tonumber(redis.call('HGET', KEYS[3], '__conn') or '0') >= max_connections then
+    return 3
+end
+if redis.call('HEXISTS', KEYS[2], session) ~= 0 then return 4 end
+redis.call('ZADD', KEYS[1], now + ttl, session)
+redis.call('ZADD', KEYS[5], tonumber(ARGV[7]), session)
+redis.call('HSET', KEYS[2], session, ARGV[6] .. '|' .. ip)
+redis.call('HINCRBY', KEYS[3], '__conn', 1)
+if redis.call('HEXISTS', KEYS[3], ip) == 0 then
+    redis.call('HINCRBY', KEYS[3], '__ip_count', 1)
+end
+redis.call('HINCRBY', KEYS[3], ip, 1)
+preserve_ttl(ttl)
+return 1
