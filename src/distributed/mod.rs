@@ -1,22 +1,25 @@
-//! Fail-closed limits shared by explicitly configured soo instances.
+//! Optional cross-node coordination with local fallback during Redis faults.
 //!
-//! Every lease has an independent cancellation token. Admission and bandwidth
-//! permissions are never retried after an ambiguous Redis error; abandoned
-//! admissions converge through their TTL. Callers count successful plaintext
-//! transfers separately from these bandwidth permissions.
-//!
-//! Deploy a dedicated Redis instance with `maxmemory-policy noeviction`.
-//! Lease metadata loss is a service fault, never permission to drop limits.
+//! The relay must always enforce its persistent local user/node limits before
+//! `wait`. Redis failure never cancels a proxy session; recovered registrations
+//! use the original session identity and do not replay unconfirmed bandwidth.
+//! Use a dedicated Redis instance with `maxmemory-policy noeviction`.
+mod worker;
+
 use redis::{Client, RedisError, Script, aio::MultiplexedConnection};
 use std::{
+    collections::{HashMap, HashSet},
     net::IpAddr,
     sync::{
-        Arc, LazyLock,
-        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock, Mutex, OnceLock, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
-use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
+use tokio::{
+    sync::{Notify, mpsc, oneshot},
+    time::{Instant, sleep, sleep_until, timeout},
+};
 use tokio_util::sync::CancellationToken;
 
 fn script(body: &str) -> Script {
@@ -24,7 +27,6 @@ fn script(body: &str) -> Script {
 }
 static ACQUIRE: LazyLock<Script> = LazyLock::new(|| script(include_str!("acquire.lua")));
 static RELEASE: LazyLock<Script> = LazyLock::new(|| script(include_str!("release.lua")));
-static RENEW: LazyLock<Script> = LazyLock::new(|| script(include_str!("renew.lua")));
 static RATE: LazyLock<Script> = LazyLock::new(|| script(include_str!("rate.lua")));
 const MAX_CHUNK: usize = 65_536;
 
@@ -43,24 +45,159 @@ pub enum LimitError {
     #[error("distributed_cancelled")]
     Cancelled,
 }
-impl From<RedisError> for LimitError {
+
+#[derive(Clone, Copy)]
+enum Fault {
+    Transport,
+    Metadata,
+}
+impl From<RedisError> for Fault {
     fn from(_: RedisError) -> Self {
-        Self::Unavailable
+        Self::Transport
+    }
+}
+
+#[derive(Clone)]
+struct Remote {
+    connection: MultiplexedConnection,
+    epoch: u64,
+    interrupted: CancellationToken,
+}
+
+#[derive(Default)]
+struct View {
+    remote: Option<Remote>,
+    offline: bool,
+    admission_degraded: bool,
+    blocked_users: HashSet<u64>,
+    revision: u64,
+}
+
+struct Core {
+    client: Client,
+    namespace: String,
+    instance: String,
+    ttl: Duration,
+    timeout: Duration,
+    view: Mutex<View>,
+    epoch: AtomicU64,
+    sender: OnceLock<mpsc::Sender<worker::Command>>,
+    live: Mutex<HashMap<String, Weak<LeaseState>>>,
+    wake: Arc<Notify>,
+}
+
+impl Core {
+    fn keys(&self, user: u64) -> [String; 5] {
+        let base = format!("soo:{{{}:u:{}}}", self.namespace, user);
+        [
+            format!("{base}:leases"),
+            format!("{base}:lease_ips"),
+            format!("{base}:state"),
+            format!("{base}:rate"),
+            format!("{base}:speeds"),
+        ]
+    }
+
+    fn sender(self: &Arc<Self>) -> &mpsc::Sender<worker::Command> {
+        self.sender.get_or_init(|| {
+            let (sender, receiver) = mpsc::channel(512);
+            tokio::spawn(worker::run(Arc::downgrade(self), receiver));
+            sender
+        })
+    }
+
+    fn remote(&self, user: u64) -> Option<Remote> {
+        let view = self.view.lock().unwrap();
+        if view.offline || view.blocked_users.contains(&user) {
+            None
+        } else {
+            view.remote
+                .clone()
+                .filter(|remote| !remote.interrupted.is_cancelled())
+        }
+    }
+
+    fn admission_fault(&self, reason: &'static str) {
+        let mut view = self.view.lock().unwrap();
+        if !view.admission_degraded {
+            view.admission_degraded = true;
+            tracing::warn!(event = "distributed_degraded", reason);
+        }
+        drop(view);
+        self.wake.notify_one();
+    }
+
+    fn admission_recovered(&self, epoch: u64) {
+        let mut view = self.view.lock().unwrap();
+        if view.admission_degraded
+            && !view.offline
+            && self
+                .live
+                .lock()
+                .unwrap()
+                .values()
+                .filter_map(Weak::upgrade)
+                .all(|state| {
+                    state.cancelled.is_cancelled()
+                        || !state.admitted.load(Ordering::Acquire)
+                        || state.registered_epoch.load(Ordering::Acquire) == epoch
+                })
+        {
+            view.admission_degraded = false;
+            tracing::info!(
+                event = "distributed_recovered",
+                reason = "admission_backlog"
+            );
+        }
+    }
+
+    fn fault(&self, remote: &Remote, user: u64, fault: Fault) {
+        let mut view = self.view.lock().unwrap();
+        if view
+            .remote
+            .as_ref()
+            .is_none_or(|current| current.epoch != remote.epoch)
+        {
+            return;
+        }
+        match fault {
+            Fault::Transport => {
+                if !view.offline {
+                    tracing::warn!(event = "distributed_degraded", reason = "redis_unavailable");
+                }
+                view.offline = true;
+                if let Some(current) = view.remote.take() {
+                    current.interrupted.cancel();
+                }
+            }
+            Fault::Metadata => {
+                if !self
+                    .live
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter_map(Weak::upgrade)
+                    .any(|state| state.user == user && !state.cancelled.is_cancelled())
+                {
+                    return;
+                }
+                if view.blocked_users.insert(user) {
+                    tracing::warn!(event = "distributed_degraded", reason = "lease_metadata");
+                }
+            }
+        }
+        view.revision = view.revision.wrapping_add(1);
+        drop(view);
+        self.wake.notify_one();
     }
 }
 
 #[derive(Clone)]
 pub struct Coordinator {
-    client: Client,
-    namespace: Arc<str>,
-    instance: Arc<str>,
-    ttl: Duration,
-    timeout: Duration,
+    core: Arc<Core>,
 }
 
 impl Coordinator {
-    /// The caller obtains `url` from its configured environment variable.
-    /// Errors deliberately never include the address or credentials.
     pub fn new(
         url: &str,
         namespace: impl Into<String>,
@@ -89,24 +226,24 @@ impl Coordinator {
             return Err(LimitError::Invalid);
         }
         Ok(Self {
-            client,
-            namespace: namespace.into(),
-            instance: format!("{:032x}", rand::random::<u128>()).into(),
-            ttl,
-            timeout: request_timeout,
+            core: Arc::new(Core {
+                client,
+                namespace,
+                instance: format!("{:032x}", rand::random::<u128>()),
+                ttl,
+                timeout: request_timeout,
+                view: Mutex::new(View::default()),
+                epoch: AtomicU64::new(0),
+                sender: OnceLock::new(),
+                live: Mutex::new(HashMap::new()),
+                wake: Arc::new(Notify::new()),
+            }),
         })
     }
 
-    fn keys(&self, user: u64) -> [String; 5] {
-        // One user occupies one Redis cluster slot; node identity is absent.
-        let base = format!("soo:{{{}:u:{}}}", self.namespace, user);
-        [
-            format!("{base}:leases"),
-            format!("{base}:lease_ips"),
-            format!("{base}:state"),
-            format!("{base}:rate"),
-            format!("{base}:speeds"),
-        ]
+    pub fn is_degraded(&self) -> bool {
+        let view = self.core.view.lock().unwrap();
+        view.offline || view.admission_degraded || !view.blocked_users.is_empty()
     }
 
     pub async fn acquire(
@@ -120,162 +257,110 @@ impl Coordinator {
         if user == 0 || !speed_mbps.is_finite() || !(0.0..=1_000_000.0).contains(&speed_mbps) {
             return Err(LimitError::Invalid);
         }
-        // redis-rs has its own response deadline; keep it aligned with the
-        // configured outer deadline instead of retaining its 500 ms default.
-        let settings = redis::AsyncConnectionConfig::new()
-            .set_connection_timeout(Some(self.timeout))
-            .set_response_timeout(Some(self.timeout));
-        let mut connection = timeout(
-            self.timeout,
-            self.client
-                .get_multiplexed_async_connection_with_config(&settings),
-        )
-        .await
-        .map_err(|_| LimitError::Unavailable)??;
-        let keys = self.keys(user);
-        let session = format!("{}:{:032x}", self.instance, rand::random::<u128>());
-        let owner = format!("{:032x}", rand::random::<u128>());
-        let source = source.to_string();
-        let result: i64 = timeout(
-            self.timeout,
-            ACQUIRE
-                .key(&keys[0])
-                .key(&keys[1])
-                .key(&keys[2])
-                .key(&keys[3])
-                .key(&keys[4])
-                .arg(self.ttl.as_millis() as u64)
-                .arg(max_ips)
-                .arg(max_connections)
-                .arg(&source)
-                .arg(&session)
-                .arg(&owner)
-                .arg(speed_mbps * 1_000_000.0 / 8.0)
-                .invoke_async(&mut connection),
-        )
-        .await
-        .map_err(|_| LimitError::Unavailable)??;
-        match result {
-            1 => {}
-            2 => return Err(LimitError::IpLimit),
-            3 => return Err(LimitError::ConnectionLimit),
-            _ => return Err(LimitError::Unavailable),
-        }
+        // Identity exists before any request, including ambiguous admissions.
         let state = Arc::new(LeaseState {
-            coordinator: self.clone(),
-            connection,
-            session,
-            owner,
-            source,
-            keys,
+            core: self.core.clone(),
+            user,
+            source: source.to_string(),
+            max_ips,
+            max_connections,
+            speed: speed_mbps * 1_000_000.0 / 8.0,
+            session: format!("{}:{:032x}", self.core.instance, rand::random::<u128>()),
+            owner: format!("{:032x}", rand::random::<u128>()),
+            keys: self.core.keys(user),
             cancelled: CancellationToken::new(),
-            faulted: AtomicBool::new(false),
+            registered_epoch: AtomicU64::new(0),
+            admitted: AtomicBool::new(false),
         });
-        let heartbeat = state.clone();
-        tokio::spawn(async move {
-            heartbeat.heartbeat().await;
-        });
-        Ok(DistributedLease { state })
+        self.core
+            .live
+            .lock()
+            .unwrap()
+            .insert(state.session.clone(), Arc::downgrade(&state));
+        let lease = DistributedLease {
+            state: state.clone(),
+        };
+        let sender = self.core.sender();
+        let (reply, mut response) = oneshot::channel();
+        let deadline = Instant::now() + self.core.timeout;
+        let pending = {
+            let view = self.core.view.lock().unwrap();
+            let local = view.offline || view.blocked_users.contains(&user);
+            state.admitted.store(local, Ordering::Release);
+            let queued = sender.try_send(worker::Command::Acquire {
+                state: state.clone(),
+                reply: Some(reply),
+                deadline,
+            });
+            if local {
+                self.core.wake.notify_one();
+                return Ok(lease);
+            }
+            queued.err().map(|error| error.into_inner())
+        };
+        if let Some(command) = pending {
+            // A healthy queue burst is not a Redis failure. Wait for capacity
+            // within this request's original budget without holding any lock.
+            match timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                sender.reserve(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => permit.send(command),
+                _ => {
+                    state.admitted.store(true, Ordering::Release);
+                    self.core.admission_fault("queue_capacity");
+                    return Ok(lease);
+                }
+            }
+        }
+        // The worker shares one connection/probe, and bounds connect + script
+        // with one deadline. Queued requests degrade together after a fault.
+        tokio::select! {
+            biased;
+            result = &mut response => match result {
+                Ok(Ok(())) => Ok(lease),
+                Err(_) => { state.admitted.store(true, Ordering::Release); self.core.admission_fault("admission_deadline"); Ok(lease) },
+                Ok(Err(error)) => Err(error),
+            },
+            _ = sleep_until(deadline) => {
+                // Only this admission timed out. A later connection epoch must
+                // not be cancelled by an older queued request's deadline.
+                state.admitted.store(true, Ordering::Release);
+                self.core.admission_fault("admission_deadline");
+                Ok(lease)
+            }
+        }
     }
 }
 
 struct LeaseState {
-    coordinator: Coordinator,
-    connection: MultiplexedConnection,
+    core: Arc<Core>,
+    user: u64,
+    source: String,
+    max_ips: u32,
+    max_connections: u32,
+    speed: f64,
     session: String,
     owner: String,
-    source: String,
     keys: [String; 5],
     cancelled: CancellationToken,
-    faulted: AtomicBool,
+    registered_epoch: AtomicU64,
+    admitted: AtomicBool,
 }
 
 impl LeaseState {
-    fn cancellation_error(&self) -> LimitError {
-        if self.faulted.load(Ordering::Acquire) {
-            LimitError::Unavailable
-        } else {
-            LimitError::Cancelled
-        }
+    fn remote(&self) -> Option<Remote> {
+        self.core
+            .remote(self.user)
+            .filter(|remote| self.registered_epoch.load(Ordering::Acquire) == remote.epoch)
     }
 
-    fn fail(&self) {
-        self.faulted.store(true, Ordering::Release);
-        self.cancelled.cancel();
-    }
-
-    async fn renew(&self) -> Result<(), LimitError> {
-        let mut connection = self.connection.clone();
-        let value: i64 = timeout(
-            self.coordinator.timeout,
-            RENEW
-                .key(&self.keys[0])
-                .key(&self.keys[1])
-                .key(&self.keys[2])
-                .key(&self.keys[3])
-                .key(&self.keys[4])
-                .arg(self.coordinator.ttl.as_millis() as u64)
-                .arg(&self.session)
-                .arg(&self.owner)
-                .arg(&self.source)
-                .invoke_async(&mut connection),
-        )
-        .await
-        .map_err(|_| LimitError::Unavailable)??;
-        if value == -2 {
-            Err(LimitError::Unavailable)
-        } else if value == 1 {
-            Ok(())
-        } else {
-            Err(LimitError::Expired)
-        }
-    }
-
-    async fn release(&self) -> Result<(), LimitError> {
-        let mut connection = self.connection.clone();
-        let value: i64 = timeout(
-            self.coordinator.timeout,
-            RELEASE
-                .key(&self.keys[0])
-                .key(&self.keys[1])
-                .key(&self.keys[2])
-                .key(&self.keys[3])
-                .key(&self.keys[4])
-                .arg(&self.session)
-                .arg(&self.owner)
-                .arg(&self.source)
-                .invoke_async(&mut connection),
-        )
-        .await
-        .map_err(|_| LimitError::Unavailable)??;
-        if value < 0 {
-            Err(LimitError::Unavailable)
-        } else {
-            Ok(())
-        }
-    }
-
-    async fn heartbeat(self: Arc<Self>) {
-        let mut timer = interval(self.coordinator.ttl / 3);
-        timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        timer.tick().await;
-        loop {
-            tokio::select! {
-                biased;
-                _ = self.cancelled.cancelled() => break,
-                _ = timer.tick() => {
-                    if self.renew().await.is_err() { self.fail(); break; }
-                }
-            }
-        }
-        // Explicit close also releases. The ownership check makes this safe.
-        let _ = self.release().await;
-    }
-
-    async fn permit(&self, bytes: usize) -> Result<(i64, usize), LimitError> {
-        let mut connection = self.connection.clone();
+    async fn permit(&self, remote: &Remote, bytes: usize) -> Result<(i64, usize), Fault> {
+        let mut connection = remote.connection.clone();
         let (wait, granted): (i64, usize) = timeout(
-            self.coordinator.timeout,
+            self.core.timeout,
             RATE.key(&self.keys[0])
                 .key(&self.keys[1])
                 .key(&self.keys[2])
@@ -288,15 +373,45 @@ impl LeaseState {
                 .invoke_async(&mut connection),
         )
         .await
-        .map_err(|_| LimitError::Unavailable)??;
-        if wait == -2 {
-            Err(LimitError::Unavailable)
-        } else if wait < 0 {
-            Err(LimitError::Expired)
-        } else if granted > bytes || (wait == 0 && granted == 0) || (wait > 0 && granted != 0) {
-            Err(LimitError::Unavailable)
-        } else {
-            Ok((wait, granted))
+        .map_err(|_| Fault::Transport)??;
+        if wait < 0 {
+            return Err(Fault::Metadata);
+        }
+        if wait > 1000
+            || granted > bytes
+            || (wait == 0 && granted == 0)
+            || (wait > 0 && granted != 0)
+        {
+            return Err(Fault::Transport);
+        }
+        Ok((wait, granted))
+    }
+
+    fn request_close(self: &Arc<Self>, reply: Option<oneshot::Sender<()>>) {
+        self.cancelled.cancel();
+        let last_for_user = {
+            let mut live = self.core.live.lock().unwrap();
+            live.remove(&self.session);
+            !live
+                .values()
+                .filter_map(Weak::upgrade)
+                .any(|state| state.user == self.user && !state.cancelled.is_cancelled())
+        };
+        if last_for_user {
+            self.core
+                .view
+                .lock()
+                .unwrap()
+                .blocked_users
+                .remove(&self.user);
+        }
+        if let Some(sender) = self.core.sender.get() {
+            // A full queue may leave an unconfirmed release until TTL, but the
+            // weak live inventory can no longer renew or restore this session.
+            let _ = sender.try_send(worker::Command::Close {
+                state: self.clone(),
+                reply,
+            });
         }
     }
 }
@@ -305,17 +420,23 @@ pub struct DistributedLease {
     state: Arc<LeaseState>,
 }
 
-// A cancelled future may have consumed tokens before its reply was discarded.
-// Invalidate this lease rather than allowing the caller to repeat that request.
+// An externally abandoned wait must not retry an unknown consume. This only
+// downgrades coordination; explicit session cancellation is a separate token.
 struct WaitGuard<'a> {
     state: &'a LeaseState,
+    epoch: u64,
     completed: bool,
 }
-
 impl Drop for WaitGuard<'_> {
     fn drop(&mut self) {
         if !self.completed {
-            self.state.cancelled.cancel();
+            let _ = self.state.registered_epoch.compare_exchange(
+                self.epoch,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            self.state.core.wake.notify_one();
         }
     }
 }
@@ -325,33 +446,44 @@ impl DistributedLease {
         self.state.cancelled.clone()
     }
 
-    /// One shared token bucket accounts for both directions and all nodes.
-    /// Requests are split into at most 250 ms of credit, never future debt.
-    /// After this returns, the caller still owns actual-transfer accounting.
+    pub fn is_degraded(&self) -> bool {
+        self.state.remote().is_none()
+    }
+
+    /// Local user and node limiters remain active in the caller in all states.
     pub async fn wait(&self, bytes: usize) -> Result<(), LimitError> {
         if self.state.cancelled.is_cancelled() {
-            return Err(self.state.cancellation_error());
+            return Err(LimitError::Cancelled);
         }
         if bytes == 0 {
             return Ok(());
         }
+        let Some(remote) = self.state.remote() else {
+            return Ok(());
+        };
         let mut guard = WaitGuard {
             state: &self.state,
+            epoch: remote.epoch,
             completed: false,
         };
         let mut remaining = bytes;
         while remaining > 0 {
-            let chunk = remaining.min(MAX_CHUNK);
+            if self.state.remote().is_none() {
+                guard.completed = true;
+                return Ok(());
+            }
             let result = tokio::select! {
                 biased;
-                _ = self.state.cancelled.cancelled() => return Err(self.state.cancellation_error()),
-                result = self.state.permit(chunk) => result,
+                _ = self.state.cancelled.cancelled() => { guard.completed = true; return Err(LimitError::Cancelled); },
+                _ = remote.interrupted.cancelled() => { guard.completed = true; return Ok(()); },
+                result = self.state.permit(&remote, remaining.min(MAX_CHUNK)) => result,
             };
             let (delay, granted) = match result {
                 Ok(permission) => permission,
-                Err(error) => {
-                    self.state.fail();
-                    return Err(error);
+                Err(fault) => {
+                    self.state.core.fault(&remote, self.state.user, fault);
+                    guard.completed = true;
+                    return Ok(());
                 }
             };
             if delay == 0 {
@@ -360,7 +492,8 @@ impl DistributedLease {
             }
             tokio::select! {
                 biased;
-                _ = self.state.cancelled.cancelled() => return Err(self.state.cancellation_error()),
+                _ = self.state.cancelled.cancelled() => { guard.completed = true; return Err(LimitError::Cancelled); },
+                _ = remote.interrupted.cancelled() => { guard.completed = true; return Ok(()); },
                 _ = sleep(Duration::from_millis(delay as u64)) => {},
             }
         }
@@ -369,13 +502,97 @@ impl DistributedLease {
     }
 
     pub async fn close(&self) -> Result<(), LimitError> {
-        self.state.cancelled.cancel();
-        self.state.release().await
+        let (reply, response) = oneshot::channel();
+        self.state.request_close(Some(reply));
+        // Cleanup is serialized behind any registration, but a broken Redis
+        // cannot hold proxy shutdown. Expiry covers unconfirmed releases.
+        let _ = timeout(self.state.core.timeout, response).await;
+        Ok(())
     }
 }
 
 impl Drop for DistributedLease {
     fn drop(&mut self) {
-        self.state.cancelled.cancel();
+        self.state.request_close(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bounded_control_queue_does_not_retain_closed_sessions() {
+        let node = Coordinator::new(
+            "redis://127.0.0.1:1/",
+            "bounded",
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        node.core.view.lock().unwrap().offline = true;
+        let mut leases = Vec::new();
+        for _ in 0..2000 {
+            leases.push(
+                node.acquire(1, IpAddr::from([192, 0, 2, 1]), 0, 0, 0.0)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(node.core.sender.get().unwrap().capacity(), 0);
+        assert_eq!(node.core.live.lock().unwrap().len(), 2000);
+        drop(leases);
+        assert!(node.core.live.lock().unwrap().is_empty());
+        let weak = Arc::downgrade(&node.core);
+        drop(node);
+        timeout(Duration::from_secs(1), async {
+            while weak.strong_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker and queued closes must release their Core");
+    }
+
+    #[tokio::test]
+    async fn old_wait_guard_does_not_clear_a_new_registration_epoch() {
+        let node = Coordinator::new(
+            "redis://127.0.0.1:1/",
+            "epoch",
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        node.core.view.lock().unwrap().offline = true;
+        let lease = node
+            .acquire(1, IpAddr::from([192, 0, 2, 1]), 0, 0, 0.0)
+            .await
+            .unwrap();
+        lease.state.registered_epoch.store(2, Ordering::Release);
+        drop(WaitGuard {
+            state: &lease.state,
+            epoch: 1,
+            completed: false,
+        });
+        assert_eq!(lease.state.registered_epoch.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn last_closed_session_clears_user_metadata_degradation() {
+        let node = Coordinator::new(
+            "redis://127.0.0.1:1/",
+            "metadata",
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        node.core.view.lock().unwrap().offline = true;
+        let lease = node
+            .acquire(1, IpAddr::from([192, 0, 2, 1]), 0, 0, 0.0)
+            .await
+            .unwrap();
+        node.core.view.lock().unwrap().blocked_users.insert(1);
+        drop(lease);
+        assert!(!node.core.view.lock().unwrap().blocked_users.contains(&1));
     }
 }

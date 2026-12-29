@@ -50,7 +50,7 @@ async fn invalid_user_and_rate_are_rejected_before_network_access() {
 }
 
 #[tokio::test]
-async fn unavailable_redis_fails_closed_without_leaking_address() {
+async fn unavailable_redis_degrades_once_without_cancelling_proxy_sessions() {
     // Own the TCP listener but never answer, so no other service is contacted.
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = socket.local_addr().unwrap().port();
@@ -62,11 +62,34 @@ async fn unavailable_redis_fails_closed_without_leaking_address() {
         Duration::from_millis(50),
     )
     .unwrap();
-    let result = coordinator
+    let lease = coordinator
         .acquire(1, "192.0.2.1".parse().unwrap(), 1, 1, 0.0)
-        .await;
-    assert!(matches!(result, Err(LimitError::Unavailable)));
-    if let Err(error) = result {
-        assert_eq!(error.to_string(), "distributed_unavailable");
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_millis(100), async {
+        while !coordinator.is_degraded() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(lease.is_degraded());
+    assert!(!lease.cancel_token().is_cancelled());
+    let started = tokio::time::Instant::now();
+    for _ in 0..100 {
+        lease.wait(65_536).await.unwrap();
     }
+    assert!(started.elapsed() < Duration::from_millis(30));
+    let second = tokio::time::timeout(
+        Duration::from_millis(30),
+        coordinator.acquire(1, "192.0.2.2".parse().unwrap(), 1, 1, 0.0),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(second.is_degraded());
+    lease.close().await.unwrap();
+    assert_eq!(lease.wait(1).await, Err(LimitError::Cancelled));
+    assert!(!second.cancel_token().is_cancelled());
+    second.close().await.unwrap();
 }
