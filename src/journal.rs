@@ -79,25 +79,48 @@ impl Journal {
         // Restrict newly created database files before SQLite opens them.
         drop(options.open(&resolved).map_err(|_| JournalError::Storage)?);
         let mut connection = Connection::open(&resolved).map_err(storage)?;
-        connection.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;").map_err(storage)?;
+        // Reject an unexpected mode without rewriting an unrelated database's header.
+        let mode: String = connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .map_err(storage)?;
+        if mode != "delete" {
+            return Err(JournalError::Storage);
+        }
+        connection
+            .execute_batch(
+                "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;",
+            )
+            .map_err(storage)?;
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(storage)?;
         if version != 0 && version != 1 {
             return Err(JournalError::Storage);
         }
-        if version == 0 {
-            let tables: i64 = connection.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |row| row.get(0)).map_err(storage)?;
-            if tables != 0 {
+        let objects: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        if version == 0 && objects != 0 {
+            return Err(JournalError::Storage);
+        }
+        if version == 1 {
+            let tables:i64=connection.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN ('identity','batches','traffic')",[],|row|row.get(0)).map_err(storage)?;
+            if tables != 3 || objects != 3 {
                 return Err(JournalError::Storage);
             }
         }
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY CHECK(id=1), scope TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS batches (id INTEGER PRIMARY KEY AUTOINCREMENT, state TEXT NOT NULL CHECK(state IN ('pending','sending','quarantined')));
-            CREATE TABLE IF NOT EXISTS traffic (batch_id INTEGER NOT NULL REFERENCES batches(id) ON DELETE CASCADE, user_id INTEGER NOT NULL CHECK(user_id>0), u INTEGER NOT NULL CHECK(u>=0), d INTEGER NOT NULL CHECK(d>=0), PRIMARY KEY(batch_id,user_id));").map_err(storage)?;
+        if version == 0 {
+            tx.execute_batch("CREATE TABLE identity (id INTEGER PRIMARY KEY CHECK(id=1), scope TEXT NOT NULL);
+                CREATE TABLE batches (id INTEGER PRIMARY KEY AUTOINCREMENT, state TEXT NOT NULL CHECK(state IN ('pending','sending','quarantined')));
+                CREATE TABLE traffic (batch_id INTEGER NOT NULL REFERENCES batches(id) ON DELETE CASCADE, user_id INTEGER NOT NULL CHECK(user_id>0), u INTEGER NOT NULL CHECK(u>=0), d INTEGER NOT NULL CHECK(d>=0), PRIMARY KEY(batch_id,user_id));").map_err(storage)?;
+        }
         let stored: Option<String> = tx
             .query_row("SELECT scope FROM identity WHERE id=1", [], |row| {
                 row.get(0)

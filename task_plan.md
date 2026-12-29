@@ -20,3 +20,12 @@
 ## 验收边界
 首版先实现现有面板明确支持的 Trojan + TLS。gRPC/XTLS、其他入站协议、ACME、geo 数据和外部代理出站不得标记为已实现。
 本地测试使用合成用户和临时证书，不读取生产凭据。实际节点端口由显式监听配置指定。
+
+## 并行任务（基准 a06f568cb084c826c367448e3407d0108ab50f17）
+- acceptance：分支 codex/20261230-010001/acceptance；独立 worktree；只改 tests/acceptance.rs、tests/server.rs，验证 cargo test --locked --test acceptance --test server。依赖已集成 runtime。
+- docs：分支 codex/20261230-010001/docs；独立 worktree；只改 README.md、examples/、deploy/、.github/workflows/、.dockerignore、Dockerfile；核对配置与 CLI，编写构建和运维文档。依赖已集成 runtime。
+- 主任务拥有 src/、Cargo.toml、Cargo.lock、计划文件和集成。6.3 Astra Ultra 只读审计。
+
+## 已解决的验证错误
+- reqwest no-provider 配置缺少进程 TLS provider：已在 PanelClient 创建客户端前安装库默认 provider，13 项面板测试重跑通过。
+- Python 默认 GBK 读取中文计划失败：统一显式 UTF-8，未覆盖原文件。

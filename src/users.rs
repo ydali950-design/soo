@@ -11,7 +11,7 @@ use std::{
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-/// Aggregate upload+download rate. One bounded chunk may burst per active stream.
+/// Aggregate upload+download rate with at most 100 ms / 16 KiB of idle credit.
 pub struct Limiter {
     rate: f64,
     next: tokio::sync::Mutex<Instant>,
@@ -92,13 +92,20 @@ impl Default for Registry {
 }
 impl Registry {
     pub fn apply(&self, snapshot: UserSnapshot, node_speed: f64) -> Result<(), Error> {
-        if !node_speed.is_finite() || !(0.0..=1_000_000.0).contains(&node_speed) {
-            return Err(Error::Policy);
-        }
         let list = match snapshot {
             UserSnapshot::Disabled => Vec::new(),
             UserSnapshot::Active(v) => v,
         };
+        if list.is_empty() {
+            self.revoke_all();
+            return Ok(());
+        }
+        if !node_speed.is_finite()
+            || !(0.0..=1_000_000.0).contains(&node_speed)
+            || (node_speed > 0.0 && node_speed < 0.001)
+        {
+            return Err(Error::Policy);
+        }
         let mut credentials = std::collections::HashSet::new();
         let mut ids = std::collections::HashSet::new();
         if list.len() > 100_000 {
@@ -117,7 +124,6 @@ impl Registry {
                 || u.speed_mbps < 0.0
                 || u.speed_mbps > 1_000_000.0
                 || (u.speed_mbps > 0.0 && u.speed_mbps < 0.001)
-                || (node_speed > 0.0 && node_speed < 0.001)
             {
                 return Err(Error::Policy);
             }
@@ -265,6 +271,47 @@ impl Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_disabled_snapshot_revokes_even_with_invalid_speed() {
+        for snapshot in [UserSnapshot::Disabled, UserSnapshot::Active(vec![])] {
+            let registry = Registry::default();
+            let user = user();
+            registry
+                .apply(UserSnapshot::Active(vec![user.clone()]), 0.0)
+                .unwrap();
+            let old = registry
+                .acquire(&user.credential, "192.0.2.1".parse().unwrap())
+                .unwrap();
+            registry.apply(snapshot, f64::MAX).unwrap();
+            assert!(old.user.cancel.is_cancelled());
+            assert!(
+                registry
+                    .acquire(&user.credential, "192.0.2.1".parse().unwrap())
+                    .is_err()
+            );
+        }
+    }
+    #[tokio::test]
+    async fn limiter_paces_combined_bytes_without_per_packet_timer_drift() {
+        let one = Arc::new(Limiter::new(0.08));
+        let other = Arc::new(Limiter::new(0.0));
+        let begin = Instant::now();
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..2 {
+            let one = one.clone();
+            let other = other.clone();
+            tasks.spawn(async move {
+                for _ in 0..25 {
+                    one.wait(&other, 100).await;
+                }
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+        assert!(begin.elapsed() >= Duration::from_millis(450));
+        assert!(begin.elapsed() < Duration::from_secs(3));
+    }
     fn user() -> User {
         User {
             id: 7,

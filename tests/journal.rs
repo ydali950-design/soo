@@ -338,13 +338,20 @@ fn missing_scope_or_unrecognized_database_is_never_adopted() {
     let unrelated = dir.path().join("unrelated.db");
     let connection = Connection::open(&unrelated).unwrap();
     connection
-        .execute_batch("CREATE TABLE unrelated (id INTEGER);")
+        .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE unrelated (id INTEGER);")
         .unwrap();
     drop(connection);
     assert!(matches!(
         Journal::open(&unrelated, SCOPE),
         Err(JournalError::Storage)
     ));
+    let connection = Connection::open(&unrelated).unwrap();
+    assert_eq!(
+        connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "wal"
+    );
 }
 
 #[test]
@@ -388,5 +395,54 @@ fn quarantine_inflight_preserves_pending_and_holds_process_lock() {
             pending: 1,
             quarantined: 2
         }
+    );
+}
+
+#[test]
+fn nonempty_and_damaged_databases_are_rejected_without_creating_tables() {
+    for sql in [
+        "CREATE TABLE unrelated(id INTEGER)",
+        "CREATE TABLE sqlite3_settings(id INTEGER)",
+        "CREATE VIEW unrelated AS SELECT 1 AS id",
+    ] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("external.db");
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(sql).unwrap();
+        drop(c);
+        assert!(matches!(
+            Journal::open(&path, SCOPE),
+            Err(JournalError::Storage)
+        ));
+        let c = Connection::open(&path).unwrap();
+        assert_eq!(
+            c.query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE name='identity'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+    }
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("damaged.db");
+    drop(Journal::open(&path, SCOPE).unwrap());
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch("DROP TABLE traffic").unwrap();
+    drop(c);
+    assert!(matches!(
+        Journal::open(&path, SCOPE),
+        Err(JournalError::Storage)
+    ));
+    let c = Connection::open(&path).unwrap();
+    assert_eq!(
+        c.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE name='traffic'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
     );
 }

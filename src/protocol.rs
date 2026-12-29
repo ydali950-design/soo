@@ -140,6 +140,18 @@ pub async fn write_endpoint<W: AsyncWrite + Unpin>(w: &mut W, e: &Endpoint) -> R
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn textual_ip_addresses_are_checked_as_ips() {
+        for name in ["127.0.0.1", "::ffff:127.0.0.1", "2001:db8::1"] {
+            let mut raw = vec![3, name.len() as u8];
+            raw.extend_from_slice(name.as_bytes());
+            raw.extend_from_slice(&443u16.to_be_bytes());
+            assert_eq!(
+                read_endpoint(&mut raw.as_slice()).await.unwrap().host,
+                Host::Ip(name.parse().unwrap())
+            );
+        }
+    }
+    #[tokio::test]
     async fn fragmented_request_keeps_payload() {
         let (mut tx, mut rx) = tokio::io::duplex(8);
         let sender = tokio::spawn(async move {

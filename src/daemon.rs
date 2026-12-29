@@ -148,8 +148,14 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<(), Stri
     }
     let users = Arc::new(Registry::default());
     let meter = Arc::new(Meter::default());
-    let node = panel.node().await.map_err(|e| e.to_string())?;
-    let snapshot = panel.users().await.map_err(|e| e.to_string())?;
+    let initial = async {
+        Ok::<_, String>((
+            panel.node().await.map_err(|e| e.to_string())?,
+            panel.users().await.map_err(|e| e.to_string())?,
+        ))
+    };
+    let (node, snapshot) =
+        tokio::select! {biased;_=shutdown.cancelled()=>return Ok(()),result=initial=>result?};
     users
         .apply(snapshot, node.speed_mbps)
         .map_err(|e| e.to_string())?;
@@ -175,6 +181,15 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<(), Stri
         stop.clone(),
     ));
     let last_sync = Arc::new(Mutex::new(Some(Instant::now())));
+    let mut stale_task = {
+        let config = config.clone();
+        let state = state.clone();
+        let last_sync = last_sync.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            tokio::select! {biased;_=stop.cancelled()=>{},_=stale_loop(&config,&state,&last_sync)=>{}}
+        })
+    };
     let started = Instant::now();
     tracing::info!(
         event = "listening",
@@ -187,7 +202,8 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<(), Stri
             result=&mut server_task=>(result.map_err(|_|"listener_task_failed".to_string()).and_then(|v|v.map_err(|e|e.to_string())),true),
             result=sync_loop(&config,&panel,&state,&last_sync,revisions)=>(result,false),
             result=report_loop(&config,&panel,&state,&mut journal,started)=>(result,false),
-            _=stale_loop(&config,&state,&last_sync)=>(Err("stale_monitor_stopped".into()),false),
+            _=&mut stale_task=>(Err("stale_monitor_stopped".into()),false),
+            _=alive_loop(&panel,&state)=>(Err("alive_monitor_stopped".into()),false),
         }
     };
     stop.cancel();
@@ -196,8 +212,22 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<(), Stri
         let _ = server_task.await;
     }
     // Keep the process lock through the last durable checkpoint and bounded send.
+    if !stale_task.is_finished() {
+        let _ = stale_task.await;
+    }
     journal.quarantine_inflight().map_err(|e| e.to_string())?;
-    let final_flush = report_once(&panel, &state, &mut journal, false).await;
+    let final_flush = match tokio::time::timeout(
+        Duration::from_secs(20),
+        report_once(&panel, &state, &mut journal, false),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            journal.quarantine_inflight().map_err(|e| e.to_string())?;
+            Err("shutdown_traffic_deadline_exceeded".into())
+        }
+    };
     tracing::info!(event = "stopped", node_id = config.panel.node_id);
     result.and(final_flush)
 }
@@ -310,8 +340,25 @@ async fn report_once(
             }
         }
     }
-    if let Err(e) = panel.report_alive(&alive).await {
-        tracing::warn!(event="alive_report_failed",reason=%e);
-    }
     Ok(())
+}
+async fn alive_loop(panel: &PanelClient, state: &ServerState) {
+    let mut timer = tokio::time::interval(Duration::from_secs(30));
+    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    timer.tick().await;
+    loop {
+        timer.tick().await;
+        let alive = state.users.alive();
+        if alive.is_empty() {
+            continue;
+        }
+        match tokio::time::timeout(Duration::from_secs(20), panel.report_alive(&alive)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(event="alive_report_failed",reason=%e),
+            Err(_) => tracing::warn!(
+                event = "alive_report_failed",
+                reason = "request_deadline_exceeded"
+            ),
+        }
+    }
 }
