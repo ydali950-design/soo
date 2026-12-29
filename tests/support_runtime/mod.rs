@@ -282,6 +282,12 @@ pub struct Fixture {
 }
 impl Fixture {
     pub async fn new(case: Case, binary: &Path) -> Self {
+        Self::with_proxy(case, binary, false).await
+    }
+    pub async fn new_ssr_proxy(binary: &Path) -> Self {
+        Self::with_proxy(Case::Ssr, binary, true).await
+    }
+    async fn with_proxy(case: Case, binary: &Path, required_proxy: bool) -> Self {
         let files = tempfile::tempdir().unwrap();
         let panel = Panel::new(case).await;
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -297,6 +303,11 @@ impl Fixture {
         // SSR binds UDP at the same address. Verify both are available while reserved.
         let udp_reservation = UdpSocket::bind(address).await.unwrap();
         let config_path = files.path().join("soo.toml");
+        let proxy_config = if required_proxy {
+            "[server.proxy_protocol]\nmode='required'\ntrusted_cidrs=['127.0.0.1/32']\n"
+        } else {
+            ""
+        };
         std::fs::write(
             &config_path,
             format!(
@@ -322,6 +333,7 @@ idle_timeout_secs=60
 max_udp_targets=8
 max_udp_sockets=16
 block_private_addresses=false
+{proxy_config}
 [state]
 database='traffic.sqlite3'
 "#,
@@ -345,6 +357,9 @@ database='traffic.sqlite3'
     pub async fn start(&self) -> Process {
         Process::start(&self.config_path).await
     }
+    pub fn address(&self) -> SocketAddr {
+        self.config.server.listen
+    }
     pub fn assert_empty_journal(&self) {
         let journal =
             Journal::open(&self.config.state.database, &daemon::scope(&self.config)).unwrap();
@@ -352,12 +367,15 @@ database='traffic.sqlite3'
         assert_eq!((summary.pending, summary.quarantined), (0, 0));
     }
     pub async fn peer(&self) -> Peer {
+        self.peer_via_port(self.config.server.listen.port()).await
+    }
+    pub async fn peer_via_port(&self, proxy_port: u16) -> Peer {
         let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = reservation.local_addr().unwrap();
         let dir = self.files.path().join("mihomo");
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("mihomo.yaml");
-        std::fs::write(&path,format!("mixed-port: {}\nallow-lan: false\nbind-address: 127.0.0.1\nmode: rule\nlog-level: warning\nipv6: false\nproxies:\n{}rules:\n  - MATCH,soo-runtime\n",address.port(),self.case.proxy(self.config.server.listen.port(),&self.fingerprint))).unwrap();
+        std::fs::write(&path,format!("mixed-port: {}\nallow-lan: false\nbind-address: 127.0.0.1\nmode: rule\nlog-level: warning\nipv6: false\nproxies:\n{}rules:\n  - MATCH,soo-runtime\n",address.port(),self.case.proxy(proxy_port,&self.fingerprint))).unwrap();
         drop(reservation);
         let log = std::fs::File::create(dir.join("client.log")).unwrap();
         let mut child = Command::new(&self.binary)
@@ -396,6 +414,68 @@ impl Peer {
     pub async fn stop(&mut self) {
         self.child.kill().await.unwrap();
         self.child.wait().await.unwrap();
+    }
+}
+
+/// One sequential test flow. Each client datagram receives a complete HAProxy
+/// v2 IPv4/DGRAM header; only the unwrapped server reply goes back to that peer.
+pub struct ProxyDatagramRelay {
+    pub address: SocketAddr,
+    task: JoinHandle<(usize, usize, usize)>,
+}
+impl ProxyDatagramRelay {
+    pub async fn start(server: SocketAddr, packets: usize) -> Self {
+        assert!(server.ip().is_loopback());
+        let SocketAddr::V4(destination) = server else {
+            panic!("this fixture requires an IPv4 loopback server")
+        };
+        let frontend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = frontend.local_addr().unwrap();
+        let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        backend.connect(server).await.unwrap();
+        let task = tokio::spawn(async move {
+            let mut input = [0; 65536];
+            let mut response = [0; 65536];
+            let mut received = 0;
+            let mut returned = 0;
+            let mut header_bytes = 0;
+            for _ in 0..packets {
+                let (size, peer) = frontend.recv_from(&mut input).await.unwrap();
+                assert!(peer.ip().is_loopback());
+                let mut packet = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
+                packet.extend_from_slice(&[0x21, 0x12, 0, 12]);
+                // A documentation-only address proves the response must use the
+                // actual relay peer instead of trying to reach the asserted IP.
+                packet.extend_from_slice(&[192, 0, 2, 7]);
+                packet.extend_from_slice(&destination.ip().octets());
+                packet.extend_from_slice(&peer.port().to_be_bytes());
+                packet.extend_from_slice(&destination.port().to_be_bytes());
+                assert_eq!(packet.len(), 28);
+                header_bytes += packet.len();
+                packet.extend_from_slice(&input[..size]);
+                assert_eq!(backend.send(&packet).await.unwrap(), packet.len());
+                received += 1;
+                let size = backend.recv(&mut response).await.unwrap();
+                assert_eq!(
+                    frontend.send_to(&response[..size], peer).await.unwrap(),
+                    size
+                );
+                returned += 1;
+            }
+            (received, returned, header_bytes)
+        });
+        Self { address, task }
+    }
+    pub async fn finish(mut self) -> (usize, usize, usize) {
+        timeout(Duration::from_secs(5), &mut self.task)
+            .await
+            .expect("PROXY v2 relay completion deadline")
+            .unwrap()
+    }
+}
+impl Drop for ProxyDatagramRelay {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
