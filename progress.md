@@ -15,3 +15,8 @@
 
 - 完整集成后本地验证通过：cargo fmt、Clippy（-D warnings）、74 项自动化测试；1 项外部 Mihomo 互通另外显式执行通过。Windows release 二进制构建成功。
 - README、示例、systemd 部署及固定 Action SHA 的 Linux/Windows CI 已集成；下一步推送并收集远程 CI。
+
+- GitHub CI #52571973097 完成且成功：Linux x86_64 与 Windows x86_64 的 fmt、Clippy、74 项自动化测试、release 构建及产物上传均通过。验证提交 332f6a9075c65a7713d7a11c69a63cd1297aabdf。
+- 已下载两平台 CI 产物；Linux ELF 及本地 Windows ZIP 已核对压缩包/哈希。输出在相邻 soo-artifacts 目录，不提交二进制或测试证书。
+- 四个实施 Worktree 已在检查干净且补丁全部集成后非强制清理，对应分支保留。
+- 本次最后提交仅更新 Markdown 交付记录，使用 [skip ci] 避免重复构建同一代码。未修改运行代码、依赖、测试或工作流。

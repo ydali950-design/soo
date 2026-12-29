@@ -52,3 +52,20 @@ cargo test --locked --test mihomo -- --ignored
 本地 Windows release 构建及 `soo --version`、`soo --help` 已通过。systemd 实机服务启动和生产面板/负载尚未执行。
 
 本地最终验证：`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`（74 项通过；外部客户端用例默认忽略但已另行通过）、`cargo build --release --locked` 均成功。
+
+## 并行集成与清理
+
+| 任务 | 分支 | 提交 | 集成与验收 |
+| --- | --- | --- | --- |
+| panel | codex/20261230-003739/panel | 25947d2c405bcf9b8b194545294708950621e5e3 | 已集成；面板/账本测试通过 |
+| routing | codex/20261230-003739/routing | 322dadbfb78b6b6a0e00f4ba043b55325d498874 | 已集成；18 项路由测试通过 |
+| acceptance | codex/20261230-010001/acceptance | 285dfce6ea0955877578591309854b7a1269432c | 已集成并补取消回归；8 项进程及 10 项服务测试通过 |
+| docs | codex/20261230-010001/docs | 7dbc4e726ba4fd7315ff04df16bcca5237abd30e | 已集成；示例 check、actionlint、TOML/YAML 校验通过 |
+
+四个独立 Worktree 均在检查干净且 `git cherry` 证明补丁已集成后，由主任务使用非强制 `git worktree remove` 清理。保留对应 Git 分支及提交用于追溯，没有删除用户工作区。
+
+## GitHub 双平台结果
+
+[CI #52571973097](https://github.com/ydali950-design/soo/actions/runs/52571973097) 在提交 `332f6a9075c65a7713d7a11c69a63cd1297aabdf` 上成功完成。Linux x86_64 GNU 与 Windows x86_64 MSVC 均通过格式、Clippy、74 项默认测试和 release 构建，并上传二进制及示例。外部 Mihomo 用例默认忽略，其 Windows 独立执行结果已记录在前文。
+
+最后的 Markdown 交付记录提交不改变已通过 CI 的程序代码、依赖、测试和工作流，因此不重复运行 CI。生产节点部署、systemd 服务实机启动、生产负载和 Linux 外部客户端互通仍未执行。
