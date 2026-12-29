@@ -86,5 +86,9 @@ jobs:
             examples/
             deploy/
             README.md
+            docs/
+            src/vmess/LICENSE
+            src/ssr/LICENSE
+            src/ssr/NOTICE.md
           if-no-files-found: error
           retention-days: 14

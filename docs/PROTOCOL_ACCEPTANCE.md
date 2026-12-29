@@ -29,7 +29,20 @@ Redis 必须使用专用实例和 `maxmemory-policy noeviction`。部分租约�
 
 平台为 Windows x86_64，Intel Core i5-12600K（10 核/16 线程），Rust 1.96.0 release。独立客户端、服务端和 echo 目标均在同一机器。短样本在进程及 SOCKS 连接建立后计时，核对完整数据，上下行有效载荷相加计算 Mbps。
 
-短样本只能作为本机回环基线，受调度、缓存和同机客户端开销影响；不等于单向公网下载速度、长期稳定性或部署容量。独立持续负载用例与结果在完成后记录于此。
+短样本只能作为本机回环基线，受调度、缓存和同机客户端开销影响；不等于单向公网下载速度、长期稳定性或部署容量。
+
+随后在 `cb30456b0cefb0cd30aecf6ef66ac82463d21ef6` 上执行每组合 30 秒、8 worker 持续负载。每连接严格校验 8 MiB 双向有效载荷后重建连接；计时包含连接轮换和到达 30 秒时在途传输的收尾。结果如下，吞吐是上下行相加的本机回环 Mbps：
+
+| 配置 | 实际秒数 | 完整连接数 | 双向合计 Mbps | 上行/下行各计费字节（含负载后 UDP） |
+| --- | ---: | ---: | ---: | ---: |
+| VMess AES-128-GCM | 30.104 | 958 | 4271.15 | 8,036,287,706 |
+| VMess ChaCha20-Poly1305 | 30.227 | 772 | 3427.94 | 6,476,006,618 |
+| SSR 指定多用户组合 | 30.293 | 434 | 1922.93 | 3,640,657,114 |
+| Trojan TLS | 30.111 | 1093 | 4871.98 | 9,168,749,786 |
+
+每组在停机前实际收到 **6 次非零周期上报**，另有 1 次停机尾量上报；两向总量均精确等于完整连接数 × 8 MiB + UDP 1242 字节。测试自动要求停机前至少两次非零上报，因此仅停机时一次上报不能通过。停机账本均为空，同账本重启无重复上报；负载结束后 UDP 再验通过。
+
+5 秒上报间隔只用于模拟面板测试，不是生产配置建议。正式面板统计口径仍应参照 README。四组只是各 30 秒的有限负载验收，没有小时级压力测试、CPU/内存容量测量或公网 A/B 结论。
 
 ## 独立客户端版本
 
@@ -68,6 +81,7 @@ Windows 独立客户端验收，路径须指向已准备的客户端：
 $env:SOO_TEST_MIHOMO = '<独立客户端绝对路径>'
 $env:SOO_TEST_RUNTIME_REPORT = '<短样本结果 JSON 绝对路径>'
 $env:SOO_TEST_RUNTIME_PROXY_REPORT = '<PROXY UDP 结果 JSON 绝对路径>'
+$env:SOO_TEST_SUSTAINED_DIR = '<持续负载日志目录绝对路径>'
 cargo test --release --locked --test runtime_mihomo -- --ignored --test-threads=1 --nocapture
 ```
 
@@ -80,6 +94,12 @@ cargo test --locked --test server -- --ignored --test-threads=1
 ```
 
 Linux CI 已配置上述 Redis 验收；外部 Mihomo 测试须显式提供程序，默认测试和 CI 不会自动执行。脱敏本地报告与日志保存在被 Git 忽略的 `.local/acceptance-final/`。
+
+本地最终默认测试 117 项通过，格式检查、Clippy（全部 target、警告视为错误）和 release 构建通过，两个新协议示例均输出 `configuration_valid`。三个外部客户端正式运行层用例另行串行执行，全部通过（142.54 秒），包含短样本、可信 PROXY UDP、四组合持续负载。6.3 Astra Ultra 又复算了首轮负载的实际 POST、ACK 时间与吞吐，之后增加停机前非零上报断言并完整复跑通过。
+
+[GitHub CI #52599637463](https://github.com/ydali950-design/soo/actions/runs/52599637463) 在 `9efe32ed7b6fc059aba76941a37dd30612553bc9` 上成功：Linux/Windows 各 117 项默认测试、格式、Clippy 和 release 构建通过；Linux 另有 12 项真实 Redis 协调器和 2 项服务测试通过。两平台二进制已下载，Windows CI 产物的版本及 VMess/SSR 配置检查再次通过。
+
+此后仅加强手动验收用例断言、更新文档及补充产物文档/许可证清单，产品 `src/`、`Cargo.toml`、`Cargo.lock` 与 CI 提交一致；手动用例、Clippy、格式和新增清单检查已在本地完成，不重复构建相同产品代码。交付包保留 CI 二进制并附上本轮文档、协议许可和来源清单。
 
 ## 尚未完成的环境验收
 
