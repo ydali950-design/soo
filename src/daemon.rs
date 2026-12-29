@@ -1,6 +1,7 @@
 use crate::{
     Error,
     config::Config,
+    inbound::{Inbound, ReplayCaches},
     journal::Journal,
     panel::PanelClient,
     routing::RouteTable,
@@ -51,12 +52,26 @@ impl Revisions {
     fn load(config: &Config, state: &ServerState) -> Result<Self, Error> {
         let raw = route_bytes(config.routes.as_deref())?;
         let routes = raw.as_ref().map(|v| Sha256::digest(v).into());
-        let (cert, key) = tls_bytes(config)?;
-        let tls = tls_revision(&cert, &key);
+        let (cert, key) = if config.server.protocol == crate::model::InboundProtocol::Trojan {
+            tls_bytes(config)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let tls = if config.server.protocol == crate::model::InboundProtocol::Trojan {
+            tls_revision(&cert, &key)
+        } else {
+            [0; 32]
+        };
         let new_routes = parse_routes(raw.as_deref())?;
-        let new_tls = server::tls_from_bytes(&cert, &key)?;
+        let new_tls = if config.server.protocol == crate::model::InboundProtocol::Trojan {
+            Some(server::tls_from_bytes(&cert, &key)?)
+        } else {
+            None
+        };
         *state.routes.write().unwrap() = new_routes;
-        *state.tls.write().unwrap() = new_tls;
+        if let Some(new_tls) = new_tls {
+            *state.tls.write().unwrap() = Some(new_tls);
+        }
         Ok(Self { routes, tls })
     }
     fn refresh_routes(&mut self, config: &Config, state: &ServerState) -> Result<(), Error> {
@@ -70,11 +85,14 @@ impl Revisions {
         Ok(())
     }
     fn refresh_tls(&mut self, config: &Config, state: &ServerState) -> Result<(), Error> {
+        if config.server.protocol != crate::model::InboundProtocol::Trojan {
+            return Ok(());
+        }
         let (cert, key) = tls_bytes(config)?;
         let revision = tls_revision(&cert, &key);
         if revision != self.tls {
             let new = server::tls_from_bytes(&cert, &key)?;
-            *state.tls.write().unwrap() = new;
+            *state.tls.write().unwrap() = Some(new);
             self.tls = revision;
         }
         Ok(())
@@ -97,8 +115,10 @@ pub fn check(config: &Config) -> Result<(), String> {
         config.panel.allow_http_loopback,
     )
     .map_err(|e| e.to_string())?;
-    server::tls_config(&config.server.certificate, &config.server.private_key)
-        .map_err(|e| e.to_string())?;
+    if config.server.protocol == crate::model::InboundProtocol::Trojan {
+        server::tls_config(&config.server.certificate, &config.server.private_key)
+            .map_err(|e| e.to_string())?;
+    }
     parse_routes(
         route_bytes(config.routes.as_deref())
             .map_err(|e| e.to_string())?
@@ -149,24 +169,58 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<(), Stri
     let users = Arc::new(Registry::default());
     let meter = Arc::new(Meter::default());
     let initial = async {
+        let node = panel.node().await.map_err(|e| e.to_string())?;
+        if node.protocol != config.server.protocol {
+            return Err("panel_protocol_mismatch".to_string());
+        }
         Ok::<_, String>((
-            panel.node().await.map_err(|e| e.to_string())?,
-            panel.users().await.map_err(|e| e.to_string())?,
+            node,
+            panel
+                .users_for(config.server.protocol)
+                .await
+                .map_err(|e| e.to_string())?,
         ))
     };
     let (node, snapshot) =
         tokio::select! {biased;_=shutdown.cancelled()=>return Ok(()),result=initial=>result?};
+    let replays = ReplayCaches::default();
+    let inbound = Arc::new(Inbound::build(&snapshot, &replays).map_err(|e| e.to_string())?);
     users
-        .apply(snapshot, node.speed_mbps)
+        .apply(snapshot.users, node.speed_mbps)
         .map_err(|e| e.to_string())?;
+    let distributed = if let Some(configured) = &config.distributed {
+        let url = std::env::var(&configured.url_env)
+            .map_err(|_| "distributed_url_missing".to_string())?;
+        Some(server::SharedLimits {
+            coordinator: crate::distributed::Coordinator::new(
+                &url,
+                &configured.namespace,
+                Duration::from_secs(configured.lease_secs),
+                Duration::from_secs(configured.timeout_secs),
+            )
+            .map_err(|e| e.to_string())?,
+            max_connections: configured.max_connections_per_user,
+        })
+    } else {
+        None
+    };
     let state = Arc::new(ServerState {
         users: users.clone(),
         meter: meter.clone(),
         routes: RwLock::new(Arc::new(RouteTable::direct())),
         tls: RwLock::new(
-            server::tls_config(&config.server.certificate, &config.server.private_key)
-                .map_err(|e| e.to_string())?,
+            if config.server.protocol == crate::model::InboundProtocol::Trojan {
+                Some(
+                    server::tls_config(&config.server.certificate, &config.server.private_key)
+                        .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            },
         ),
+        inbound: RwLock::new(inbound),
+        replays,
+        distributed,
     });
     let revisions = Revisions::load(&config, &state).map_err(|e| e.to_string())?;
     let listener = TcpListener::bind(config.server.listen)
@@ -245,12 +299,22 @@ async fn sync_loop(
         timer.tick().await;
         let update = async {
             let node = panel.node().await.map_err(|e| e.to_string())?;
-            let snapshot = panel.users().await.map_err(|e| e.to_string())?;
+            if node.protocol != config.server.protocol {
+                state.users.revoke_all();
+                *last_sync.lock().unwrap() = None;
+                return Err("panel_protocol_mismatch".to_string());
+            }
+            let snapshot = panel
+                .users_for(config.server.protocol)
+                .await
+                .map_err(|e| e.to_string())?;
+            let inbound = Inbound::build(&snapshot, &state.replays).map_err(|e| e.to_string())?;
             let mut synced = last_sync.lock().unwrap();
             state
                 .users
-                .apply(snapshot, node.speed_mbps)
+                .apply(snapshot.users, node.speed_mbps)
                 .map_err(|e| e.to_string())?;
+            *state.inbound.write().unwrap() = Arc::new(inbound);
             *synced = Some(Instant::now());
             Ok::<(), String>(())
         };

@@ -53,7 +53,10 @@ async fn independent_client_tcp_and_udp_with_pinned_test_certificate() {
         users,
         meter: Arc::new(Meter::default()),
         routes: RwLock::new(Arc::new(RouteTable::direct())),
-        tls: RwLock::new(server::tls_config(&cert_path, &key_path).unwrap()),
+        tls: RwLock::new(Some(server::tls_config(&cert_path, &key_path).unwrap())),
+        inbound: RwLock::new(Arc::new(soo::inbound::Inbound::trojan())),
+        replays: Default::default(),
+        distributed: None,
     });
     let config = ServerConfig {
         listen: address,

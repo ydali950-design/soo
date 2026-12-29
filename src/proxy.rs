@@ -27,10 +27,34 @@ pub async fn read_source(
         }
         b'\r' => {
             let bytes = read_v2(stream).await?;
-            parse_v2(&bytes, peer).ok_or(Error::ProxyProtocol)
+            parse_v2(&bytes, peer, false).ok_or(Error::ProxyProtocol)
         }
         _ => Err(Error::ProxyProtocol),
     }
+}
+
+/// PROXY v2 datagrams carry one complete header per packet. The reply is sent
+/// to the real transport peer; the asserted source is used only for policy.
+pub fn datagram_source<'a>(
+    bytes: &'a [u8],
+    peer: SocketAddr,
+    config: &ProxyProtocolConfig,
+) -> Result<(SocketAddr, &'a [u8]), Error> {
+    if config.mode == ProxyProtocolMode::Disabled {
+        return Ok((peer, bytes));
+    }
+    if !trusted(peer.ip(), config) {
+        return Err(Error::ProxyProtocolUntrusted);
+    }
+    if bytes.len() < 16 {
+        return Err(Error::ProxyProtocol);
+    }
+    let size = 16 + u16::from_be_bytes([bytes[14], bytes[15]]) as usize;
+    if size > V2_LIMIT || size > bytes.len() {
+        return Err(Error::ProxyProtocol);
+    }
+    let source = parse_v2(&bytes[..size], peer, true).ok_or(Error::ProxyProtocol)?;
+    Ok((source, &bytes[size..]))
 }
 
 async fn read_v1(stream: &mut TcpStream) -> Result<Vec<u8>, Error> {
@@ -103,7 +127,7 @@ fn parse_port(raw: &str) -> Option<u16> {
     raw.parse().ok()
 }
 
-fn parse_v2(bytes: &[u8], peer: SocketAddr) -> Option<SocketAddr> {
+fn parse_v2(bytes: &[u8], peer: SocketAddr, datagram: bool) -> Option<SocketAddr> {
     if bytes.len() < 16 || bytes[..12] != V2_SIGNATURE {
         return None;
     }
@@ -118,13 +142,16 @@ fn parse_v2(bytes: &[u8], peer: SocketAddr) -> Option<SocketAddr> {
     if bytes[12] != 0x21 {
         return None;
     }
-    match family {
-        0x11 if len >= 12 => {
+    if family & 0x0f != if datagram { 2 } else { 1 } {
+        return None;
+    }
+    match family >> 4 {
+        1 if len >= 12 => {
             let source = IpAddr::from([bytes[16], bytes[17], bytes[18], bytes[19]]);
             let port = u16::from_be_bytes([bytes[24], bytes[25]]);
             Some(SocketAddr::new(source, port))
         }
-        0x21 if len >= 36 => {
+        2 if len >= 36 => {
             let mut ip = [0u8; 16];
             ip.copy_from_slice(&bytes[16..32]);
             let port = u16::from_be_bytes([bytes[48], bytes[49]]);
@@ -145,6 +172,31 @@ mod tests {
             mode,
             trusted_cidrs: vec!["127.0.0.0/8".parse().unwrap()],
         }
+    }
+
+    #[test]
+    fn v2_transport_family_length_and_payload() {
+        let peer = "127.0.0.1:4567".parse().unwrap();
+        let mut packet = V2_SIGNATURE.to_vec();
+        packet.extend_from_slice(&[
+            0x21, 0x12, 0, 12, 192, 0, 2, 7, 198, 51, 100, 1, 4, 210, 1, 187,
+        ]);
+        let header = packet.clone();
+        packet.extend_from_slice(b"payload");
+        let (source, body) =
+            datagram_source(&packet, peer, &cfg(ProxyProtocolMode::Required)).unwrap();
+        assert_eq!(source, "192.0.2.7:1234".parse().unwrap());
+        assert_eq!(body, b"payload");
+        assert!(parse_v2(&header, peer, false).is_none());
+        assert!(datagram_source(&packet[..20], peer, &cfg(ProxyProtocolMode::Required)).is_err());
+        let mut tcp = header;
+        tcp[13] = 0x11;
+        assert_eq!(parse_v2(&tcp, peer, false), Some(source));
+        assert!(datagram_source(&tcp, peer, &cfg(ProxyProtocolMode::Required)).is_err());
+        assert_eq!(
+            datagram_source(b"plain", peer, &cfg(ProxyProtocolMode::Disabled)).unwrap(),
+            (peer, b"plain".as_slice())
+        );
     }
 
     #[tokio::test]

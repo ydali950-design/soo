@@ -36,20 +36,12 @@ pub struct ServerState {
     pub replays: ReplayCaches,
     pub distributed: Option<SharedLimits>,
 }
+#[derive(Clone)]
 pub struct SharedLimits {
     pub coordinator: crate::distributed::Coordinator,
     pub max_connections: u32,
 }
 
-enum Relay {
-    Tcp(BoxIo, Endpoint),
-    TrojanUdp(BoxIo),
-    PacketUdp {
-        reader: Box<dyn PacketReader>,
-        writer: Box<dyn PacketWriter>,
-        destination: Endpoint,
-    },
-}
 pub fn tls_config(cert: &Path, key: &Path) -> Result<Arc<TlsConfig>, Error> {
     let cert = crate::config::read_limited(cert, 512 * 1024).map_err(|_| Error::TlsConfig)?;
     let key = crate::config::read_limited(key, 64 * 1024).map_err(|_| Error::TlsConfig)?;
@@ -101,20 +93,44 @@ pub async fn serve(
 ) -> Result<(), Error> {
     let limit = Arc::new(Semaphore::new(config.max_connections));
     let udp_budget = Arc::new(Semaphore::new(config.max_udp_sockets));
+    let datagrams = if config.protocol == InboundProtocol::Ssr {
+        Some(Arc::new(UdpSocket::bind(listener.local_addr()?).await?))
+    } else {
+        None
+    };
+    let datagram_stop = CancellationToken::new();
+    let datagram_task = async {
+        if let Some(socket) = datagrams {
+            ssr_datagrams(
+                socket,
+                &config,
+                &state,
+                limit.clone(),
+                udp_budget.clone(),
+                &datagram_stop,
+            )
+            .await
+        } else {
+            datagram_stop.cancelled().await;
+            Ok(())
+        }
+    };
+    tokio::pin!(datagram_task);
     let mut tasks = JoinSet::new();
-    let result = loop {
+    let (result, datagram_finished) = loop {
         tokio::select! { biased;
-            _=shutdown.cancelled()=>break Ok(()),
+            _=shutdown.cancelled()=>break (Ok(()), false),
+            result=&mut datagram_task=>break (result, true),
             completed=tasks.join_next(),if !tasks.is_empty()=>{
                 if let Some(Err(_))=completed {tracing::warn!(event="session_task_failed");}
             },
             accepted=listener.accept()=>{
                 let (socket,source)=match accepted{Ok(v)=>v,Err(e)=>{
                     if matches!(e.kind(),std::io::ErrorKind::ConnectionAborted|std::io::ErrorKind::ConnectionReset|std::io::ErrorKind::Interrupted|std::io::ErrorKind::WouldBlock){
-                        tokio::select!{_=shutdown.cancelled()=>break Ok(()),_=tokio::time::sleep(Duration::from_millis(50))=>{}}
+                        tokio::select!{_=shutdown.cancelled()=>break (Ok(()), false),_=tokio::time::sleep(Duration::from_millis(50))=>{}}
                         continue;
                     }
-                    break Err(Error::Io)
+                    break (Err(Error::Io), false)
                 }};
                 let Ok(permit)=limit.clone().try_acquire_owned() else{drop(socket);continue};
                 let config=config.clone();let state=state.clone();let shutdown=shutdown.clone();let udp_budget=udp_budget.clone();
@@ -128,6 +144,10 @@ pub async fn serve(
     // Dropping a JoinSet aborts every owned task, including in-progress handshakes.
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+    datagram_stop.cancel();
+    if !datagram_finished {
+        let _ = datagram_task.await;
+    }
     result
 }
 async fn connection(
@@ -138,40 +158,83 @@ async fn connection(
     udp_budget: Arc<Semaphore>,
 ) -> Result<(), Error> {
     socket.set_nodelay(true)?;
-    let tls = state.tls.read().unwrap().clone();
     let handshake = async {
         let source = crate::proxy::read_source(&mut socket, source, &config.proxy_protocol).await?;
-        let mut tls = TlsAcceptor::from(tls)
-            .accept(socket)
-            .await
-            .map_err(|_| Error::Protocol)?;
-        let request = protocol::read_request(&mut tls).await?;
-        Ok::<_, Error>((tls, request, source))
+        let inbound = state.inbound.read().unwrap().clone();
+        if !inbound.matches(config.protocol) {
+            return Err(Error::Config);
+        }
+        match (&inbound.kind, config.protocol) {
+            (Kind::Disabled, InboundProtocol::Trojan) | (Kind::Trojan, InboundProtocol::Trojan) => {
+                let tls_config = state.tls.read().unwrap().clone().ok_or(Error::TlsConfig)?;
+                let tls = TlsAcceptor::from(tls_config)
+                    .accept(socket)
+                    .await
+                    .map_err(|_| Error::Protocol)?;
+                let mut tls = tls;
+                let request = protocol::read_request(&mut tls).await?;
+                let mut lease = state.users.acquire(&request.credential, source.ip())?;
+                lease.distributed = distributed_lease(&state, &lease).await?;
+                Ok::<_, Error>((
+                    Channel::Tcp(Box::new(tls)),
+                    request.destination,
+                    request.transport,
+                    lease,
+                    true,
+                ))
+            }
+            (Kind::Vmess(auth), InboundProtocol::Vmess) => {
+                let session = crate::vmess::accept(Box::new(socket), auth).await?;
+                let credential = inbound.credential(session.user_id)?;
+                let mut lease = state.users.acquire(credential, source.ip())?;
+                lease.distributed = distributed_lease(&state, &lease).await?;
+                Ok((
+                    session.channel,
+                    session.destination,
+                    session.transport,
+                    lease,
+                    false,
+                ))
+            }
+            (Kind::Ssr(auth), InboundProtocol::Ssr) => {
+                let session = crate::ssr::accept(Box::new(socket), auth).await?;
+                let credential = inbound.credential(session.user_id)?;
+                let mut lease = state.users.acquire(credential, source.ip())?;
+                lease.distributed = distributed_lease(&state, &lease).await?;
+                Ok((
+                    session.channel,
+                    session.destination,
+                    session.transport,
+                    lease,
+                    false,
+                ))
+            }
+            _ => Err(Error::Config),
+        }
     };
-    let (mut tls, request, source) = timeout(
+    let (channel, destination, transport, lease, trojan) = timeout(
         Duration::from_secs(config.handshake_timeout_secs),
         handshake,
     )
     .await
     .map_err(|_| Error::Timeout)??;
-    let lease = state.users.acquire(&request.credential, source.ip())?;
     let activity = Activity::new();
     let transfer = async {
-        match request.transport {
-            Transport::Tcp => {
-                let outbound = select(&state, &request.destination, Transport::Tcp, &lease)?;
+        match (channel, transport) {
+            (Channel::Tcp(mut stream), Transport::Tcp) => {
+                let outbound = select(&state, &destination, Transport::Tcp, &lease)?;
                 let mut upstream = timeout(
                     Duration::from_secs(config.connect_timeout_secs),
                     connect_tcp(
                         &outbound,
-                        &request.destination,
+                        &destination,
                         &lease,
                         config.block_private_addresses,
                     ),
                 )
                 .await
                 .map_err(|_| Error::Timeout)??;
-                let (mut cr, mut cw) = tokio::io::split(&mut tls);
+                let (mut cr, mut cw) = tokio::io::split(&mut stream);
                 let (mut sr, mut sw) = upstream.split();
                 tokio::try_join!(
                     pump(&mut cr, &mut sw, true, &lease, &state.meter, &activity),
@@ -179,14 +242,74 @@ async fn connection(
                 )?;
                 Ok(())
             }
-            Transport::Udp => udp(&mut tls, &config, &state, &lease, &activity, udp_budget).await,
+            (Channel::Tcp(stream), Transport::Udp) if trojan => {
+                let (reader, writer) = tokio::io::split(stream);
+                udp(
+                    DatagramInput::Trojan(reader),
+                    DatagramOutput::Trojan(writer),
+                    &config,
+                    &state,
+                    &lease,
+                    &activity,
+                    udp_budget,
+                )
+                .await
+            }
+            (Channel::Udp { reader, writer }, Transport::Udp) => {
+                udp(
+                    DatagramInput::Fixed(reader, destination),
+                    DatagramOutput::Fixed(writer),
+                    &config,
+                    &state,
+                    &lease,
+                    &activity,
+                    udp_budget,
+                )
+                .await
+            }
+            _ => Err(Error::Protocol),
         }
     };
-    tokio::select! { biased;
+    let shared_cancel = shared_cancel(&lease);
+    let result = tokio::select! { biased;
         _=lease.user.cancel.cancelled()=>Err(Error::Revoked),
+        _=shared_cancel.cancelled()=>Err(Error::Revoked),
         _=activity.expired(Duration::from_secs(config.idle_timeout_secs))=>Err(Error::Timeout),
         result=transfer=>result,
+    };
+    if let Some(shared) = &lease.distributed {
+        let _ = shared.close().await;
     }
+    result
+}
+
+fn shared_cancel(lease: &Lease) -> CancellationToken {
+    lease
+        .distributed
+        .as_ref()
+        .map(|v| v.cancel_token())
+        .unwrap_or_default()
+}
+
+async fn distributed_lease(
+    state: &ServerState,
+    lease: &Lease,
+) -> Result<Option<crate::distributed::DistributedLease>, Error> {
+    let Some(shared) = &state.distributed else {
+        return Ok(None);
+    };
+    shared
+        .coordinator
+        .acquire(
+            lease.user.policy.id,
+            lease.source,
+            lease.user.policy.max_ips,
+            shared.max_connections,
+            lease.user.policy.speed_mbps,
+        )
+        .await
+        .map(Some)
+        .map_err(Error::from)
 }
 fn select(
     state: &ServerState,
@@ -336,7 +459,7 @@ async fn write_counted<W: AsyncWrite + Unpin>(
             .chunk_size()
             .min(lease.node_limiter.chunk_size()),
     ) {
-        wait_rate(lease, chunk.len(), activity).await;
+        wait_rate(lease, chunk.len(), activity).await?;
         let mut sent = 0;
         while sent < chunk.len() {
             let n = w.write(&chunk[sent..]).await?;
@@ -351,7 +474,7 @@ async fn write_counted<W: AsyncWrite + Unpin>(
     w.flush().await?;
     Ok(())
 }
-async fn wait_rate(lease: &Lease, bytes: usize, activity: &Activity) {
+async fn wait_rate(lease: &Lease, bytes: usize, activity: &Activity) -> Result<(), Error> {
     let size = lease
         .user
         .limiter
@@ -360,14 +483,23 @@ async fn wait_rate(lease: &Lease, bytes: usize, activity: &Activity) {
     let mut remaining = bytes;
     while remaining > 0 {
         let n = remaining.min(size);
-        let wait = lease.user.limiter.wait(&lease.node_limiter, n);
+        let wait = async {
+            if let Some(shared) = &lease.distributed {
+                shared.wait(n).await?;
+                lease.node_limiter.wait_one(n).await;
+            } else {
+                lease.user.limiter.wait(&lease.node_limiter, n).await;
+            }
+            Ok::<(), Error>(())
+        };
         tokio::pin!(wait);
         let mut ticks = tokio::time::interval(Duration::from_millis(250));
         loop {
-            tokio::select! {biased;_= &mut wait=>break,_=ticks.tick()=>activity.touch()}
+            tokio::select! {biased;result= &mut wait=>{result?;break},_=ticks.tick()=>activity.touch()}
         }
         remaining -= n;
     }
+    Ok(())
 }
 async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     r: &mut R,
@@ -398,21 +530,82 @@ impl Drop for UdpTarget {
         self.task.abort();
     }
 }
-async fn udp<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
+enum DatagramInput {
+    Trojan(tokio::io::ReadHalf<BoxIo>),
+    Fixed(Box<dyn PacketReader>, Endpoint),
+    Queued(mpsc::Receiver<Datagram>),
+}
+impl DatagramInput {
+    async fn read(&mut self) -> Result<Option<Datagram>, Error> {
+        match self {
+            Self::Trojan(reader) => protocol::read_datagram(reader).await.map(Some),
+            Self::Fixed(reader, destination) => {
+                Ok(reader.read_packet().await?.map(|payload| Datagram {
+                    destination: destination.clone(),
+                    payload,
+                }))
+            }
+            Self::Queued(reader) => Ok(reader.recv().await),
+        }
+    }
+}
+enum DatagramOutput {
+    Trojan(tokio::io::WriteHalf<BoxIo>),
+    Fixed(Box<dyn PacketWriter>),
+    Ssr(Arc<UdpSocket>, SocketAddr, Arc<crate::ssr::Authenticator>),
+}
+impl DatagramOutput {
+    async fn write(
+        &mut self,
+        frame: Datagram,
+        lease: &Lease,
+        meter: &Meter,
+        activity: &Activity,
+    ) -> Result<(), Error> {
+        match self {
+            Self::Trojan(writer) => {
+                protocol::write_endpoint(writer, &frame.destination).await?;
+                writer.write_u16(frame.payload.len() as u16).await?;
+                writer.write_all(b"\r\n").await?;
+                write_counted(writer, &frame.payload, false, lease, meter, activity).await?;
+            }
+            Self::Fixed(writer) => {
+                wait_rate(lease, frame.payload.len(), activity).await?;
+                writer.write_packet(&frame.payload).await?;
+                meter.add(lease.user.policy.id, false, frame.payload.len())?;
+                activity.touch();
+            }
+            Self::Ssr(socket, peer, auth) => {
+                let packet = crate::ssr::encode_udp(auth, &frame.destination, &frame.payload)?;
+                wait_rate(lease, frame.payload.len(), activity).await?;
+                if socket.send_to(&packet, *peer).await? != packet.len() {
+                    return Err(Error::Io);
+                }
+                meter.add(lease.user.policy.id, false, frame.payload.len())?;
+                activity.touch();
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn udp(
+    mut reader: DatagramInput,
+    mut writer: DatagramOutput,
     config: &ServerConfig,
     state: &ServerState,
     lease: &Lease,
     activity: &Activity,
     budget: Arc<Semaphore>,
 ) -> Result<(), Error> {
-    let (mut reader, mut writer) = tokio::io::split(stream);
     let (send, mut receive) = mpsc::channel::<Datagram>(4);
     let (failed, mut failures) = mpsc::channel::<()>(1);
     let upload = async {
         let mut sockets: HashMap<(SocketAddr, SocketAddr), UdpTarget> = HashMap::new();
         loop {
-            let frame = protocol::read_datagram(&mut reader).await?;
+            let Some(frame) = reader.read().await? else {
+                return Ok(());
+            };
             activity.touch();
             let stale: Vec<_> = sockets
                 .iter()
@@ -464,7 +657,7 @@ async fn udp<S: AsyncRead + AsyncWrite + Unpin>(
                 sockets.insert(key, UdpTarget { socket, last, task });
             }
             let target = sockets.get(&key).ok_or(Error::Io)?;
-            wait_rate(lease, frame.payload.len(), activity).await;
+            wait_rate(lease, frame.payload.len(), activity).await?;
             let n = target.socket.send(&frame.payload).await?;
             state.meter.add(lease.user.policy.id, true, n)?;
             *target.last.lock().unwrap() = Instant::now();
@@ -473,28 +666,88 @@ async fn udp<S: AsyncRead + AsyncWrite + Unpin>(
                 return Err(Error::Io);
             }
         }
-        #[allow(unreachable_code)]
-        Ok::<(), Error>(())
     };
     let download = async {
         while let Some(frame) = receive.recv().await {
-            protocol::write_endpoint(&mut writer, &frame.destination).await?;
-            writer.write_u16(frame.payload.len() as u16).await?;
-            writer.write_all(b"\r\n").await?;
-            write_counted(
-                &mut writer,
-                &frame.payload,
-                false,
-                lease,
-                &state.meter,
-                activity,
-            )
-            .await?;
+            writer.write(frame, lease, &state.meter, activity).await?;
         }
         Ok::<(), Error>(())
     };
     // Failure cancels DNS, throttling and both relay halves, including any partial frame.
-    tokio::select! {biased;_=failures.recv()=>Err(Error::Io),result=async{tokio::try_join!(upload,download)?;Ok::<(),Error>(())}=>result}
+    tokio::select! {biased;_=failures.recv()=>Err(Error::Io),result=upload=>result,result=download=>result}
+}
+
+/// Each authenticated SSR UDP association shares the same policy, meter and
+/// resource budgets as TCP. Unauthenticated datagrams never create a task.
+async fn ssr_datagrams(
+    socket: Arc<UdpSocket>,
+    config: &ServerConfig,
+    state: &Arc<ServerState>,
+    limit: Arc<Semaphore>,
+    budget: Arc<Semaphore>,
+    stop: &CancellationToken,
+) -> Result<(), Error> {
+    type Key = (SocketAddr, SocketAddr, u64, String);
+    let mut associations: HashMap<Key, mpsc::Sender<Datagram>> = HashMap::new();
+    let mut tasks = JoinSet::new();
+    let mut bytes = vec![0u8; 65536];
+    let result = loop {
+        tokio::select! { biased;
+            _=stop.cancelled()=>break Ok(()),
+            done=tasks.join_next(),if !tasks.is_empty()=>{
+                match done {
+                    Some(Ok(key)) => { associations.remove(&key); }
+                    Some(Err(_)) => break Err(Error::Io),
+                    None => {}
+                }
+            }
+            received=socket.recv_from(&mut bytes)=>{
+                let (size, peer) = match received { Ok(value) => value, Err(_) => break Err(Error::Io) };
+                let (source, packet) = match crate::proxy::datagram_source(&bytes[..size], peer, &config.proxy_protocol) {
+                    Ok(v) => v, Err(_) => continue,
+                };
+                let inbound = state.inbound.read().unwrap().clone();
+                let Kind::Ssr(auth) = &inbound.kind else { continue; };
+                let decoded = match crate::ssr::decode_udp(auth, packet) { Ok(v) => v, Err(_) => continue };
+                let credential = match inbound.credential(decoded.user_id) { Ok(v) => v, Err(_) => continue };
+                let key = (peer, source, decoded.user_id, credential.to_string());
+                let frame = Datagram { destination: decoded.destination, payload: decoded.payload };
+                if let Some(send) = associations.get(&key) {
+                    let _ = send.try_send(frame);
+                    continue;
+                }
+                let Ok(permit) = limit.clone().try_acquire_owned() else { continue; };
+                let Ok(mut lease) = state.users.acquire(credential, source.ip()) else { continue; };
+                let (send, receive) = mpsc::channel(4);
+                if send.try_send(frame).is_err() { continue; }
+                associations.insert(key.clone(), send);
+                let config = config.clone(); let state = state.clone(); let budget = budget.clone();
+                let socket = socket.clone(); let auth = auth.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    let session = async {
+                        lease.distributed = distributed_lease(&state, &lease).await?;
+                        let activity = Activity::new();
+                        let shared_cancel = shared_cancel(&lease);
+                        let result = tokio::select! { biased;
+                            _=lease.user.cancel.cancelled()=>Err(Error::Revoked),
+                            _=shared_cancel.cancelled()=>Err(Error::Revoked),
+                            _=activity.expired(Duration::from_secs(config.idle_timeout_secs))=>Err(Error::Timeout),
+                            result=udp(DatagramInput::Queued(receive), DatagramOutput::Ssr(socket, peer, auth),
+                                &config, &state, &lease, &activity, budget)=>result,
+                        };
+                        if let Some(shared) = &lease.distributed { let _ = shared.close().await; }
+                        result
+                    };
+                    if let Err(error) = session.await { tracing::debug!(event="udp_association_closed",reason=%error); }
+                    key
+                });
+            }
+        }
+    };
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    result
 }
 async fn udp_receive(
     socket: Arc<UdpSocket>,

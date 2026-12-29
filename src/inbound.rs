@@ -21,8 +21,8 @@ impl Default for ReplayCaches {
 pub enum Kind {
     Disabled,
     Trojan,
-    Vmess(vmess::Authenticator),
-    Ssr(ssr::Authenticator),
+    Vmess(Arc<vmess::Authenticator>),
+    Ssr(Arc<ssr::Authenticator>),
 }
 
 pub struct Inbound {
@@ -47,17 +47,17 @@ impl Inbound {
         let kind = match &snapshot.authentication {
             Authentication::Disabled => Kind::Disabled,
             Authentication::Trojan => Kind::Trojan,
-            Authentication::Vmess(users) => Kind::Vmess(vmess::Authenticator::new(
+            Authentication::Vmess(users) => Kind::Vmess(Arc::new(vmess::Authenticator::new(
                 users
                     .iter()
                     .map(|(id, uuid)| vmess::Identity::new(*id, *uuid))
                     .collect::<Result<Vec<_>, _>>()?,
                 replays.vmess.clone(),
-            )?),
+            )?)),
             Authentication::Ssr {
                 carrier_password,
                 users,
-            } => Kind::Ssr(ssr::Authenticator::with_replay_cache(
+            } => Kind::Ssr(Arc::new(ssr::Authenticator::with_replay_cache(
                 ssr::Carrier {
                     password: carrier_password.clone(),
                 },
@@ -69,7 +69,7 @@ impl Inbound {
                     })
                     .collect(),
                 replays.ssr.clone(),
-            )?),
+            )?)),
         };
         Ok(Self { kind, credentials })
     }
@@ -84,7 +84,8 @@ impl Inbound {
     pub fn matches(&self, protocol: InboundProtocol) -> bool {
         matches!(
             (&self.kind, protocol),
-            (Kind::Trojan, InboundProtocol::Trojan)
+            (Kind::Disabled, _)
+                | (Kind::Trojan, InboundProtocol::Trojan)
                 | (Kind::Vmess(_), InboundProtocol::Vmess)
                 | (Kind::Ssr(_), InboundProtocol::Ssr)
         )

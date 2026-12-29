@@ -59,7 +59,10 @@ impl Fixture {
             users,
             meter: Arc::new(Meter::default()),
             routes: RwLock::new(Arc::new(RouteTable::direct())),
-            tls: RwLock::new(server::tls_config(&cert, &key).unwrap()),
+            tls: RwLock::new(Some(server::tls_config(&cert, &key).unwrap())),
+            inbound: RwLock::new(Arc::new(soo::inbound::Inbound::trojan())),
+            replays: Default::default(),
+            distributed: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
