@@ -521,3 +521,82 @@ async fn three_runtime_nodes_share_connection_limit_and_accept_after_release() {
         fixture.finish().await;
     }
 }
+
+#[tokio::test]
+#[ignore = "requires disposable plaintext Redis via SOO_TEST_REDIS_URL"]
+async fn established_redis_socket_timeout_preserves_payload_and_recovers_without_client_reconnect()
+{
+    let url = std::env::var("SOO_TEST_REDIS_URL").unwrap();
+    let mut redis = redis_connection(&url).await;
+    let transport = RedisTransport::start(Some(&url), Mode::Forward).await;
+    let ns = format!("runtime-held-socket-{:032x}", rand::random::<u128>());
+    let f = local_fixture(
+        settings(&transport.url, &ns),
+        0.0,
+        8.0,
+        0,
+        32,
+        Default::default(),
+    )
+    .await;
+    let (mut original, mut upstream) = tcp_pair(&f).await;
+    exchange(&mut original, &mut upstream, b"healthy").await;
+    let key = format!("soo:{{{ns}:u:7}}:leases");
+    let initial: Vec<(String, f64)> = redis.zrange_withscores(&key, 0, -1).await.unwrap();
+    assert_eq!(
+        initial.len(),
+        1,
+        "initial healthy admission was not registered"
+    );
+    let previous_deadline = initial[0].1;
+
+    // No socket is closed here. The existing Redis copy future is retained but unpolled.
+    transport.set_mode(Mode::Hold).await;
+    upstream.write_all(b"held-download").await.unwrap();
+    let mut first_byte = [0];
+    assert!(
+        timeout(request_timeout() / 2, original.read(&mut first_byte))
+            .await
+            .is_err(),
+        "the held Redis command did not remain pending before its deadline"
+    );
+    let mut payload = [0; 13];
+    timeout(
+        request_timeout() * 3 + Duration::from_secs(5),
+        original.read_exact(&mut payload),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(&payload, b"held-download");
+    let (mut new_client, mut new_upstream) = tcp_pair(&f).await;
+    exchange(&mut new_client, &mut new_upstream, b"new").await;
+    assert_meter(&f, 10, 23);
+
+    // Reset only the forwarding transport; neither proxy client reconnects.
+    transport.set_mode(Mode::Forward).await;
+    timeout(
+        lease_ttl(request_timeout()) + request_timeout() + Duration::from_secs(15),
+        async {
+            loop {
+                let restored: Vec<(String, f64)> =
+                    redis.zrange_withscores(&key, 0, -1).await.unwrap();
+                if restored.len() == 2
+                    && restored
+                        .iter()
+                        .all(|(_, expiry)| *expiry > previous_deadline)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        },
+    )
+    .await
+    .expect("both original and new sessions did not regain refreshed remote leases");
+    exchange(&mut original, &mut upstream, b"restored").await;
+    exchange(&mut new_client, &mut new_upstream, b"ready").await;
+    assert_meter(&f, 13, 13);
+    f.finish().await;
+    transport.finish().await;
+}
