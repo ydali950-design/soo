@@ -1,0 +1,11 @@
+/target/
+/.local/
+/.env
+*.db
+*.db-shm
+*.db-wal
+*.pem
+*.key
+/config.toml
+/reference/
+*.log
