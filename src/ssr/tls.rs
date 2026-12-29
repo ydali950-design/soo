@@ -97,6 +97,7 @@ pub(super) async fn accept(mut io: BoxIo, auth: &Authenticator) -> Result<Record
         payload: Vec::new(),
         payload_used: 0,
         position: 0,
+        closed: false,
         output: Pending::default(),
     })
 }
@@ -116,6 +117,7 @@ pub(super) struct RecordStream {
     payload: Vec<u8>,
     payload_used: usize,
     position: usize,
+    closed: bool,
     output: Pending,
 }
 
@@ -126,6 +128,9 @@ impl AsyncRead for RecordStream {
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if this.closed {
+            return Poll::Ready(Ok(()));
+        }
         if out.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
@@ -144,6 +149,10 @@ impl AsyncRead for RecordStream {
                     &mut this.header_used,
                     true
                 ))? {
+                    return Poll::Ready(Ok(()));
+                }
+                if this.header[0] == 0x15 && this.header[1..3] == [3, 3] {
+                    this.closed = true;
                     return Poll::Ready(Ok(()));
                 }
                 if this.header[..3] != [0x17, 3, 3] {

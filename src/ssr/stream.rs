@@ -17,6 +17,9 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 pub(super) fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "ssr_frame_invalid")
 }
+fn invalid_stage(stage: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, stage)
+}
 
 /// Stateful exact reads: cancellation of an outer read future does not discard
 /// partially consumed network bytes.
@@ -246,11 +249,11 @@ impl AsyncRead for AuthStream {
                     &crypto::mac(&key, &this.header[..2])[..2],
                     &this.header[2..],
                 ) {
-                    return Poll::Ready(Err(invalid()));
+                    return Poll::Ready(Err(invalid_stage("ssr_header_mac")));
                 }
                 let length = u16::from_le_bytes([this.header[0], this.header[1]]) as usize;
                 if !(9..8192).contains(&length) {
-                    return Poll::Ready(Err(invalid()));
+                    return Poll::Ready(Err(invalid_stage("ssr_frame_length")));
                 }
                 this.frame = this.header.to_vec();
                 this.frame.resize(length, 0);
@@ -269,24 +272,24 @@ impl AsyncRead for AuthStream {
                 &crypto::mac(&key, &this.frame[..length - 4])[..4],
                 &this.frame[length - 4..],
             ) {
-                return Poll::Ready(Err(invalid()));
+                return Poll::Ready(Err(invalid_stage("ssr_frame_mac")));
             }
             let padding = if this.frame[4] == 255 {
                 let n = u16::from_le_bytes([this.frame[5], this.frame[6]]) as usize;
                 if n < 3 {
-                    return Poll::Ready(Err(invalid()));
+                    return Poll::Ready(Err(invalid_stage("ssr_padding_length")));
                 }
                 n
             } else {
                 let n = this.frame[4] as usize;
                 if n == 0 {
-                    return Poll::Ready(Err(invalid()));
+                    return Poll::Ready(Err(invalid_stage("ssr_padding_marker")));
                 }
                 n
             };
             let start = 4 + padding;
             if start > length - 4 {
-                return Poll::Ready(Err(invalid()));
+                return Poll::Ready(Err(invalid_stage("ssr_padding_range")));
             }
             this.plaintext = this.frame[start..length - 4].to_vec();
             this.position = 0;
