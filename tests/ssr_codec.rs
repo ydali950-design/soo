@@ -1,0 +1,497 @@
+//! Protocol boundary tests. UDP golden bytes were produced independently with
+//! Python hashlib/hmac and cryptography's ChaCha20 implementation.
+use aes::{
+    Aes128,
+    cipher::{BlockEncrypt, KeyInit},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use chacha20::{
+    ChaCha20,
+    cipher::{KeyIvInit, StreamCipher, StreamCipherSeek},
+};
+use hmac::{Hmac, Mac};
+use md5::{Digest, Md5};
+use sha1::Sha1;
+use soo::{
+    Error,
+    model::{Endpoint, Host},
+    ssr::{self, Authenticator, Carrier, Identity, ReplayCache},
+    wire::{Channel, Session},
+};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
+    task::JoinHandle,
+    time::timeout,
+};
+
+const CARRIER: &str = "fixture-carrier";
+const PASSWORD: &str = "fixture-user";
+const GOLDEN: &str = "000102030405060708090a0b6eaed80c5b5f80f18cc199bbc98d6265008b05e3ca255577e3a4caeaf9e05ce0d627a1";
+fn carrier_key() -> [u8; 32] {
+    hex::decode("383f6fa3932b32e8a05d87873f5ebe7b0e54606c2c4bf810bf29b46bdf2c8749")
+        .unwrap()
+        .try_into()
+        .unwrap()
+}
+fn user_key() -> [u8; 20] {
+    Sha1::digest(PASSWORD.as_bytes()).into()
+}
+fn mac(key: &[u8], bytes: &[u8]) -> [u8; 20] {
+    let mut m = <Hmac<Sha1> as Mac>::new_from_slice(key).unwrap();
+    m.update(bytes);
+    m.finalize().into_bytes().into()
+}
+fn auth() -> Authenticator {
+    Authenticator::new(
+        Carrier {
+            password: CARRIER.into(),
+        },
+        vec![Identity {
+            user_id: 77,
+            password: PASSWORD.into(),
+        }],
+    )
+    .unwrap()
+}
+fn destination() -> Endpoint {
+    Endpoint {
+        host: Host::Name("example.test".into()),
+        port: 443,
+    }
+}
+
+#[test]
+fn independent_udp_golden_and_real_identity() {
+    let packet = hex::decode(GOLDEN).unwrap();
+    let decoded = ssr::decode_udp(&auth(), &packet).unwrap();
+    assert_eq!(decoded.user_id, 77);
+    assert_eq!(decoded.destination, destination());
+    assert_eq!(decoded.payload, b"udp-fixture");
+}
+
+#[test]
+fn udp_empty_payload_and_one_character_domain_are_valid() {
+    let mut body = vec![3, 1, b'a', 0, 53];
+    body.extend_from_slice(&77u32.to_le_bytes());
+    body.extend_from_slice(&mac(&user_key(), &body)[..4]);
+    let iv = [6; 12];
+    ChaCha20::new((&carrier_key()).into(), (&iv).into()).apply_keystream(&mut body);
+    let mut packet = iv.to_vec();
+    packet.extend_from_slice(&body);
+    assert_eq!(packet.len(), 25);
+    let decoded = ssr::decode_udp(&auth(), &packet).unwrap();
+    assert_eq!(
+        decoded.destination,
+        Endpoint {
+            host: Host::Name("a".into()),
+            port: 53
+        }
+    );
+    assert!(decoded.payload.is_empty());
+}
+
+#[test]
+fn udp_tampering_unknown_identity_and_truncation_fail() {
+    let packet = hex::decode(GOLDEN).unwrap();
+    for length in 0..packet.len() {
+        assert!(ssr::decode_udp(&auth(), &packet[..length]).is_err());
+    }
+    for offset in 0..packet.len() {
+        let mut changed = packet.clone();
+        changed[offset] ^= 1;
+        assert!(ssr::decode_udp(&auth(), &changed).is_err());
+    }
+    let empty = Authenticator::new(
+        Carrier {
+            password: CARRIER.into(),
+        },
+        vec![],
+    )
+    .unwrap();
+    assert!(matches!(ssr::decode_udp(&empty, &packet), Err(Error::Auth)));
+    let wrong = Authenticator::new(
+        Carrier {
+            password: CARRIER.into(),
+        },
+        vec![Identity {
+            user_id: 77,
+            password: "different".into(),
+        }],
+    )
+    .unwrap();
+    assert!(matches!(ssr::decode_udp(&wrong, &packet), Err(Error::Auth)));
+    assert!(ssr::decode_udp(&auth(), &vec![0; 65508]).is_err());
+}
+
+#[test]
+fn udp_response_uses_carrier_mac_and_fresh_iv() {
+    let first = ssr::encode_udp(&auth(), &destination(), b"response").unwrap();
+    let second = ssr::encode_udp(&auth(), &destination(), b"response").unwrap();
+    assert_ne!(&first[..12], &second[..12]);
+    let mut plain = first[12..].to_vec();
+    ChaCha20::new_from_slices(&carrier_key(), &first[..12])
+        .unwrap()
+        .apply_keystream(&mut plain);
+    let n = plain.len();
+    assert_eq!(&plain[n - 4..], &mac(&carrier_key(), &plain[..n - 4])[..4]);
+    assert_ne!(&plain[n - 4..], &mac(&user_key(), &plain[..n - 4])[..4]);
+    assert!(plain[..n - 4].ends_with(b"response"));
+    assert!(ssr::encode_udp(&auth(), &destination(), &vec![0; 65507]).is_err());
+    assert!(
+        ssr::encode_udp(
+            &auth(),
+            &Endpoint {
+                host: Host::Name("bad name".into()),
+                port: 443
+            },
+            b""
+        )
+        .is_err()
+    );
+    assert!(
+        ssr::encode_udp(
+            &auth(),
+            &Endpoint {
+                host: Host::Ip("127.0.0.1".parse().unwrap()),
+                port: 0
+            },
+            b""
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn identity_validation_has_no_uid_truncation_or_carrier_fallback() {
+    for id in [0, u32::MAX as u64 + 1] {
+        assert!(
+            Authenticator::new(
+                Carrier {
+                    password: CARRIER.into()
+                },
+                vec![Identity {
+                    user_id: id,
+                    password: PASSWORD.into()
+                }]
+            )
+            .is_err()
+        );
+    }
+    let identity = Identity {
+        user_id: 77,
+        password: PASSWORD.into(),
+    };
+    assert!(
+        Authenticator::new(
+            Carrier {
+                password: CARRIER.into()
+            },
+            vec![identity.clone(), identity]
+        )
+        .is_err()
+    );
+    assert!(ReplayCache::new(0).is_err());
+}
+
+fn record(kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![kind, 3, 3];
+    out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    out.extend_from_slice(body);
+    out
+}
+async fn read_record(client: &mut DuplexStream) -> (u8, Vec<u8>) {
+    let mut header = [0; 5];
+    client.read_exact(&mut header).await.unwrap();
+    let mut body = vec![0; u16::from_be_bytes([header[3], header[4]]) as usize];
+    client.read_exact(&mut body).await.unwrap();
+    (header[0], body)
+}
+
+struct Fixture {
+    timestamp: u32,
+    connection: u32,
+    user: u32,
+    inner_mac_bad: bool,
+    padding_bad: bool,
+    finish_bad: bool,
+    hello_nonce: u32,
+}
+impl Fixture {
+    fn valid(n: u32) -> Self {
+        Self {
+            timestamp: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as u32,
+            connection: n,
+            user: 77,
+            inner_mac_bad: false,
+            padding_bad: false,
+            finish_bad: false,
+            hello_nonce: n,
+        }
+    }
+}
+
+async fn start(
+    auth: Authenticator,
+    fixture: &Fixture,
+    initial: &[u8],
+    followup: &[u8],
+) -> (JoinHandle<Result<Session, Error>>, DuplexStream) {
+    let (server, mut client) = tokio::io::duplex(65536);
+    let task = tokio::spawn(async move { ssr::accept(Box::new(server), &auth).await });
+    let mut key = carrier_key().to_vec();
+    key.extend_from_slice(&[9; 32]);
+    let mut random = vec![17; 22];
+    random[..4].copy_from_slice(&Fixture::valid(0).timestamp.to_be_bytes());
+    random[4..8].copy_from_slice(&fixture.hello_nonce.to_le_bytes());
+    random.extend_from_slice(&mac(&key, &random)[..10]);
+    let mut hello = vec![3, 3];
+    hello.extend_from_slice(&random);
+    hello.push(32);
+    hello.extend_from_slice(&[9; 32]);
+    hello.extend_from_slice(&[0, 2, 0xc0, 0x2f, 1, 0, 0, 0]);
+    let mut handshake = vec![1, 0];
+    handshake.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+    handshake.extend_from_slice(&hello);
+    let mut encoded = record(0x16, &handshake);
+    encoded[2] = 1;
+    for byte in encoded {
+        client.write_u8(byte).await.unwrap();
+    }
+    // Verify server authentication independently, including the complete
+    // ServerHello + ChangeCipherSpec + Finished transcript MAC.
+    let (kind, hello) = read_record(&mut client).await;
+    assert_eq!(kind, 0x16);
+    assert_eq!(&hello[28..38], &mac(&key, &hello[6..28])[..10]);
+    let mut server_transcript = record(kind, &hello);
+    let (kind, ccs) = read_record(&mut client).await;
+    server_transcript.extend_from_slice(&record(kind, &ccs));
+    assert_eq!((kind, ccs), (0x14, vec![1]));
+    let (kind, finished) = read_record(&mut client).await;
+    assert_eq!(kind, 0x16);
+    server_transcript.extend_from_slice(&record(kind, &finished));
+    let n = server_transcript.len();
+    assert_eq!(
+        &server_transcript[n - 10..],
+        &mac(&key, &server_transcript[..n - 10])[..10]
+    );
+    let mut finished = vec![0x14, 3, 3, 0, 1, 1, 0x16, 3, 3, 0, 32];
+    finished.extend_from_slice(&[3; 22]);
+    finished.extend_from_slice(&mac(&key, &finished)[..10]);
+    if fixture.finish_bad {
+        let n = finished.len();
+        finished[n - 1] ^= 1;
+    }
+    client.write_all(&finished).await.unwrap();
+    if fixture.finish_bad {
+        return (task, client);
+    }
+    let iv = [5; 12];
+    let mut mac_key = iv.to_vec();
+    mac_key.extend_from_slice(&carrier_key());
+    let mut header = fixture.timestamp.to_le_bytes().to_vec();
+    header.extend_from_slice(&11u32.to_le_bytes());
+    header.extend_from_slice(&fixture.connection.to_le_bytes());
+    header.extend_from_slice(&((35 + initial.len()) as u16).to_le_bytes());
+    header.extend_from_slice(&(if fixture.padding_bad { 65535u16 } else { 0 }).to_le_bytes());
+    let aes_key = Md5::digest((STANDARD.encode(user_key()) + "auth_aes128_sha1").as_bytes());
+    let aes = Aes128::new(&aes_key);
+    let mut block = <[u8; 16]>::try_from(header.as_slice()).unwrap().into();
+    aes.encrypt_block(&mut block);
+    let mut plaintext = vec![0x55];
+    plaintext.extend_from_slice(&mac(&mac_key, &plaintext)[..6]);
+    let mut user_header = fixture.user.to_le_bytes().to_vec();
+    user_header.extend_from_slice(&block);
+    user_header.extend_from_slice(&mac(&mac_key, &user_header)[..4]);
+    plaintext.extend_from_slice(&user_header);
+    plaintext.extend_from_slice(initial);
+    plaintext.extend_from_slice(&mac(&user_key(), &plaintext)[..4]);
+    if fixture.inner_mac_bad {
+        let n = plaintext.len();
+        plaintext[n - 1] ^= 1;
+    }
+    plaintext.extend_from_slice(followup);
+    let mut cipher = ChaCha20::new((&carrier_key()).into(), (&iv).into());
+    cipher.apply_keystream(&mut plaintext);
+    let mut encrypted = iv.to_vec();
+    encrypted.extend_from_slice(&plaintext);
+    // Every IV/header can be fragmented across application records and bytes.
+    for slice in encrypted.chunks(3) {
+        for byte in record(0x17, slice) {
+            if client.write_u8(byte).await.is_err() {
+                return (task, client);
+            }
+        }
+    }
+    (task, client)
+}
+
+fn frame(sequence: u32, payload: &[u8], long_padding: bool) -> Vec<u8> {
+    let mut key = user_key().to_vec();
+    key.extend_from_slice(&sequence.to_le_bytes());
+    let padding = if long_padding { 300 } else { 1 };
+    let mut output = ((payload.len() + 8 + padding) as u16)
+        .to_le_bytes()
+        .to_vec();
+    output.extend_from_slice(&mac(&key, &output)[..2]);
+    if long_padding {
+        output.push(255);
+        output.extend_from_slice(&(padding as u16).to_le_bytes());
+        output.extend(std::iter::repeat_n(91, padding - 3));
+    } else {
+        output.push(1);
+    }
+    output.extend_from_slice(payload);
+    output.extend_from_slice(&mac(&key, &output)[..4]);
+    output
+}
+
+#[tokio::test]
+async fn fragmented_iv_endpoint_and_long_padding_preserve_payload() {
+    let raw = [
+        vec![3, 12],
+        b"example.test".to_vec(),
+        443u16.to_be_bytes().to_vec(),
+        b"first".to_vec(),
+    ]
+    .concat();
+    let followup = [frame(1, &raw[2..], true), frame(2, b"second", false)].concat();
+    let (task, _client) = start(auth(), &Fixture::valid(1), &raw[..2], &followup).await;
+    let session = timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.user_id, 77);
+    assert_eq!(session.destination, destination());
+    let Channel::Tcp(mut channel) = session.channel else {
+        panic!("tcp expected")
+    };
+    let mut payload = [0; 11];
+    timeout(Duration::from_secs(3), channel.read_exact(&mut payload))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&payload, b"firstsecond");
+}
+
+#[tokio::test]
+async fn invalid_authentication_is_rejected() {
+    let initial = [1, 127, 0, 0, 1, 0, 80];
+    for mode in 0..5 {
+        let mut fixture = Fixture::valid(30 + mode);
+        match mode {
+            0 => fixture.timestamp = fixture.timestamp.wrapping_sub(90000),
+            1 => fixture.user = 78,
+            2 => fixture.inner_mac_bad = true,
+            3 => fixture.padding_bad = true,
+            4 => fixture.finish_bad = true,
+            _ => unreachable!(),
+        };
+        let (task, _client) = start(auth(), &fixture, &initial, &[]).await;
+        assert!(
+            timeout(Duration::from_secs(3), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn shared_replay_cache_survives_authenticator_refresh() {
+    let shared = Arc::new(ReplayCache::default_shared());
+    let make = || {
+        Authenticator::with_replay_cache(
+            Carrier {
+                password: CARRIER.into(),
+            },
+            vec![Identity {
+                user_id: 77,
+                password: PASSWORD.into(),
+            }],
+            shared.clone(),
+        )
+        .unwrap()
+    };
+    let first = Fixture::valid(110);
+    let (task, _client) = start(make(), &first, &[1, 127, 0, 0, 1, 0, 80], &[]).await;
+    assert!(task.await.unwrap().is_ok());
+    // A fresh outer TLS hello cannot make an already accepted inner session new.
+    let mut again = Fixture::valid(110);
+    again.hello_nonce = 111;
+    let (task, _client) = start(make(), &again, &[1, 127, 0, 0, 1, 0, 80], &[]).await;
+    assert!(matches!(task.await.unwrap(), Err(Error::Auth)));
+}
+
+#[tokio::test]
+async fn truncated_record_and_authenticated_frame_corruption_fail() {
+    let (server, mut client) = tokio::io::duplex(64);
+    let task = tokio::spawn(async move { ssr::accept(Box::new(server), &auth()).await });
+    client.write_all(&[0x16, 3, 1, 0, 80, 1, 0]).await.unwrap();
+    client.shutdown().await.unwrap();
+    assert!(task.await.unwrap().is_err());
+    let mut invalid = frame(1, b"bad-data", false);
+    let n = invalid.len();
+    invalid[n - 1] ^= 1;
+    let (task, _client) = start(
+        auth(),
+        &Fixture::valid(100),
+        &[1, 127, 0, 0, 1, 0, 80],
+        &invalid,
+    )
+    .await;
+    let session = task.await.unwrap().unwrap();
+    let Channel::Tcp(mut channel) = session.channel else {
+        panic!("TCP expected")
+    };
+    assert!(channel.read_u8().await.is_err());
+}
+
+#[tokio::test]
+async fn cancelled_reads_keep_partial_record_and_auth_frame_state() {
+    let initial = [1, 127, 0, 0, 1, 0, 80];
+    let (task, mut client) = start(auth(), &Fixture::valid(120), &initial, &[]).await;
+    let session = task.await.unwrap().unwrap();
+    let Channel::Tcp(mut channel) = session.channel else {
+        panic!("TCP expected")
+    };
+    let iv = [5; 12];
+    let mut cipher = ChaCha20::new((&carrier_key()).into(), (&iv).into());
+    cipher.seek((35 + initial.len()) as u64);
+    let mut first = frame(1, b"one", false);
+    cipher.apply_keystream(&mut first);
+    let record = record(0x17, &first);
+    client.write_all(&record[..3]).await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(10), channel.read_u8())
+            .await
+            .is_err()
+    );
+    client.write_all(&record[3..]).await.unwrap();
+    let mut bytes = [0; 3];
+    channel.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(&bytes, b"one");
+    let mut second = frame(2, b"two", false);
+    cipher.apply_keystream(&mut second);
+    client.write_all(&record_bytes(&second[..2])).await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(10), channel.read_u8())
+            .await
+            .is_err()
+    );
+    client.write_all(&record_bytes(&second[2..])).await.unwrap();
+    channel.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(&bytes, b"two");
+}
+
+fn record_bytes(payload: &[u8]) -> Vec<u8> {
+    record(0x17, payload)
+}

@@ -1,0 +1,329 @@
+// Copyright 2015-2015 breakwa11. Rust adaptation: soo contributors.
+// Licensed under Apache-2.0; see LICENSE.
+use super::crypto;
+use crate::{Error, wire::BoxIo};
+use chacha20::{
+    ChaCha20,
+    cipher::{KeyIvInit, StreamCipher},
+};
+use rand::RngCore;
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll, ready},
+};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+pub(super) fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "ssr_frame_invalid")
+}
+
+/// Stateful exact reads: cancellation of an outer read future does not discard
+/// partially consumed network bytes.
+pub(super) fn fill(
+    inner: &mut BoxIo,
+    cx: &mut Context<'_>,
+    bytes: &mut [u8],
+    used: &mut usize,
+    allow_eof: bool,
+) -> Poll<io::Result<bool>> {
+    while *used < bytes.len() {
+        let mut buffer = ReadBuf::new(&mut bytes[*used..]);
+        ready!(Pin::new(&mut *inner).poll_read(cx, &mut buffer))?;
+        let size = buffer.filled().len();
+        if size == 0 {
+            return if allow_eof && *used == 0 {
+                Poll::Ready(Ok(false))
+            } else {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "ssr_frame_truncated",
+                )))
+            };
+        }
+        *used += size;
+    }
+    Poll::Ready(Ok(true))
+}
+
+#[derive(Default)]
+pub(super) struct Pending {
+    pub(super) bytes: Vec<u8>,
+    position: usize,
+}
+impl Pending {
+    pub(super) fn drain(
+        &mut self,
+        inner: &mut BoxIo,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        while self.position < self.bytes.len() {
+            let count = ready!(Pin::new(&mut *inner).poll_write(cx, &self.bytes[self.position..]))?;
+            if count == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.position += count;
+        }
+        self.bytes.clear();
+        self.position = 0;
+        Poll::Ready(Ok(()))
+    }
+}
+
+pub(super) struct CipherStream {
+    inner: BoxIo,
+    reader: ChaCha20,
+    writer: ChaCha20,
+    iv: Option<[u8; 12]>,
+    output: Pending,
+}
+impl CipherStream {
+    pub(super) fn new(inner: BoxIo, key: &[u8; 32], read_iv: &[u8; 12]) -> Self {
+        let mut iv = [0; 12];
+        rand::rng().fill_bytes(&mut iv);
+        Self {
+            inner,
+            reader: ChaCha20::new(key.into(), read_iv.into()),
+            writer: ChaCha20::new(key.into(), (&iv).into()),
+            iv: Some(iv),
+            output: Pending::default(),
+        }
+    }
+}
+impl AsyncRead for CipherStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let mut temporary = [0; 16_384];
+        let limit = out.remaining().min(temporary.len());
+        let mut buffer = ReadBuf::new(&mut temporary[..limit]);
+        ready!(Pin::new(&mut this.inner).poll_read(cx, &mut buffer))?;
+        let size = buffer.filled().len();
+        this.reader
+            .try_apply_keystream(&mut temporary[..size])
+            .map_err(|_| invalid())?;
+        out.put_slice(&temporary[..size]);
+        Poll::Ready(Ok(()))
+    }
+}
+impl AsyncWrite for CipherStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        ready!(this.output.drain(&mut this.inner, cx))?;
+        if bytes.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let size = bytes.len().min(16_384);
+        let mut output = bytes[..size].to_vec();
+        this.writer
+            .try_apply_keystream(&mut output)
+            .map_err(|_| invalid())?;
+        if let Some(iv) = this.iv.take() {
+            this.output.bytes.extend_from_slice(&iv);
+        }
+        this.output.bytes.extend_from_slice(&output);
+        Poll::Ready(Ok(size))
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.output.drain(&mut this.inner, cx))?;
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.output.drain(&mut this.inner, cx))?;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+pub(super) struct AuthStream {
+    inner: BoxIo,
+    key: [u8; 20],
+    read_sequence: u32,
+    write_sequence: u32,
+    header: [u8; 4],
+    header_used: usize,
+    frame: Vec<u8>,
+    frame_used: usize,
+    plaintext: Vec<u8>,
+    position: usize,
+    ack: bool,
+    control_flush: bool,
+    output: Pending,
+}
+
+impl AuthStream {
+    pub(super) fn new(inner: BoxIo, key: [u8; 20], plaintext: Vec<u8>) -> Self {
+        Self {
+            inner,
+            key,
+            read_sequence: 1,
+            write_sequence: 1,
+            header: [0; 4],
+            header_used: 0,
+            frame: Vec::new(),
+            frame_used: 0,
+            plaintext,
+            position: 0,
+            ack: false,
+            control_flush: false,
+            output: Pending::default(),
+        }
+    }
+    pub(super) async fn send_ack(&mut self) -> Result<(), Error> {
+        self.ack = true;
+        self.flush().await?;
+        Ok(())
+    }
+    fn encode(&mut self, payload: &[u8]) -> io::Result<Vec<u8>> {
+        let sequence = self.write_sequence;
+        self.write_sequence = self.write_sequence.checked_add(1).ok_or_else(invalid)?;
+        let key = crypto::chunk_key(&self.key, sequence);
+        // A one-byte padding marker is valid and prevents an unbounded overhead
+        // increase for large packets. tls1.2_ticket_auth supplies outer framing.
+        let length = payload.len() + 9;
+        let mut frame = (length as u16).to_le_bytes().to_vec();
+        frame.extend_from_slice(&crypto::mac(&key, &frame)[..2]);
+        frame.push(1);
+        frame.extend_from_slice(payload);
+        frame.extend_from_slice(&crypto::mac(&key, &frame)[..4]);
+        Ok(frame)
+    }
+    fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.output.drain(&mut self.inner, cx))?;
+        if self.ack {
+            self.output.bytes = self.encode(&[])?;
+            self.ack = false;
+            ready!(self.output.drain(&mut self.inner, cx))?;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+impl AsyncRead for AuthStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        for _ in 0..32 {
+            if this.position < this.plaintext.len() {
+                let count = out.remaining().min(this.plaintext.len() - this.position);
+                out.put_slice(&this.plaintext[this.position..this.position + count]);
+                this.position += count;
+                return Poll::Ready(Ok(()));
+            }
+            if this.control_flush {
+                ready!(this.drain(cx))?;
+                ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
+                this.control_flush = false;
+            }
+            if this.header_used < 4 {
+                if !ready!(fill(
+                    &mut this.inner,
+                    cx,
+                    &mut this.header,
+                    &mut this.header_used,
+                    true
+                ))? {
+                    return Poll::Ready(Ok(()));
+                }
+                let key = crypto::chunk_key(&this.key, this.read_sequence);
+                if !crypto::equal(
+                    &crypto::mac(&key, &this.header[..2])[..2],
+                    &this.header[2..],
+                ) {
+                    return Poll::Ready(Err(invalid()));
+                }
+                let length = u16::from_le_bytes([this.header[0], this.header[1]]) as usize;
+                if !(9..8192).contains(&length) {
+                    return Poll::Ready(Err(invalid()));
+                }
+                this.frame = this.header.to_vec();
+                this.frame.resize(length, 0);
+                this.frame_used = 4;
+            }
+            ready!(fill(
+                &mut this.inner,
+                cx,
+                &mut this.frame,
+                &mut this.frame_used,
+                false
+            ))?;
+            let length = this.frame.len();
+            let key = crypto::chunk_key(&this.key, this.read_sequence);
+            if !crypto::equal(
+                &crypto::mac(&key, &this.frame[..length - 4])[..4],
+                &this.frame[length - 4..],
+            ) {
+                return Poll::Ready(Err(invalid()));
+            }
+            let padding = if this.frame[4] == 255 {
+                let n = u16::from_le_bytes([this.frame[5], this.frame[6]]) as usize;
+                if n < 3 {
+                    return Poll::Ready(Err(invalid()));
+                }
+                n
+            } else {
+                let n = this.frame[4] as usize;
+                if n == 0 {
+                    return Poll::Ready(Err(invalid()));
+                }
+                n
+            };
+            let start = 4 + padding;
+            if start > length - 4 {
+                return Poll::Ready(Err(invalid()));
+            }
+            this.plaintext = this.frame[start..length - 4].to_vec();
+            this.position = 0;
+            this.header_used = 0;
+            this.read_sequence = this.read_sequence.checked_add(1).ok_or_else(invalid)?;
+            if this.plaintext.is_empty() {
+                this.ack = true;
+                this.control_flush = true;
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+impl AsyncWrite for AuthStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        ready!(this.drain(cx))?;
+        if bytes.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let count = bytes.len().min(8100);
+        this.output.bytes = this.encode(&bytes[..count])?;
+        Poll::Ready(Ok(count))
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.drain(cx))?;
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.drain(cx))?;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
