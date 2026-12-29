@@ -60,6 +60,27 @@ async fn daemon_process_helper() {
         .await
         .unwrap();
     let shutdown = CancellationToken::new();
+    if std::env::var("SOO_ACCEPTANCE_ABORT").as_deref() == Ok("1") {
+        let config = Config::load(Path::new(&path)).unwrap();
+        let address = config.server.listen;
+        {
+            let running = daemon::run(config, shutdown);
+            tokio::pin!(running);
+            tokio::select! {_=control.read_u8()=>{},result=&mut running=>panic!("daemon unexpectedly returned: {result:?}")}
+        }
+        // Verify the listener is released before this process exits, not by OS teardown.
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if TcpListener::bind(address).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dropped daemon retained listener");
+        return;
+    }
     let signal = shutdown.clone();
     let control_task = tokio::spawn(async move {
         let _ = control.read_u8().await;
@@ -107,10 +128,14 @@ struct Process {
 }
 impl Process {
     async fn start(config: &Path) -> Self {
+        Self::start_mode(config, false).await
+    }
+    async fn start_mode(config: &Path, abort: bool) -> Self {
         let control = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "daemon_process_helper", "--nocapture"])
             .env("SOO_ACCEPTANCE_CONFIG", config)
+            .env("SOO_ACCEPTANCE_ABORT", if abort { "1" } else { "0" })
             .env(
                 "SOO_ACCEPTANCE_CONTROL",
                 control.local_addr().unwrap().to_string(),
@@ -415,6 +440,14 @@ async fn idle_startup_and_shutdown_do_not_send_empty_traffic() {
     let journal = f.journal().unwrap();
     assert_eq!(journal.summary().unwrap().pending, 0);
     assert_eq!(journal.summary().unwrap().quarantined, 0);
+}
+
+#[tokio::test]
+async fn dropped_daemon_future_releases_listener_before_process_exit() {
+    let f = Fixture::new(60, None).await;
+    let process = Process::start_mode(&f.config_path, true).await;
+    process.stop().await;
+    assert!(f.journal().is_ok());
 }
 
 #[tokio::test]

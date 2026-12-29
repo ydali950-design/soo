@@ -12,3 +12,6 @@
 - 已修复两轮 6.3 Astra Ultra 审计中的启动、取消、撤权、UDP 生命周期与限速问题；账本拒绝 WAL/无关库/缺表库且不擅自改写。
 - 独立客户端互通：本机 Mihomo Meta v1.19.34，临时配置、本机回环、证书指纹校验，TCP HTTP 与 SOCKS5 UDP 均通过；未修改系统代理/TUN。
 - 最新账本回归 15 项通过，单元测试 10 项通过；最终全集待验收分支集成后运行。
+
+- 完整集成后本地验证通过：cargo fmt、Clippy（-D warnings）、74 项自动化测试；1 项外部 Mihomo 互通另外显式执行通过。Windows release 二进制构建成功。
+- README、示例、systemd 部署及固定 Action SHA 的 Linux/Windows CI 已集成；下一步推送并收集远程 CI。

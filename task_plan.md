@@ -10,8 +10,8 @@
 - [x] 确认原生 Rust 核心。
 - [x] 初始化独立 Git / GitHub 工程、依赖和公共接口。
 - [x] 隔离并行实现面板/持久化上报与路由模块。
-- [ ] 实现 Trojan TLS TCP/UDP、用户撤权、限速、诊断与运行入口。
-- [ ] 协议互通、故障测试及 6.3 Astra Ultra 审计修复。
+- [x] 实现 Trojan TLS TCP/UDP、用户撤权、限速、诊断与运行入口。
+- [x] 协议互通、故障测试及 6.3 Astra Ultra 审计修复。
 - [ ] CI、部署说明、发布构建并同步 GitHub。
 
 ## Next Step
