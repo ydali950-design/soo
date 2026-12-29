@@ -1,0 +1,15 @@
+# 节点sort=0或10且mu_only=1；面板承载记录的组合必须为
+# chacha20-ietf / auth_aes128_sha1 / tls1.2_ticket_auth。
+[panel]
+base_url = "https://panel.example.invalid/"
+key_env = "SOO_PANEL_KEY"
+node_id = 1
+
+[server]
+protocol = "ssr"
+# 同一地址同时监听TCP和UDP。
+listen = "0.0.0.0:20112"
+block_private_addresses = true
+
+[state]
+database = "/var/lib/soo/traffic.db"

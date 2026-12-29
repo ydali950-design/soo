@@ -6,15 +6,17 @@ Rust 原生 SSPanel 节点服务端。代理数据由本进程处理，TLS 使�
 
 | 项目 | 首版行为 |
 | --- | --- |
-| 入站 | Trojan over TLS，承载 TCP 和 UDP；UDP 数据封装在同一条 TLS/TCP 连接中 |
-| 面板 | 本项目核验的 SSPanel `/mod_mu` 契约，节点 `sort=14`、`type="ss-panel-v3-mod_Uim"` |
+| 入站 | Trojan TLS、VMess AEAD TCP、SSR 多用户；三种均支持 TCP/UDP 转发，具体组合见下文 |
+| 面板 | 核验的 SSPanel `/mod_mu` 契约，`type="ss-panel-v3-mod_Uim"`；Trojan `sort=14`，VMess `sort=11`，SSR `sort=0/10, mu_only=1` |
 | 用户授权 | 同步用户、撤销连接、来源 IP 数限制、指定来源 IP 断开、目的 IP/端口限制 |
 | 限速 | 每用户及节点总限速；上下行共享额度，单位 Mbps，`0` 表示不限速 |
+| 跨节点 | 可选 Redis 共享来源 IP 数、连接数和用户上下行总速率；失联拒绝准入并终止失去租约的会话 |
+| PROXY protocol | 可信来源白名单，TCP 入站 v1/v2；SSR UDP 入站 v2 DGRAM |
 | 出站 | `direct`、`redirect`，IPv4/IPv6 绑定和地址族优先顺序 |
 | 流量 | 计量转发成功的有效载荷字节，SQLite 账本记录待发送批次；不包含 TLS/协议封装开销 |
 | 运维 | 本地配置检查、JSON 日志、SIGTERM/Ctrl+C 停机、路由和证书定时重载 |
 
-**soo 不是完整的 soga 替代品。** 首版未实现其他入站协议、gRPC、XTLS、WebSocket、ACME 自动证书、geoip/geosite/node_id 路由、代理型出站、出站健康检查及 PROXY protocol。不要把其他软件的整份配置直接复制进来；字段大小写严格，未知字段会被拒绝。
+**soo 不是完整的 soga 替代品。** 未实现 gRPC、XTLS、WebSocket、ACME 自动证书、geoip/geosite/node_id 路由、代理型出站、出站健康检查及出站 PROXY protocol。不要把其他软件的整份配置直接复制进来；字段大小写严格，未知字段会被拒绝。
 
 ## 获取与构建
 
@@ -60,7 +62,7 @@ cargo +1.96.0 build --release --locked
 
 - `panel.base_url` 为面板 HTTPS 根地址，例如 `https://panel.example.invalid/`；不能包含 `/mod_mu`、账号、query 或 fragment。程序按固定契约拼接接口，不跟随重定向，也不使用系统代理。
 - `panel.key_env` 只填环境变量名。密钥通过该变量传入，配置文件中没有明文 `key` 字段。生产保持 `allow_http_loopback = false`；该开关只允许测试环境的 HTTP 回环 IP。
-- `panel.node_id` 必须对应面板中的 Trojan TLS 节点。客户端连接域名、端口及证书须由部署者保持一致；程序监听端口以 `server.listen` 为准，不自动照搬面板端口。Trojan 客户端密码为该用户的原始 UUID，服务端校验面板给出的 `sha224uuid` 与原始 UUID 一致。
+- `server.protocol` 为 `trojan`（默认）、`vmess` 或 `ssr`，必须与 `panel.node_id` 对应的节点协议一致。程序监听端口以 `server.listen` 为准。Trojan 密码为用户原始 UUID，服务端核对 `sha224uuid`；VMess 使用 UUID；SSR 普通用户使用 `id` 和 `passwd`，承载账号不作为计费身份。
 - `server.certificate` 使用 PEM 完整证书链，`server.private_key` 使用匹配的 PEM 私钥。客户端应验证证书域名和信任链。不要关闭客户端证书验证。
 - `server.block_private_addresses = true` 默认限制回环、私网等目的地址。检查发生在实际 DNS 解析结果以及重定向目标上；单一地址族绑定不会回退到未绑定的另一地址族。
 - `state.database` 是当前节点专用账本；不要与其他实例共享，不要删库来处理上报错误。数据库绑定面板根地址和节点 ID，更改这两项需先核对原账本。
@@ -74,11 +76,22 @@ soo check --config /etc/soo/config.toml
 
 成功输出 `configuration_valid`。该命令不验证面板密钥是否正确、域名是否可达或真实节点互通。启动使用 `soo run --config /etc/soo/config.toml`，生产建议通过 systemd 方式传入密钥。
 
+### 新增协议与共享限制
+
+- VMess 仅支持 AEAD、`alterId=0`、原生 TCP、AES-128-GCM / ChaCha20-Poly1305，支持标准固定目标 UDP。未实现 TLS/WebSocket 等外层传输、XUDP、加密长度选项和无加密模式。单帧总长度上限 16384 字节，超过上限的 UDP 数据报会拒绝，不提供大包分片。
+- SSR 仅支持已核验的 `chacha20-ietf` + `auth_aes128_sha1` + `tls1.2_ticket_auth` 多用户组合；`is_multi_user=2` 承载记录与普通用户记录同时由面板下发。SSR 同一监听地址绑定 TCP 和 UDP；两种端口均需可用。
+- VMess/SSR 不读取 Trojan 证书文件。可参考 [VMess 配置](examples/config-vmess.toml) 和 [SSR 配置](examples/config-ssr.toml)。
+- `[server.proxy_protocol]` 的 `mode="required"` 要求每次连接携带头部；`trusted_cidrs` 必须明确列出实际中转端。默认 `disabled`。没有自动混用直连/中转模式，源 IP 仅在可信传输对端校验通过后用于授权、限额和在线上报。
+- `[distributed]` 的 `url_env` 是 Redis URL 环境变量名；`namespace` 只在同一个面板的 soo 节点间共享，不能与其他程序共用状态。IP 上限来自 `node_connector`，连接上限来自 `max_connections_per_user`，`0` 不限；同用户活跃会话采用最严格的非零速率。节点自身速率限制同时生效。
+- Redis 使用专用实例/容量预算与 `maxmemory-policy noeviction`；启用访问认证，跨主机使用验证证书的 `rediss://`。请求期限同时应用于驱动和外层操作；失联不降级为无限制。活跃租约元数据部分丢失或计数不一致时闭锁；全部键同时丢失无法与新用户区分，短连接关闭不重置速率额度。
+
 ### 授权快照和重载
 
 默认每 `60` 秒同步面板。`ret=0`、网络错误、无效 JSON 或无效用户快照不会替换已有授权；从**最后一次成功同步**起最多保留 `stale_secs = 180` 秒，期限到达后撤销授权并终止现有连接。新进程没有磁盘授权缓存，启动时必须成功获取节点和用户信息。
 
 面板成功响应 `ret=1` 且用户 `data=[]` 或 `data=null`，收到后立即撤权，不等待 TTL；明确撤权也不受节点限速参数校验失败影响。用户删除或策略变化在成功同步时应用；独立 TTL 任务按约一秒间隔检查，不能作为毫秒级计时保证。
+
+面板明确切换节点协议或下发不支持的协议组合时立即撤销旧授权；不会继续沿用旧协议到 TTL。
 
 每次同步周期还会读取指定路由文件及证书文件。内容未变不替换对象，因此不会重置路由轮询；新内容解析失败时保留旧配置。证书与私钥应配套替换。**主配置文件不会自动重载**，修改面板地址、监听端口、超时、密钥等需重启服务。
 
@@ -129,3 +142,5 @@ cargo +1.96.0 test --locked --test mihomo -- --ignored
 Linux 对应命令为 `SOO_TEST_MIHOMO=/absolute/path/to/mihomo cargo +1.96.0 test --locked --test mihomo -- --ignored`；这给出验证方法，不表示该平台的外部客户端互通已完成。
 
 日志以固定错误类别、操作事件和必要的节点/批次标识为主，不输出完整面板 URL、密钥和响应正文。面板自身仍需对访问日志中的 `key` 查询参数脱敏；上游反向代理的日志不受 soo 控制。
+
+新增协议的正式运行层、逐字节计费及性能证据见 [协议验收记录](docs/PROTOCOL_ACCEPTANCE.md)。运行 `cargo test --release --locked --test runtime_mihomo -- --ignored --nocapture` 验证三协议四种组合；独立客户端由 `SOO_TEST_MIHOMO` 指定。Linux CI 另执行真实隔离 Redis 的协调器和运行会话故障测试。

@@ -74,3 +74,5 @@ sudo -u soo /usr/local/bin/soo batches --config /etc/soo/config.toml
 修改主配置或 `soo.env` 后使用 `sudo systemctl restart soo`。指定路径的路由与 TLS 文件会按面板同步周期检查内容变更；更新证书时保持证书和私钥匹配，建议先在临时文件中核对，再成对替换。
 
 新版本部署完成后至少验收：面板授权同步、真实客户端 TLS 校验、TCP 请求、UDP 请求、撤权断开、SIGTERM 停机及账本状态。示例和 CI 不代表生产环境已经通过这些验收。
+
+VMess/SSR 使用对应的 `server.protocol` 和独立面板节点ID。SSR需开放配置端口的TCP和UDP，且不需要Trojan证书。共享限制启用时，将 `SOO_REDIS_URL` 放入权限受限的 `soo.env`；Redis必须为专用实例、设置 `maxmemory-policy noeviction` 并监控内存，跨主机使用证书验证的TLS连接。不同面板不能共用 `distributed.namespace`。Redis不可达或元数据不一致时拒绝新连接并撤销失效租约，不会自动关闭限制。

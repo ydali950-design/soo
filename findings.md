@@ -29,3 +29,11 @@
 - Redis 驱动核验稳定版 1.8.6（Rust 1.88），使用 tokio/rustls 与脚本支持；没有采用 2.0 预发布版。
 - 面板 Tools::v2Array 的 VMess 分段为地址、端口、alterId、传输、传输选项、管道分隔键值；本轮仅接受已核验的 TCP/alterId=0/空TLS选项。server、relayserver、inside_port、outside_port 的字段来源均已读取。
 - 承载记录 node_Config 清空 protocol_param/obfs_param；真实 SSR 用户由用户 id 与 passwd 鉴权，承载密码只用于外层封装。新会话计费身份必须来自真实用户。
+
+## 实际验收结论
+- 正式 daemon 与独立客户端的四种配置 TCP/UDP 互通通过；每种配置的合成用户上行、下行各 75,498,714 字节与面板实际 POST 一致，停机账本空且重启不重报。该结果不改变生产旧接口非幂等和异常退出丢失内存计量的边界。
+- 旧 Mihomo v1.19.34 SSR 间歇握手故障定位到客户端并发写入；本机已有 ca6e5aaabafba3bd5fe40d9bec90dd244695bbe5 修复提交构建的独立客户端 10 轮互通通过，服务端未放宽认证。
+- Redis 驱动内部默认 500ms 响应期限确实覆盖外层期限；修复为同时设置驱动与协调器期限，650ms 人工延迟回归通过。
+- Redis 最后会话退出不得删除尚未到期的速率状态；部分元数据缺失不得将活跃用户视为新用户。整组键全部丢失无法识别，部署需独立 Redis、noeviction 与内存监控。
+- PROXY v2 DGRAM 正式 SSR 中转回包通过，3 包有效载荷各向 1242 字节，84 字节头部不计费。
+- Redis 测试实例和 SSH 转发已关闭；原 soga 两实例 PID、启动时间、active 状态完全不变。

@@ -15,6 +15,7 @@ allow_http_loopback = false
 [server]
 # 非特权端口；此示例监听 IPv4。IPv6 需明确配置相应监听地址。
 listen = "0.0.0.0:8443"
+protocol = "trojan"
 certificate = "tls/fullchain.pem"
 private_key = "tls/privkey.pem"
 max_connections = 4096
