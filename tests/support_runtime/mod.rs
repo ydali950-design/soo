@@ -1,0 +1,584 @@
+use axum::{
+    Json, Router,
+    extract::{Query, State},
+    routing::{get, post},
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha224, Sha256};
+use soo::{
+    config::Config,
+    daemon,
+    journal::Journal,
+    model::{Endpoint, Host},
+    protocol,
+};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream, UdpSocket},
+    process::{Child, Command},
+    sync::Notify,
+    task::{JoinHandle, JoinSet},
+    time::timeout,
+};
+
+pub const BYTES_PER_CONNECTION: usize = 8 * 1024 * 1024;
+const UUID: &str = "00112233-4455-4677-8899-aabbccddeeff";
+const USER_ID: u64 = 7;
+const CARRIER_ID: u64 = 900_001;
+const KEY: &str = "synthetic-runtime-key";
+
+#[derive(Clone, Copy)]
+pub enum Case {
+    VmessAes,
+    VmessChacha,
+    Ssr,
+    Trojan,
+}
+impl Case {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::VmessAes => "vmess-aes-128-gcm",
+            Self::VmessChacha => "vmess-chacha20-poly1305",
+            Self::Ssr => "ssr-chacha20-ietf-auth_aes128_sha1-tls1.2_ticket_auth",
+            Self::Trojan => "trojan-tls",
+        }
+    }
+    fn protocol(self) -> &'static str {
+        match self {
+            Self::VmessAes | Self::VmessChacha => "vmess",
+            Self::Ssr => "ssr",
+            Self::Trojan => "trojan",
+        }
+    }
+    fn node(self) -> Value {
+        let (sort, server) = match self {
+            Self::VmessAes | Self::VmessChacha => (11, "localhost;443;0;tcp"),
+            Self::Ssr => (0, "localhost"),
+            Self::Trojan => (14, "localhost;port=443"),
+        };
+        json!({"ret":1,"data":{"sort":sort,"mu_only":1,"type":"ss-panel-v3-mod_Uim","node_speedlimit":0,"server":server}})
+    }
+    fn users(self) -> Value {
+        let mut users = vec![json!({"id":USER_ID,"is_multi_user":0,"uuid":UUID,
+            "sha224uuid":hex::encode(Sha224::digest(UUID.as_bytes())),"passwd":"local-user-fixture",
+            "node_speedlimit":0,"node_connector":0,"forbidden_ip":"","forbidden_port":"","disconnect_ip":""})];
+        if matches!(self, Self::Ssr) {
+            users.push(json!({"id":CARRIER_ID,"is_multi_user":2,"passwd":"local-carrier-fixture",
+                "method":"chacha20-ietf","protocol":"auth_aes128_sha1","obfs":"tls1.2_ticket_auth","protocol_param":"","obfs_param":""}));
+        }
+        json!({"ret":1,"data":users})
+    }
+    fn proxy(self, port: u16, fingerprint: &str) -> String {
+        let common = format!(
+            "  - name: soo-runtime\n    type: {}\n    server: 127.0.0.1\n    port: {port}\n    udp: true\n",
+            self.protocol()
+        );
+        let options = match self {
+            Self::VmessAes | Self::VmessChacha => format!(
+                "    uuid: {UUID}\n    alterId: 0\n    cipher: {}\n    network: tcp\n    packet-encoding: \"\"\n    global-padding: false\n    authenticated-length: false\n",
+                if matches!(self, Self::VmessAes) {
+                    "aes-128-gcm"
+                } else {
+                    "chacha20-poly1305"
+                }
+            ),
+            Self::Ssr => format!(
+                "    cipher: chacha20-ietf\n    password: local-carrier-fixture\n    protocol: auth_aes128_sha1\n    protocol-param: '{USER_ID}:local-user-fixture'\n    obfs: tls1.2_ticket_auth\n"
+            ),
+            Self::Trojan => format!(
+                "    password: {UUID}\n    sni: localhost\n    fingerprint: '{fingerprint}'\n    skip-cert-verify: false\n"
+            ),
+        };
+        common + &options
+    }
+}
+
+struct PanelState {
+    case: Case,
+    traffic: Mutex<Vec<Value>>,
+}
+pub struct Panel {
+    pub url: String,
+    state: Arc<PanelState>,
+    task: JoinHandle<()>,
+}
+fn authorize(query: &HashMap<String, String>) {
+    assert_eq!(query.get("key").map(String::as_str), Some(KEY));
+    assert_eq!(query.get("node_id").map(String::as_str), Some("42"));
+}
+async fn node(
+    State(state): State<Arc<PanelState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    authorize(&query);
+    Json(state.case.node())
+}
+async fn users(
+    State(state): State<Arc<PanelState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    authorize(&query);
+    Json(state.case.users())
+}
+async fn ack(Query(query): Query<HashMap<String, String>>) -> Json<Value> {
+    authorize(&query);
+    Json(json!({"ret":1,"data":"ok"}))
+}
+async fn traffic(
+    State(state): State<Arc<PanelState>>,
+    Query(query): Query<HashMap<String, String>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    authorize(&query);
+    let rows = body["data"].as_array().unwrap();
+    for row in rows {
+        assert_eq!(row.as_object().unwrap().len(), 3);
+        assert_eq!(
+            row["user_id"].as_u64(),
+            Some(USER_ID),
+            "carrier or unknown identity billed"
+        );
+        assert!(row["u"].as_u64().is_some() && row["d"].as_u64().is_some());
+    }
+    state.traffic.lock().unwrap().push(body);
+    Json(json!({"ret":1,"data":"ok"}))
+}
+impl Panel {
+    async fn new(case: Case) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let state = Arc::new(PanelState {
+            case,
+            traffic: Mutex::new(Vec::new()),
+        });
+        let app = Router::new()
+            .route("/mod_mu/nodes/42/info", get(node).post(ack))
+            .route("/mod_mu/users", get(users))
+            .route("/mod_mu/users/traffic", post(traffic))
+            .route("/mod_mu/users/aliveip", post(ack))
+            .with_state(state.clone());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self { url, state, task }
+    }
+    pub fn traffic(&self) -> Vec<Value> {
+        self.state.traffic.lock().unwrap().clone()
+    }
+    pub fn totals(&self) -> (u64, u64) {
+        self.traffic()
+            .iter()
+            .flat_map(|v| v["data"].as_array().unwrap())
+            .fold((0, 0), |(u, d), v| {
+                assert_eq!(v["user_id"].as_u64(), Some(USER_ID));
+                (u + v["u"].as_u64().unwrap(), d + v["d"].as_u64().unwrap())
+            })
+    }
+}
+impl Drop for Panel {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[derive(Default)]
+struct Events {
+    lines: Mutex<Vec<String>>,
+    changed: Notify,
+}
+pub struct Process {
+    child: Child,
+    control: TcpStream,
+    reader: JoinHandle<()>,
+    events: Arc<Events>,
+}
+impl Process {
+    async fn start(config: &Path) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "runtime_daemon_process_helper", "--nocapture"])
+            .env("SOO_RUNTIME_CONFIG", config)
+            .env(
+                "SOO_RUNTIME_CONTROL",
+                listener.local_addr().unwrap().to_string(),
+            )
+            .env("SOO_RUNTIME_KEY", KEY)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let events = Arc::new(Events::default());
+        let captured = events.clone();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let reader = tokio::spawn(async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                captured.lines.lock().unwrap().push(line);
+                captured.changed.notify_waiters();
+            }
+        });
+        let (control, _) = timeout(Duration::from_secs(15), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let process = Self {
+            child,
+            control,
+            reader,
+            events,
+        };
+        timeout(Duration::from_secs(15), async {
+            loop {
+                let notified = process.events.changed.notified();
+                if process.events.lines.lock().unwrap().iter().any(|line| {
+                    serde_json::from_str::<Value>(line)
+                        .ok()
+                        .is_some_and(|v| v["fields"]["event"] == "listening")
+                }) {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "daemon startup failed: {:?}",
+                process.events.lines.lock().unwrap()
+            )
+        });
+        process
+    }
+    pub async fn stop(mut self) {
+        self.control.write_u8(1).await.unwrap();
+        let status = timeout(Duration::from_secs(30), self.child.wait())
+            .await
+            .expect("daemon shutdown deadline")
+            .unwrap();
+        self.reader.await.unwrap();
+        assert!(
+            status.success(),
+            "daemon failed: {:?}",
+            self.events.lines.lock().unwrap()
+        );
+    }
+}
+
+pub struct Fixture {
+    files: tempfile::TempDir,
+    config_path: PathBuf,
+    config: Config,
+    case: Case,
+    binary: PathBuf,
+    fingerprint: String,
+    pub panel: Panel,
+}
+impl Fixture {
+    pub async fn new(case: Case, binary: &Path) -> Self {
+        let files = tempfile::tempdir().unwrap();
+        let panel = Panel::new(case).await;
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        std::fs::write(files.path().join("server.pem"), cert.cert.pem()).unwrap();
+        std::fs::write(
+            files.path().join("server.key"),
+            cert.signing_key.serialize_pem(),
+        )
+        .unwrap();
+        let fingerprint = hex::encode(Sha256::digest(cert.cert.der()));
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        // SSR binds UDP at the same address. Verify both are available while reserved.
+        let udp_reservation = UdpSocket::bind(address).await.unwrap();
+        let config_path = files.path().join("soo.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[panel]
+base_url='{}'
+key_env='SOO_RUNTIME_KEY'
+node_id=42
+request_timeout_secs=5
+sync_secs=60
+report_secs=120
+stale_secs=180
+allow_http_loopback=true
+[server]
+listen='{address}'
+protocol='{}'
+certificate='server.pem'
+private_key='server.key'
+max_connections=64
+handshake_timeout_secs=15
+connect_timeout_secs=15
+idle_timeout_secs=60
+max_udp_targets=8
+max_udp_sockets=16
+block_private_addresses=false
+[state]
+database='traffic.sqlite3'
+"#,
+                panel.url,
+                case.protocol()
+            ),
+        )
+        .unwrap();
+        let config = Config::load(&config_path).unwrap();
+        drop((reservation, udp_reservation));
+        Self {
+            files,
+            config_path,
+            config,
+            case,
+            binary: binary.to_owned(),
+            fingerprint,
+            panel,
+        }
+    }
+    pub async fn start(&self) -> Process {
+        Process::start(&self.config_path).await
+    }
+    pub fn assert_empty_journal(&self) {
+        let journal =
+            Journal::open(&self.config.state.database, &daemon::scope(&self.config)).unwrap();
+        let summary = journal.summary().unwrap();
+        assert_eq!((summary.pending, summary.quarantined), (0, 0));
+    }
+    pub async fn peer(&self) -> Peer {
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        let dir = self.files.path().join("mihomo");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("mihomo.yaml");
+        std::fs::write(&path,format!("mixed-port: {}\nallow-lan: false\nbind-address: 127.0.0.1\nmode: rule\nlog-level: warning\nipv6: false\nproxies:\n{}rules:\n  - MATCH,soo-runtime\n",address.port(),self.case.proxy(self.config.server.listen.port(),&self.fingerprint))).unwrap();
+        drop(reservation);
+        let log = std::fs::File::create(dir.join("client.log")).unwrap();
+        let mut child = Command::new(&self.binary)
+            .arg("-d")
+            .arg(dir)
+            .arg("-f")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        timeout(Duration::from_secs(15), async {
+            loop {
+                if TcpStream::connect(address).await.is_ok() {
+                    break;
+                }
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "independent client exited during startup"
+                );
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("independent client startup deadline");
+        Peer { child, address }
+    }
+}
+pub struct Peer {
+    child: Child,
+    pub address: SocketAddr,
+}
+impl Peer {
+    pub async fn stop(&mut self) {
+        self.child.kill().await.unwrap();
+        self.child.wait().await.unwrap();
+    }
+}
+
+async fn socks(mixed: SocketAddr, command: u8, dest: SocketAddr) -> (TcpStream, SocketAddr) {
+    let mut stream = TcpStream::connect(mixed).await.unwrap();
+    stream.set_nodelay(true).unwrap();
+    stream.write_all(&[5, 1, 0]).await.unwrap();
+    let mut method = [0; 2];
+    stream.read_exact(&mut method).await.unwrap();
+    assert_eq!(method, [5, 0]);
+    stream.write_all(&[5, command, 0]).await.unwrap();
+    protocol::write_endpoint(
+        &mut stream,
+        &Endpoint {
+            host: Host::Ip(dest.ip()),
+            port: dest.port(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut reply = [0; 3];
+    stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, [5, 0, 0]);
+    let endpoint = protocol::read_endpoint(&mut stream).await.unwrap();
+    let Host::Ip(mut ip) = endpoint.host else {
+        panic!("expected literal SOCKS reply")
+    };
+    if ip.is_unspecified() {
+        ip = mixed.ip();
+    }
+    (stream, SocketAddr::new(ip, endpoint.port))
+}
+
+pub async fn performance(mixed: SocketAddr, concurrency: usize) -> Value {
+    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = echo.local_addr().unwrap();
+    let backend = tokio::spawn(async move {
+        let mut jobs = JoinSet::new();
+        for _ in 0..concurrency {
+            let (mut stream, _) = echo.accept().await.unwrap();
+            stream.set_nodelay(true).unwrap();
+            jobs.spawn(async move {
+                let (mut r, mut w) = stream.split();
+                tokio::io::copy(&mut r, &mut w).await.unwrap()
+            });
+        }
+        let mut totals = Vec::new();
+        while let Some(done) = jobs.join_next().await {
+            totals.push(done.unwrap());
+        }
+        totals
+    });
+    let abort = backend.abort_handle();
+    struct Abort(tokio::task::AbortHandle);
+    impl Drop for Abort {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _guard = Abort(abort);
+    let payload = Arc::new(
+        (0..BYTES_PER_CONNECTION)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let mut clients = Vec::new();
+    for _ in 0..concurrency {
+        clients.push(socks(mixed, 1, target).await.0);
+    }
+    let started = Instant::now();
+    let mut jobs = JoinSet::new();
+    for mut client in clients {
+        let payload = payload.clone();
+        jobs.spawn(async move {
+            let (mut read, mut write) = client.split();
+            let upload = async {
+                write.write_all(&payload).await.unwrap();
+                write.flush().await.unwrap();
+            };
+            let download = async {
+                let mut received = 0;
+                let mut buffer = [0; 16384];
+                while received < payload.len() {
+                    let length = (payload.len() - received).min(buffer.len());
+                    read.read_exact(&mut buffer[..length]).await.unwrap();
+                    assert_eq!(
+                        &buffer[..length],
+                        &payload[received..received + length],
+                        "echo payload corrupted"
+                    );
+                    received += length;
+                }
+            };
+            tokio::join!(upload, download);
+        });
+    }
+    while let Some(done) = jobs.join_next().await {
+        done.unwrap();
+    }
+    let elapsed = started.elapsed();
+    let bytes = concurrency as u64 * BYTES_PER_CONNECTION as u64;
+    let echoed = timeout(Duration::from_secs(15), backend)
+        .await
+        .expect("echo close deadline")
+        .unwrap();
+    assert_eq!(echoed.len(), concurrency);
+    assert!(echoed.iter().all(|n| *n == BYTES_PER_CONNECTION as u64));
+    json!({"connections":concurrency,"bytes_per_connection_each_direction":BYTES_PER_CONNECTION,
+        "upload_bytes":bytes,"download_bytes":bytes,"elapsed_seconds":elapsed.as_secs_f64(),
+        "effective_upload_plus_download_mbps":bytes as f64*2.0*8.0/elapsed.as_secs_f64()/1_000_000.0})
+}
+
+pub async fn udp_echo(mixed: SocketAddr) -> u64 {
+    let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = echo.local_addr().unwrap();
+    let payloads = [b"one".to_vec(), vec![0x5a; 1234], b"three".to_vec()];
+    let backend = tokio::spawn(async move {
+        let mut buf = [0; 4096];
+        for _ in 0..3 {
+            let (n, from) = echo.recv_from(&mut buf).await.unwrap();
+            echo.send_to(&buf[..n], from).await.unwrap();
+        }
+    });
+    let (control, relay) = socks(mixed, 3, "127.0.0.1:0".parse().unwrap()).await;
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    udp.connect(relay).await.unwrap();
+    let mut total = 0;
+    for payload in payloads {
+        let mut packet = vec![0, 0, 0];
+        protocol::write_endpoint(
+            &mut packet,
+            &Endpoint {
+                host: Host::Ip(target.ip()),
+                port: target.port(),
+            },
+        )
+        .await
+        .unwrap();
+        packet.extend_from_slice(&payload);
+        assert_eq!(udp.send(&packet).await.unwrap(), packet.len());
+        let mut buf = [0; 4096];
+        let n = udp.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..3], &[0, 0, 0]);
+        let mut received = &buf[3..n];
+        let address = protocol::read_endpoint(&mut received).await.unwrap();
+        assert_eq!(
+            address,
+            Endpoint {
+                host: Host::Ip(target.ip()),
+                port: target.port()
+            }
+        );
+        assert_eq!(received, payload);
+        total += payload.len() as u64;
+    }
+    drop(control);
+    backend.await.unwrap();
+    total
+}
+
+pub fn metadata(binary: &Path) -> Value {
+    fn output(mut command: std::process::Command) -> String {
+        let result = command.output().unwrap();
+        assert!(result.status.success());
+        String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    }
+    let mut rustc = std::process::Command::new("rustc");
+    rustc.arg("-vV");
+    let mut client = std::process::Command::new(binary);
+    client.arg("-v");
+    let mut git = std::process::Command::new("git");
+    git.args(["rev-parse", "HEAD"]);
+    #[cfg(windows)]
+    let cpu = {
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args(["-NoProfile","-Command","Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors | ConvertTo-Json -Compress"]);
+        output(cmd)
+    };
+    #[cfg(not(windows))]
+    let cpu = std::fs::read_to_string("/proc/cpuinfo")
+        .unwrap_or_else(|_| "CPU description unavailable".into());
+    json!({"rustc":output(rustc),"git_head":output(git),"debug_assertions":cfg!(debug_assertions),
+        "os":std::env::consts::OS,"architecture":std::env::consts::ARCH,
+        "available_parallelism":std::thread::available_parallelism().unwrap().get(),"cpu":cpu,
+        "client_version":output(client),"client_sha256":hex::encode(Sha256::digest(std::fs::read(binary).unwrap()))})
+}
