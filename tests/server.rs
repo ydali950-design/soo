@@ -50,6 +50,26 @@ impl Fixture {
         distributed: Option<server::SharedLimits>,
         proxy_protocol: soo::config::ProxyProtocolConfig,
     ) -> Self {
+        Self::with_server_config(
+            private,
+            idle,
+            targets,
+            sockets,
+            distributed,
+            proxy_protocol,
+            |_| {},
+        )
+        .await
+    }
+    async fn with_server_config(
+        private: bool,
+        idle: u64,
+        targets: usize,
+        sockets: usize,
+        distributed: Option<server::SharedLimits>,
+        proxy_protocol: soo::config::ProxyProtocolConfig,
+        configure: impl FnOnce(&mut ServerConfig),
+    ) -> Self {
         let files = tempfile::tempdir().unwrap();
         let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = files.path().join("server.pem");
@@ -82,7 +102,7 @@ impl Fixture {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let stop = CancellationToken::new();
-        let config = ServerConfig {
+        let mut config = ServerConfig {
             listen: address,
             protocol: Default::default(),
             certificate: cert,
@@ -96,6 +116,7 @@ impl Fixture {
             block_private_addresses: private,
             proxy_protocol,
         };
+        configure(&mut config);
         let task = tokio::spawn(server::serve(listener, config, state.clone(), stop.clone()));
         Self {
             address,

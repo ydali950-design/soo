@@ -1,19 +1,30 @@
 use super::*;
+use redis::AsyncCommands;
+use soo::config::{ProxyProtocolConfig, ProxyProtocolMode};
 use soo::distributed::Coordinator;
-use tokio::task::JoinSet;
+
+#[path = "redis_transport.rs"]
+mod redis_transport;
+use redis_transport::{Mode, Transport as RedisTransport};
 
 fn settings(url: &str, ns: &str) -> server::SharedLimits {
-    let millis: u64 = std::env::var("SOO_TEST_REDIS_TIMEOUT_MS")
+    settings_with_timeout(url, ns, request_timeout())
+}
+
+fn request_timeout() -> Duration {
+    let millis = std::env::var("SOO_TEST_REDIS_TIMEOUT_MS")
         .map(|v| v.parse().unwrap())
         .unwrap_or(500);
+    Duration::from_millis(millis)
+}
+
+fn lease_ttl(deadline: Duration) -> Duration {
+    Duration::from_secs(3).max(deadline * 6)
+}
+
+fn settings_with_timeout(url: &str, ns: &str, deadline: Duration) -> server::SharedLimits {
     server::SharedLimits {
-        coordinator: Coordinator::new(
-            url,
-            ns,
-            Duration::from_millis(millis * 6),
-            Duration::from_millis(millis),
-        )
-        .unwrap(),
+        coordinator: Coordinator::new(url, ns, lease_ttl(deadline), deadline).unwrap(),
         max_connections: 8,
     }
 }
@@ -95,93 +106,418 @@ async fn redis_and_node_limits_apply_to_real_payload_in_both_directions() {
     second.finish().await;
 }
 
-// Break only this test's Redis transport. The disposable Redis itself remains running.
-#[tokio::test]
-#[ignore = "requires disposable Redis via SOO_TEST_REDIS_URL"]
-async fn redis_outage_closes_idle_and_downloading_sessions_and_rejects_admission() {
-    let url = reqwest::Url::parse(&std::env::var("SOO_TEST_REDIS_URL").unwrap()).unwrap();
-    assert_eq!(url.scheme(), "redis");
-    let host = url.host_str().unwrap().to_owned();
-    let port = url.port().unwrap_or(6379);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut forwarded_url = url.clone();
-    forwarded_url.set_host(Some("127.0.0.1")).unwrap();
-    forwarded_url
-        .set_port(Some(listener.local_addr().unwrap().port()))
+async fn local_fixture(
+    shared: server::SharedLimits,
+    node_speed: f64,
+    user_speed: f64,
+    max_ips: u32,
+    connection_limit: usize,
+    proxy_protocol: ProxyProtocolConfig,
+) -> Fixture {
+    let f =
+        Fixture::with_server_config(false, 120, 8, 16, Some(shared), proxy_protocol, |config| {
+            config.handshake_timeout_secs = 1;
+            config.max_connections = connection_limit;
+        })
+        .await;
+    let mut user = fixture_user(&f.credential);
+    user.speed_mbps = user_speed;
+    user.max_ips = max_ips;
+    f.state
+        .users
+        .apply(UserSnapshot::Active(vec![user]), node_speed)
         .unwrap();
-    let broken = CancellationToken::new();
-    let stop_proxy = broken.clone();
-    let forwarding = tokio::spawn(async move {
-        let mut jobs = JoinSet::new();
-        loop {
-            tokio::select! { biased;
-                _=stop_proxy.cancelled()=>break,
-                result=listener.accept()=>{
-                    let(mut incoming, _)=result.unwrap(); let host=host.clone();
-                    jobs.spawn(async move { if let Ok(mut remote)=TcpStream::connect((host.as_str(),port)).await {
-                        let _=tokio::io::copy_bidirectional(&mut incoming,&mut remote).await;
-                    }});
-                }
-                _=jobs.join_next(),if !jobs.is_empty()=>{}
-            }
-        }
-        jobs.abort_all();
-        while jobs.join_next().await.is_some() {}
-    });
-    let _stop = broken.clone().drop_guard();
-    let ns = format!("runtime-outage-{:032x}", rand::random::<u128>());
-    let f = fixture(settings(forwarded_url.as_str(), &ns), 0.0, 0.0).await;
+    f
+}
+
+async fn tcp_pair(f: &Fixture) -> (TlsStream<TcpStream>, TcpStream) {
     let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut idle = f.connect().await;
-    request(&mut idle, &f.credential, 1, backend.local_addr().unwrap()).await;
-    let (_idle_upstream, _) = timeout(Duration::from_secs(30), backend.accept())
+    let mut client = f.connect().await;
+    request(&mut client, &f.credential, 1, backend.local_addr().unwrap()).await;
+    let (upstream, _) = timeout(Duration::from_secs(15), backend.accept())
+        .await
+        .expect("authorized TCP did not reach the backend")
+        .unwrap();
+    (client, upstream)
+}
+
+async fn exchange(client: &mut TlsStream<TcpStream>, upstream: &mut TcpStream, bytes: &[u8]) {
+    client.write_all(bytes).await.unwrap();
+    client.flush().await.unwrap();
+    let mut actual = vec![0; bytes.len()];
+    timeout(Duration::from_secs(15), upstream.read_exact(&mut actual))
         .await
         .unwrap()
         .unwrap();
-    let mut download = f.connect().await;
-    request(
-        &mut download,
-        &f.credential,
-        1,
-        backend.local_addr().unwrap(),
-    )
-    .await;
-    let (mut upstream, _) = timeout(Duration::from_secs(30), backend.accept())
+    assert_eq!(actual, bytes);
+    upstream.write_all(bytes).await.unwrap();
+    timeout(Duration::from_secs(15), client.read_exact(&mut actual))
         .await
         .unwrap()
         .unwrap();
-    upstream.write_all(b"before-outage").await.unwrap();
-    let mut data = [0; 13];
-    timeout(Duration::from_secs(30), download.read_exact(&mut data))
+    assert_eq!(actual, bytes);
+}
+
+fn assert_meter(f: &Fixture, upload: u64, download: u64) {
+    assert_eq!(
+        f.state.meter.take(&[]),
+        vec![soo::model::Traffic {
+            user_id: 7,
+            u: upload,
+            d: download,
+        }]
+    );
+}
+
+async fn redis_udp_echo(stream: &mut TlsStream<TcpStream>, socket: &UdpSocket) {
+    udp_send(stream, socket.local_addr().unwrap()).await;
+    let mut bytes = [0; 16];
+    let (n, source) = timeout(Duration::from_secs(15), socket.recv_from(&mut bytes))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(&data, b"before-outage");
-    broken.cancel();
-    forwarding.await.unwrap();
-    let _ = upstream.write_all(&vec![8; 16_384]).await;
-    for stream in [&mut idle, &mut download] {
-        let mut drained = Vec::new();
-        let result = timeout(Duration::from_secs(45), stream.read_to_end(&mut drained)).await;
-        assert!(result.is_ok(), "Redis loss did not close the live session");
-    }
-    let mut rejected = f.connect().await;
-    request(
-        &mut rejected,
-        &f.credential,
-        1,
-        backend.local_addr().unwrap(),
-    )
-    .await;
-    let result = timeout(Duration::from_secs(30), rejected.read(&mut [0]))
+    assert_eq!(&bytes[..n], b"ping");
+    socket.send_to(&bytes[..n], source).await.unwrap();
+    let frame = timeout(Duration::from_secs(15), protocol::read_datagram(stream))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.payload, b"ping");
+    assert_eq!(frame.destination.port, socket.local_addr().unwrap().port());
+}
+
+async fn rejected_admission(f: &Fixture) {
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = f.connect().await;
+    request(&mut client, &f.credential, 1, backend.local_addr().unwrap()).await;
+    let result = timeout(Duration::from_secs(10), client.read(&mut [0]))
         .await
         .unwrap();
-    assert!(result.is_err() || result.unwrap() == 0);
     assert!(
-        timeout(Duration::from_millis(200), backend.accept())
+        result.is_err() || result.unwrap() == 0,
+        "excess connection was admitted"
+    );
+    assert!(
+        timeout(Duration::from_millis(150), backend.accept())
             .await
             .is_err()
     );
-    wait_no_leases(&f).await;
+}
+
+#[tokio::test]
+async fn redis_blackhole_longer_than_handshake_keeps_tcp_udp_and_exact_meter() {
+    let transport = RedisTransport::start(None, Mode::Blackhole).await;
+    let shared = settings_with_timeout(
+        &transport.url,
+        "runtime-blackhole",
+        Duration::from_millis(1500),
+    );
+    let f = local_fixture(shared, 0.0, 0.0, 0, 32, Default::default()).await;
+    // The Redis deadline exceeds the independent one-second TLS/protocol budget.
+    let (mut first, mut first_upstream) = tcp_pair(&f).await;
+    exchange(&mut first, &mut first_upstream, b"before").await;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut datagrams = udp_association(&f).await;
+    redis_udp_echo(&mut datagrams, &socket).await;
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    exchange(&mut first, &mut first_upstream, b"idle-alive").await;
+    let (mut second, mut second_upstream) = tcp_pair(&f).await;
+    exchange(&mut second, &mut second_upstream, b"new").await;
+    redis_udp_echo(&mut datagrams, &socket).await;
+    let mut new_datagrams = udp_association(&f).await;
+    redis_udp_echo(&mut new_datagrams, &socket).await;
+    assert_meter(&f, 31, 31);
     f.finish().await;
+    transport.finish().await;
+}
+
+#[tokio::test]
+async fn redis_refusal_keeps_local_user_and_node_bandwidth_caps() {
+    let transport = RedisTransport::start(None, Mode::Reject).await;
+    for (node_speed, user_speed) in [(0.008, 0.0), (0.0, 0.008)] {
+        let shared = settings_with_timeout(
+            &transport.url,
+            "runtime-local-rate",
+            Duration::from_millis(100),
+        );
+        let f = local_fixture(shared, node_speed, user_speed, 0, 32, Default::default()).await;
+        // Admission is outside the timed payload assertion: Redis waiting must not fake throttling.
+        let (mut client, mut upstream) = tcp_pair(&f).await;
+        let start = tokio::time::Instant::now();
+        exchange(&mut client, &mut upstream, &[9; 1000]).await;
+        assert!(
+            start.elapsed() >= Duration::from_millis(1700),
+            "local rate limit was bypassed"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "local fallback repeatedly waited for Redis"
+        );
+        assert_meter(&f, 1000, 1000);
+        f.finish().await;
+    }
+    transport.finish().await;
+}
+
+#[tokio::test]
+async fn redis_blackhole_keeps_local_connection_cap_and_releases_slots_without_redis_wait() {
+    let transport = RedisTransport::start(None, Mode::Blackhole).await;
+    let mut shared = settings_with_timeout(
+        &transport.url,
+        "runtime-local-connections",
+        Duration::from_millis(1500),
+    );
+    shared.max_connections = 2;
+    let f = local_fixture(shared, 0.0, 0.0, 0, 32, Default::default()).await;
+    let (mut first, mut first_upstream) = tcp_pair(&f).await;
+    let (mut second, mut second_upstream) = tcp_pair(&f).await;
+    rejected_admission(&f).await;
+    exchange(&mut first, &mut first_upstream, b"first").await;
+    exchange(&mut second, &mut second_upstream, b"second").await;
+    assert_meter(&f, 11, 11);
+    drop(first);
+    let ended = timeout(Duration::from_millis(900), first_upstream.read(&mut [0]))
+        .await
+        .expect("closing the client did not close its upstream");
+    assert!(ended.is_err() || ended.unwrap() == 0);
+    drop(first_upstream);
+    // Returning the local slot must not wait for the 1.5-second Redis release deadline.
+    let (mut replacement, mut replacement_upstream) =
+        timeout(Duration::from_millis(900), tcp_pair(&f))
+            .await
+            .expect("local connection slot remained held by Redis release");
+    exchange(&mut replacement, &mut replacement_upstream, b"replacement").await;
+    assert_meter(&f, 11, 11);
+    f.finish().await;
+    transport.finish().await;
+}
+
+#[tokio::test]
+async fn redis_refusal_keeps_node_connection_capacity() {
+    let transport = RedisTransport::start(None, Mode::Reject).await;
+    let shared = settings_with_timeout(
+        &transport.url,
+        "runtime-node-connections",
+        Duration::from_millis(100),
+    );
+    let f = local_fixture(shared, 0.0, 0.0, 0, 2, Default::default()).await;
+    let (mut first, mut first_upstream) = tcp_pair(&f).await;
+    let (mut second, mut second_upstream) = tcp_pair(&f).await;
+    let extra = timeout(
+        Duration::from_secs(3),
+        TlsConnector::from(f.client.clone()).connect(
+            "localhost".try_into().unwrap(),
+            TcpStream::connect(f.address).await.unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        extra.is_err(),
+        "node capacity was bypassed during Redis loss"
+    );
+    exchange(&mut first, &mut first_upstream, b"first").await;
+    exchange(&mut second, &mut second_upstream, b"second").await;
+    assert_meter(&f, 11, 11);
+    f.finish().await;
+    transport.finish().await;
+}
+
+async fn proxy_client(f: &Fixture, source: &str) -> TlsStream<TcpStream> {
+    let mut tcp = TcpStream::connect(f.address).await.unwrap();
+    tcp.write_all(format!("PROXY TCP4 {source} 198.51.100.1 1234 443\r\n").as_bytes())
+        .await
+        .unwrap();
+    TlsConnector::from(f.client.clone())
+        .connect("localhost".try_into().unwrap(), tcp)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn redis_refusal_keeps_local_source_ip_cap() {
+    let transport = RedisTransport::start(None, Mode::Reject).await;
+    let shared = settings_with_timeout(
+        &transport.url,
+        "runtime-local-ips",
+        Duration::from_millis(100),
+    );
+    let f = local_fixture(
+        shared,
+        0.0,
+        0.0,
+        1,
+        32,
+        ProxyProtocolConfig {
+            mode: ProxyProtocolMode::Required,
+            trusted_cidrs: vec!["127.0.0.0/8".parse().unwrap()],
+        },
+    )
+    .await;
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut holder = proxy_client(&f, "192.0.2.1").await;
+    request(&mut holder, &f.credential, 1, backend.local_addr().unwrap()).await;
+    let (mut upstream, _) = timeout(Duration::from_secs(10), backend.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut other = proxy_client(&f, "192.0.2.2").await;
+    request(&mut other, &f.credential, 1, backend.local_addr().unwrap()).await;
+    closed(&mut other).await;
+    assert!(
+        timeout(Duration::from_millis(150), backend.accept())
+            .await
+            .is_err()
+    );
+    let mut same = proxy_client(&f, "192.0.2.1").await;
+    request(&mut same, &f.credential, 1, backend.local_addr().unwrap()).await;
+    let (mut same_upstream, _) = timeout(Duration::from_secs(10), backend.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    exchange(&mut holder, &mut upstream, b"holder").await;
+    exchange(&mut same, &mut same_upstream, b"same-ip").await;
+    assert_meter(&f, 13, 13);
+    assert_eq!(f.state.users.alive().len(), 1);
+    f.finish().await;
+    transport.finish().await;
+}
+
+async fn redis_connection(url: &str) -> redis::aio::MultiplexedConnection {
+    let config = redis::AsyncConnectionConfig::new()
+        .set_connection_timeout(Some(Duration::from_secs(10)))
+        .set_response_timeout(Some(Duration::from_secs(10)));
+    redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection_with_config(&config)
+        .await
+        .unwrap()
+}
+
+async fn wait_lease_count(
+    redis: &mut redis::aio::MultiplexedConnection,
+    ns: &str,
+    expected: usize,
+    deadline: Duration,
+) {
+    let key = format!("soo:{{{ns}:u:7}}:leases");
+    timeout(deadline, async {
+        loop {
+            let count: usize = redis.zcard(&key).await.unwrap();
+            if count == expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("remote lease count did not converge");
+}
+
+// Break only the private TCP forwarder. Redis and every other namespace remain untouched.
+#[tokio::test]
+#[ignore = "requires disposable plaintext Redis via SOO_TEST_REDIS_URL"]
+async fn redis_outage_preserves_sessions_and_recovers_remote_leases_without_reconnect() {
+    let url = std::env::var("SOO_TEST_REDIS_URL").unwrap();
+    let mut redis = redis_connection(&url).await;
+    for mode in [Mode::Blackhole, Mode::Reject] {
+        let transport = RedisTransport::start(Some(&url), Mode::Forward).await;
+        let ns = format!("runtime-outage-{:032x}", rand::random::<u128>());
+        let ttl = lease_ttl(request_timeout());
+        let f = local_fixture(
+            settings(&transport.url, &ns),
+            0.0,
+            0.0,
+            0,
+            32,
+            Default::default(),
+        )
+        .await;
+        let (mut idle, mut idle_upstream) = tcp_pair(&f).await;
+        let (mut download, mut download_upstream) = tcp_pair(&f).await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut datagrams = udp_association(&f).await;
+        redis_udp_echo(&mut datagrams, &socket).await;
+        wait_lease_count(&mut redis, &ns, 3, Duration::from_secs(15)).await;
+        transport.set_mode(mode).await;
+        download_upstream.write_all(&[17; 8192]).await.unwrap();
+        let mut output = [0; 8192];
+        timeout(Duration::from_secs(15), download.read_exact(&mut output))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output, [17; 8192]);
+        exchange(&mut idle, &mut idle_upstream, b"outage").await;
+        redis_udp_echo(&mut datagrams, &socket).await;
+        let (mut new_tcp, mut new_upstream) = tcp_pair(&f).await;
+        exchange(&mut new_tcp, &mut new_upstream, b"new-tcp").await;
+        let mut new_udp = udp_association(&f).await;
+        redis_udp_echo(&mut new_udp, &socket).await;
+        // Wait for old Redis records to expire naturally; retained records cannot fake recovery.
+        wait_lease_count(
+            &mut redis,
+            &ns,
+            0,
+            ttl * 2 + request_timeout() + Duration::from_secs(5),
+        )
+        .await;
+        exchange(&mut idle, &mut idle_upstream, b"still-idle").await;
+        transport.set_mode(Mode::Forward).await;
+        wait_lease_count(
+            &mut redis,
+            &ns,
+            5,
+            ttl + request_timeout() + Duration::from_secs(15),
+        )
+        .await;
+        // These are the same five client streams, with no new client-side handshakes.
+        exchange(&mut idle, &mut idle_upstream, b"restored-idle").await;
+        exchange(&mut download, &mut download_upstream, b"restored-download").await;
+        exchange(&mut new_tcp, &mut new_upstream, b"restored-new").await;
+        redis_udp_echo(&mut datagrams, &socket).await;
+        redis_udp_echo(&mut new_udp, &socket).await;
+        assert_meter(&f, 85, 8277);
+        f.finish().await;
+        wait_lease_count(&mut redis, &ns, 0, ttl * 2 + Duration::from_secs(5)).await;
+        transport.finish().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Redis via SOO_TEST_REDIS_URL"]
+async fn three_runtime_nodes_share_connection_limit_and_accept_after_release() {
+    let url = std::env::var("SOO_TEST_REDIS_URL").unwrap();
+    let ns = format!("runtime-three-nodes-{:032x}", rand::random::<u128>());
+    let mut redis = redis_connection(&url).await;
+    let mut fixtures = Vec::new();
+    for _ in 0..3 {
+        let mut shared = settings(&url, &ns);
+        shared.max_connections = 2;
+        fixtures.push(local_fixture(shared, 0.0, 0.0, 0, 32, Default::default()).await);
+    }
+    let (mut first, mut first_upstream) = tcp_pair(&fixtures[0]).await;
+    let (mut second, mut second_upstream) = tcp_pair(&fixtures[1]).await;
+    wait_lease_count(&mut redis, &ns, 2, Duration::from_secs(15)).await;
+    rejected_admission(&fixtures[2]).await;
+    exchange(&mut first, &mut first_upstream, b"one").await;
+    exchange(&mut second, &mut second_upstream, b"two").await;
+    assert_meter(&fixtures[0], 3, 3);
+    assert_meter(&fixtures[1], 3, 3);
+    assert!(fixtures[2].state.meter.take(&[]).is_empty());
+    drop(first);
+    drop(first_upstream);
+    wait_lease_count(
+        &mut redis,
+        &ns,
+        1,
+        lease_ttl(request_timeout()) + Duration::from_secs(10),
+    )
+    .await;
+    let (mut third, mut third_upstream) = tcp_pair(&fixtures[2]).await;
+    exchange(&mut third, &mut third_upstream, b"three").await;
+    wait_lease_count(&mut redis, &ns, 2, Duration::from_secs(15)).await;
+    assert_meter(&fixtures[2], 5, 5);
+    for fixture in fixtures {
+        fixture.finish().await;
+    }
 }
