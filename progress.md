@@ -60,3 +60,7 @@
 - 协调器4d13205已审查集成为89a4504，已建Redis连接无响应测试972cae0集成为d3a8ec8；6.3 Astra Ultra第三轮未发现新增高、中风险问题。测试诊断与环境期限修正f6124c2集成为b80f419。
 - 新版本126项默认测试、fmt和全部target Clippy通过；独立Mihomo配合正式daemon的四协议Redis黑洞TCP/UDP及实际HTTP计费通过，每组合上下行各8,389,850字节。正式server真实Redis4项全部通过，211.82秒，覆盖故障恢复、已有连接不重连、共享带宽及三节点连接上限。
 - 协调器真实Redis第一轮13/16通过，另外3项正在串行核验；第一项已确认测试未沿用SSH环境期限并修正。实际产品行为与验收状态见docs/REDIS_FALLBACK_ACCEPTANCE.md，未替换原soga。
+- 协调器16项串行完整复验通过，215.08秒；未改产品默认期限或放松限额断言。此前空闲/元数据两项分别独立通过34.33秒和48.22秒。
+- GitHub CI #52610960813在c573e9370d7d7b56cbf04d113ccb64d51d8e81d8成功：Linux/Windows各126项默认测试、fmt、Clippy与release构建通过，Linux额外16项协调器和4项正式服务Redis验收通过。两平台产物已下载，正在整理清单和测试机暂存核验。
+- 隔离Redis清理首次被可执行文件身份检查拦下，未发送停止信号；读取metadata和/proc确认Debian的redis-server实际解析到redis-check-rdb，已按现场精确路径修正清理检查。
+- 隔离Redis已通过pidfd定向停止，回环监听关闭；两个原soga的PID、启动时间和active状态与测试前一致。两实施worktree均干净且git cherry确认全部提交已集成，日志已复制到主仓忽略目录。

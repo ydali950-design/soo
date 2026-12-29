@@ -15,13 +15,14 @@
 - [x] CI、部署说明、发布构建并同步 GitHub。
 
 ## Next Step
-落实用户新要求：Redis 故障时自动降级到本机限制，完成审计与真实故障验收后继续测试机迁移。
+Redis 降级已通过审计、真实故障验收和双平台 CI；核对并暂存最新 Linux 产物后，确认迁移所需的可信中转配置与 BT 策略。
 
 ## 新增：Redis 故障不影响代理
 - [x] 读取准入、续租、转发、限制与已有故障测试；6.3 Astra Ultra 只读设计审计。
 - [x] 实现协调故障降级、后台恢复、本机限制持续生效与独立握手预算。
-- [ ] 真实 TCP/UDP 已有和新会话、黑洞超时、恢复、撤权、限速与计费验收。
-- [ ] 交叉审计、完整测试、双平台构建及 GitHub 同步；继续测试机替换。
+- [x] 真实 TCP/UDP 已有和新会话、黑洞超时、恢复、撤权、限速与计费验收。
+- [x] 交叉审计、完整测试、双平台构建及代码同步 GitHub。
+- [ ] 整理交付产物及证据，继续测试机替换；关键现场差异见 docs/TEST_NODE_MIGRATION.md。
 - 基准 bc784f64d7ccef26aa222f64fef21020080c5e43。主任务负责 src/server.rs、src/users.rs、文档及远程环境。
 - redis_fallback：codex/20261230-042213/redis_fallback；worktree 位于 C:/Users/barne/.codex/worktrees/parallel/soo/20261230-042213/redis_fallback；仅 src/distributed/、tests/distributed.rs、tests/distributed_redis.rs；验证 fmt、distributed 测试、Clippy。独立实现，无前置依赖。
 - redis_runtime_tests：codex/20261230-042213/redis_runtime_tests；同运行目录下 redis_runtime_tests；仅 tests/server.rs、tests/support_server/；验证 fmt 和 server 测试编译，验收依赖主任务集成协调器。禁止共享写入、远程变更；子任务仅提交，主任务审查集成。
