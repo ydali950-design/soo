@@ -143,4 +143,4 @@ Linux 对应命令为 `SOO_TEST_MIHOMO=/absolute/path/to/mihomo cargo +1.96.0 te
 
 日志以固定错误类别、操作事件和必要的节点/批次标识为主，不输出完整面板 URL、密钥和响应正文。面板自身仍需对访问日志中的 `key` 查询参数脱敏；上游反向代理的日志不受 soo 控制。
 
-新增协议的正式运行层、逐字节计费及性能证据见 [协议验收记录](docs/PROTOCOL_ACCEPTANCE.md)。运行 `cargo test --release --locked --test runtime_mihomo -- --ignored --nocapture` 验证三协议四种组合；独立客户端由 `SOO_TEST_MIHOMO` 指定。Linux CI 另执行真实隔离 Redis 的协调器和运行会话故障测试。
+新增协议的正式运行层、逐字节计费及性能证据见 [协议验收记录](docs/PROTOCOL_ACCEPTANCE.md)。运行 `cargo test --release --locked --test runtime_mihomo -- --ignored --test-threads=1 --nocapture` 验证三协议四种组合；独立客户端由 `SOO_TEST_MIHOMO` 指定。Linux CI 另执行真实隔离 Redis 的协调器和运行会话故障测试。

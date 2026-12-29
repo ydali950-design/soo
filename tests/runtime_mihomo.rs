@@ -205,7 +205,20 @@ async fn independent_runtime_sustained_30_seconds_eight_connections() {
                 .await
                 .expect("post-load UDP verification timed out");
             peer.stop().await;
-            // Periodic reports are allowed; sum every acknowledged increment.
+            // Require actual periodic payload reports before shutdown, so a
+            // final flush alone cannot satisfy this acceptance test.
+            let periodic_nonzero_reports =
+                fixture
+                    .panel
+                    .traffic()
+                    .iter()
+                    .filter(|body| {
+                        body["data"].as_array().unwrap().iter().any(|row| {
+                            row["u"].as_u64().unwrap() > 0 || row["d"].as_u64().unwrap() > 0
+                        })
+                    })
+                    .count();
+            assert!(periodic_nonzero_reports >= 2);
             process.stop().await;
             fixture.assert_empty_journal();
             let expected = sample.bytes_each_direction + udp_bytes;
@@ -222,6 +235,7 @@ async fn independent_runtime_sustained_30_seconds_eight_connections() {
             );
             let result = json!({
                 "protocol":case.name(),"sample":sample.evidence,
+                "periodic_nonzero_reports_before_shutdown":periodic_nonzero_reports,
                 "udp_verification_bytes_each_direction":udp_bytes,
                 "expected_upload_bytes":expected,"expected_download_bytes":expected,
                 "reported_upload_bytes":fixture.panel.totals().0,
