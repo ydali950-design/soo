@@ -280,10 +280,16 @@ impl Header {
                 let len = usize::from(*data.get(41).ok_or(Error::Protocol)?);
                 let name = std::str::from_utf8(data.get(42..42 + len).ok_or(Error::Protocol)?)
                     .map_err(|_| Error::Protocol)?;
-                if !crate::protocol::valid_domain(name) {
-                    return Err(Error::Protocol);
-                }
-                (Host::Name(name.to_owned()), 42 + len)
+                let host = match name.parse::<IpAddr>() {
+                    Ok(ip) => Host::Ip(ip),
+                    Err(_) => {
+                        if !crate::protocol::valid_domain(name) {
+                            return Err(Error::Protocol);
+                        }
+                        Host::Name(name.to_owned())
+                    }
+                };
+                (host, 42 + len)
             }
             3 => {
                 let bytes: [u8; 16] = data

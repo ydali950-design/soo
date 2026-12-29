@@ -124,6 +124,76 @@ fn decoded_header(case: &Case) -> Vec<u8> {
     crypto::open(&key[..16], &nonce[..12], &wire[..16], &mut header).unwrap();
     header
 }
+fn header_with_text_host(name: &str, command: u8) -> Vec<u8> {
+    let case = CASES.iter().find(|c| c.name == "aes_tcp_plain").unwrap();
+    let mut header = decoded_header(case)[..41].to_vec();
+    header[35] &= 0x0f;
+    header[37] = command;
+    header[38..40].copy_from_slice(&443u16.to_be_bytes());
+    header[40] = 2;
+    header.push(u8::try_from(name.len()).unwrap());
+    header.extend_from_slice(name.as_bytes());
+    header.extend_from_slice(&crypto::fnv(&header).to_be_bytes());
+    header
+}
+#[test]
+fn textual_ip_headers_are_normalized_and_domains_remain_names() {
+    for command in [1, 2] {
+        for name in [
+            "127.0.0.1",
+            "192.0.2.44",
+            "::ffff:192.0.2.44",
+            "2001:db8::1",
+        ] {
+            let parsed = Header::parse(&header_with_text_host(name, command)).unwrap();
+            assert_eq!(parsed.destination.host, Host::Ip(name.parse().unwrap()));
+            assert_eq!(parsed.destination.port, 443);
+        }
+        for name in ["a", "example.invalid", "WWW.Example.Invalid."] {
+            let parsed = Header::parse(&header_with_text_host(name, command)).unwrap();
+            assert_eq!(parsed.destination.host, Host::Name(name.into()));
+        }
+        for name in [
+            "",
+            "bad/name",
+            "[2001:db8::1]",
+            "not:an:ip",
+            "-invalid.test",
+        ] {
+            assert!(Header::parse(&header_with_text_host(name, command)).is_err());
+        }
+    }
+}
+#[test]
+fn textual_ip_headers_match_ip_routes_for_tcp_and_udp() {
+    for (name, rule) in [
+        ("192.0.2.44", "ip:192.0.2.0/24"),
+        ("2001:db8::1", "ip:2001:db8::/32"),
+        ("::ffff:192.0.2.44", "ip:::ffff:192.0.2.0/120"),
+    ] {
+        let routes = crate::routing::RouteTable::parse(&format!(
+            "enable=true\n[[routes]]\nrules=['{rule}']\n[[routes.Outs]]\ntype='redirect'\nserver='198.51.100.9'\nport=8443\n"
+        )).unwrap();
+        for command in [1, 2] {
+            let header = Header::parse(&header_with_text_host(name, command)).unwrap();
+            let outbound = routes
+                .choose(
+                    &header.destination,
+                    header.transport,
+                    7,
+                    "192.0.2.8".parse().unwrap(),
+                )
+                .unwrap();
+            assert_eq!(
+                outbound.target,
+                Endpoint {
+                    host: Host::Ip("198.51.100.9".parse().unwrap()),
+                    port: 8443,
+                }
+            );
+        }
+    }
+}
 #[test]
 fn unsupported_options_addresses_commands_and_checksum_are_rejected() {
     let case = CASES.iter().find(|c| c.name == "aes_tcp_plain").unwrap();
