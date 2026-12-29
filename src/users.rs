@@ -202,6 +202,14 @@ impl Registry {
         Ok(lease)
     }
     pub(crate) fn reserve(&self, credential: &str, source: IpAddr) -> Result<Lease, Error> {
+        self.reserve_limited(credential, source, 0)
+    }
+    pub(crate) fn reserve_limited(
+        &self,
+        credential: &str,
+        source: IpAddr,
+        max_connections: u32,
+    ) -> Result<Lease, Error> {
         let source = canonical_ip(source);
         let s = self.state.lock().unwrap();
         let user = s.users.get(credential).ok_or(Error::Auth)?;
@@ -215,6 +223,11 @@ impl Registry {
             return Err(Error::Policy);
         }
         let mut ips = user.ips.lock().unwrap();
+        // Count reservations as well as admitted sessions under the same lock.
+        // Redis outages must not turn a configured connection cap into unlimited.
+        if max_connections != 0 && ips.values().sum::<usize>() >= max_connections as usize {
+            return Err(Error::Policy);
+        }
         if !ips.contains_key(&source)
             && user.policy.max_ips != 0
             && ips.len() >= user.policy.max_ips as usize
@@ -309,6 +322,45 @@ impl Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_connection_cap_includes_pending_and_ipv4_mapped_reservations() {
+        let registry = Registry::default();
+        let policy = user();
+        registry
+            .apply(UserSnapshot::Active(vec![policy.clone()]), 0.0)
+            .unwrap();
+        let first = registry
+            .reserve_limited(&policy.credential, "192.0.2.1".parse().unwrap(), 2)
+            .unwrap();
+        let mut second = registry
+            .reserve_limited(&policy.credential, "::ffff:192.0.2.1".parse().unwrap(), 2)
+            .unwrap();
+        assert!(registry.alive().is_empty());
+        assert!(
+            registry
+                .reserve_limited(&policy.credential, first.source, 2)
+                .is_err()
+        );
+        second.admit().unwrap();
+        drop(first);
+        let third = registry
+            .reserve_limited(&policy.credential, second.source, 2)
+            .unwrap();
+        assert!(
+            registry
+                .reserve_limited(&policy.credential, "192.0.2.2".parse().unwrap(), 2)
+                .is_err()
+        );
+        drop(second);
+        drop(third);
+        assert!(registry.alive().is_empty());
+        assert!(
+            registry
+                .reserve_limited(&policy.credential, "192.0.2.2".parse().unwrap(), 2)
+                .is_ok()
+        );
+    }
+
     #[test]
     fn reserved_sessions_are_not_online_until_admitted() {
         let registry = Registry::default();

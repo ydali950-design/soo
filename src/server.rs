@@ -177,9 +177,7 @@ async fn connection(
                     .map_err(|_| Error::Protocol)?;
                 let mut tls = tls;
                 let request = protocol::read_request(&mut tls).await?;
-                let mut lease = state.users.reserve(&request.credential, source.ip())?;
-                lease.distributed = distributed_lease(&state, &lease).await?;
-                lease.admit()?;
+                let lease = reserve(&state, &request.credential, source.ip())?;
                 Ok::<_, Error>((
                     Channel::Tcp(Box::new(tls)),
                     request.destination,
@@ -191,9 +189,7 @@ async fn connection(
             (Kind::Vmess(auth), InboundProtocol::Vmess) => {
                 let session = crate::vmess::accept(Box::new(socket), auth).await?;
                 let credential = inbound.credential(session.user_id)?;
-                let mut lease = state.users.reserve(credential, source.ip())?;
-                lease.distributed = distributed_lease(&state, &lease).await?;
-                lease.admit()?;
+                let lease = reserve(&state, credential, source.ip())?;
                 Ok((
                     session.channel,
                     session.destination,
@@ -205,9 +201,7 @@ async fn connection(
             (Kind::Ssr(auth), InboundProtocol::Ssr) => {
                 let session = crate::ssr::accept(Box::new(socket), auth).await?;
                 let credential = inbound.credential(session.user_id)?;
-                let mut lease = state.users.reserve(credential, source.ip())?;
-                lease.distributed = distributed_lease(&state, &lease).await?;
-                lease.admit()?;
+                let lease = reserve(&state, credential, source.ip())?;
                 Ok((
                     session.channel,
                     session.destination,
@@ -219,12 +213,16 @@ async fn connection(
             _ => Err(Error::Config),
         }
     };
-    let (channel, destination, transport, lease, trojan) = timeout(
+    let (channel, destination, transport, mut lease, trojan) = timeout(
         Duration::from_secs(config.handshake_timeout_secs),
         handshake,
     )
     .await
     .map_err(|_| Error::Timeout)??;
+    // Redis has its own bounded admission deadline. A slow coordinator must not
+    // consume the client's protocol handshake budget or prevent local fallback.
+    lease.distributed = distributed_lease(&state, &lease).await?;
+    lease.admit()?;
     let activity = Activity::new();
     let transfer = async {
         match (channel, transport) {
@@ -284,9 +282,8 @@ async fn connection(
         _=activity.expired(Duration::from_secs(config.idle_timeout_secs))=>Err(Error::Timeout),
         result=transfer=>result,
     };
-    if let Some(shared) = &lease.distributed {
-        let _ = shared.close().await;
-    }
+    // Drop returns local admission slots immediately; the distributed lease
+    // releases its remote ownership in the background without blocking reuse.
     result
 }
 
@@ -298,6 +295,16 @@ fn shared_cancel(lease: &Lease) -> CancellationToken {
         .unwrap_or_default()
 }
 
+fn reserve(state: &ServerState, credential: &str, source: IpAddr) -> Result<Lease, Error> {
+    let max_connections = state
+        .distributed
+        .as_ref()
+        .map_or(0, |limits| limits.max_connections);
+    state
+        .users
+        .reserve_limited(credential, source, max_connections)
+}
+
 async fn distributed_lease(
     state: &ServerState,
     lease: &Lease,
@@ -305,7 +312,10 @@ async fn distributed_lease(
     let Some(shared) = &state.distributed else {
         return Ok(None);
     };
-    shared
+    tokio::select! {
+        biased;
+        _ = lease.user.cancel.cancelled() => Err(Error::Revoked),
+        result = shared
         .coordinator
         .acquire(
             lease.user.policy.id,
@@ -313,10 +323,8 @@ async fn distributed_lease(
             lease.user.policy.max_ips,
             shared.max_connections,
             lease.user.policy.speed_mbps,
-        )
-        .await
-        .map(Some)
-        .map_err(Error::from)
+        ) => result.map(Some).map_err(Error::from),
+    }
 }
 fn select(
     state: &ServerState,
@@ -497,11 +505,11 @@ async fn wait_rate(lease: &Lease, bytes: usize, activity: &Activity) -> Result<(
     while remaining > 0 {
         let n = remaining.min(size);
         let wait = async {
+            // Keep the same local buckets active across Redis failure/recovery.
+            // Shared permissions add the aggregate cap when coordination works.
+            lease.user.limiter.wait(&lease.node_limiter, n).await;
             if let Some(shared) = &lease.distributed {
                 shared.wait(n).await?;
-                lease.node_limiter.wait_one(n).await;
-            } else {
-                lease.user.limiter.wait(&lease.node_limiter, n).await;
             }
             Ok::<(), Error>(())
         };
@@ -768,7 +776,7 @@ async fn ssr_datagrams(
                     continue;
                 }
                 let Ok(permit) = limit.clone().try_acquire_owned() else { continue; };
-                let Ok(mut lease) = state.users.reserve(credential, source.ip()) else { continue; };
+                let Ok(mut lease) = reserve(state, credential, source.ip()) else { continue; };
                 let (send, receive) = mpsc::channel(4);
                 if send.try_send(frame).is_err() { continue; }
                 associations.insert(key.clone(), send);
@@ -788,7 +796,6 @@ async fn ssr_datagrams(
                             result=udp(DatagramInput::Queued(receive), DatagramOutput::Ssr(socket, peer, auth),
                                 &config, &state, &lease, &activity, budget)=>result,
                         };
-                        if let Some(shared) = &lease.distributed { let _ = shared.close().await; }
                         result
                     };
                     if let Err(error) = session.await { tracing::debug!(event="udp_association_closed",reason=%error); }
