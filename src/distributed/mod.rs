@@ -4,6 +4,9 @@
 //! permissions are never retried after an ambiguous Redis error; abandoned
 //! admissions converge through their TTL. Callers count successful plaintext
 //! transfers separately from these bandwidth permissions.
+//!
+//! Deploy a dedicated Redis instance with `maxmemory-policy noeviction`.
+//! Lease metadata loss is a service fault, never permission to drop limits.
 use redis::{Client, RedisError, Script, aio::MultiplexedConnection};
 use std::{
     net::IpAddr,
@@ -117,9 +120,18 @@ impl Coordinator {
         if user == 0 || !speed_mbps.is_finite() || !(0.0..=1_000_000.0).contains(&speed_mbps) {
             return Err(LimitError::Invalid);
         }
-        let mut connection = timeout(self.timeout, self.client.get_multiplexed_async_connection())
-            .await
-            .map_err(|_| LimitError::Unavailable)??;
+        // redis-rs has its own response deadline; keep it aligned with the
+        // configured outer deadline instead of retaining its 500 ms default.
+        let settings = redis::AsyncConnectionConfig::new()
+            .set_connection_timeout(Some(self.timeout))
+            .set_response_timeout(Some(self.timeout));
+        let mut connection = timeout(
+            self.timeout,
+            self.client
+                .get_multiplexed_async_connection_with_config(&settings),
+        )
+        .await
+        .map_err(|_| LimitError::Unavailable)??;
         let keys = self.keys(user);
         let session = format!("{}:{:032x}", self.instance, rand::random::<u128>());
         let owner = format!("{:032x}", rand::random::<u128>());
@@ -210,7 +222,9 @@ impl LeaseState {
         )
         .await
         .map_err(|_| LimitError::Unavailable)??;
-        if value == 1 {
+        if value == -2 {
+            Err(LimitError::Unavailable)
+        } else if value == 1 {
             Ok(())
         } else {
             Err(LimitError::Expired)
@@ -219,7 +233,7 @@ impl LeaseState {
 
     async fn release(&self) -> Result<(), LimitError> {
         let mut connection = self.connection.clone();
-        let _: i64 = timeout(
+        let value: i64 = timeout(
             self.coordinator.timeout,
             RELEASE
                 .key(&self.keys[0])
@@ -234,7 +248,11 @@ impl LeaseState {
         )
         .await
         .map_err(|_| LimitError::Unavailable)??;
-        Ok(())
+        if value < 0 {
+            Err(LimitError::Unavailable)
+        } else {
+            Ok(())
+        }
     }
 
     async fn heartbeat(self: Arc<Self>) {
@@ -271,7 +289,9 @@ impl LeaseState {
         )
         .await
         .map_err(|_| LimitError::Unavailable)??;
-        if wait < 0 {
+        if wait == -2 {
+            Err(LimitError::Unavailable)
+        } else if wait < 0 {
             Err(LimitError::Expired)
         } else if granted > bytes || (wait == 0 && granted == 0) || (wait > 0 && granted != 0) {
             Err(LimitError::Unavailable)

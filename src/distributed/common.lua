@@ -5,6 +5,33 @@ local function clock_ms()
     return tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
 end
 
+-- Lease metadata shares an expiry and must disappear together. Never treat a
+-- single evicted/deleted metadata key as empty quota or unlimited bandwidth.
+local function metadata_consistent()
+    local leases = redis.call('ZCARD', KEYS[1])
+    local records = redis.call('HLEN', KEYS[2])
+    local speeds = redis.call('ZCARD', KEYS[5])
+    local connections = tonumber(redis.call('HGET', KEYS[3], '__conn') or '0')
+    local ip_count = tonumber(redis.call('HGET', KEYS[3], '__ip_count') or '0')
+    if leases ~= records or leases ~= speeds or leases ~= connections then return false end
+    local entries = redis.call('HGETALL', KEYS[3])
+    local actual_ips = 0
+    local actual_connections = 0
+    for index = 1, #entries, 2 do
+        local name = entries[index]
+        if name ~= '__conn' and name ~= '__ip_count' then
+            local count = tonumber(entries[index + 1])
+            if not count or count <= 0 or count ~= math.floor(count) then return false end
+            actual_ips = actual_ips + 1
+            actual_connections = actual_connections + count
+        end
+    end
+    if actual_ips ~= ip_count or actual_connections ~= leases then return false end
+    if leases > 0 and (redis.call('HEXISTS', KEYS[3], '__conn') == 0
+        or redis.call('HEXISTS', KEYS[3], '__ip_count') == 0) then return false end
+    return true
+end
+
 local function cleanup_expired(now)
     local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now)
     for _, session in ipairs(expired) do

@@ -3,6 +3,7 @@
 use redis::{AsyncCommands, Script};
 use soo::distributed::{Coordinator, LimitError};
 use std::{net::IpAddr, time::Duration};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{Instant, sleep, timeout};
 
 fn redis_url() -> String {
@@ -18,14 +19,34 @@ fn lua(body: &str) -> Script {
     Script::new(&[include_str!("../src/distributed/common.lua"), body].concat())
 }
 
+fn request_timeout() -> Duration {
+    let millis = std::env::var("SOO_TEST_REDIS_TIMEOUT_MS")
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .expect("SOO_TEST_REDIS_TIMEOUT_MS must be milliseconds")
+        })
+        .unwrap_or(500);
+    Duration::from_millis(millis)
+}
+
+fn lease_ttl() -> Duration {
+    Duration::from_secs(3).max(request_timeout() * 4)
+}
+
+async fn redis_connection() -> redis::aio::MultiplexedConnection {
+    let settings = redis::AsyncConnectionConfig::new()
+        .set_connection_timeout(Some(request_timeout()))
+        .set_response_timeout(Some(request_timeout()));
+    redis::Client::open(redis_url())
+        .unwrap()
+        .get_multiplexed_async_connection_with_config(&settings)
+        .await
+        .unwrap()
+}
+
 fn coordinator(namespace: &str) -> Coordinator {
-    Coordinator::new(
-        &redis_url(),
-        namespace,
-        Duration::from_secs(3),
-        Duration::from_millis(500),
-    )
-    .unwrap()
+    Coordinator::new(&redis_url(), namespace, lease_ttl(), request_timeout()).unwrap()
 }
 
 fn source(last: u8) -> IpAddr {
@@ -68,20 +89,22 @@ async fn idle_sessions_renew_and_expired_sessions_cannot_revive() {
     let first_node = coordinator(&ns);
     let second_node = coordinator(&ns);
     let first = first_node.acquire(1, source(1), 1, 1, 0.0).await.unwrap();
-    sleep(Duration::from_millis(4200)).await;
+    sleep(lease_ttl() + Duration::from_millis(1200)).await;
     assert!(matches!(
         second_node.acquire(1, source(2), 1, 1, 0.0).await,
         Err(LimitError::IpLimit)
     ));
-    let client = redis::Client::open(redis_url()).unwrap();
-    let mut redis = client.get_multiplexed_async_connection().await.unwrap();
+    let mut redis = redis_connection().await;
     let leases = format!("soo:{{{ns}:u:1}}:leases");
     let ids: Vec<String> = redis.zrange(&leases, 0, -1).await.unwrap();
     assert_eq!(ids.len(), 1);
     let _: usize = redis.zadd(&leases, &ids[0], 0).await.unwrap();
-    timeout(Duration::from_secs(2), first.cancel_token().cancelled())
-        .await
-        .unwrap();
+    timeout(
+        lease_ttl() / 3 + request_timeout() + Duration::from_millis(500),
+        first.cancel_token().cancelled(),
+    )
+    .await
+    .unwrap();
     assert!(first.wait(1).await.is_err());
     let second = second_node.acquire(1, source(2), 1, 1, 0.0).await.unwrap();
     first.close().await.unwrap();
@@ -106,7 +129,7 @@ async fn aggregate_rate_and_cancellation_are_shared_only_by_user() {
     a.unwrap();
     b.unwrap();
     assert!(start.elapsed() >= Duration::from_millis(1650));
-    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(start.elapsed() < Duration::from_secs(5).max(request_timeout() * 8));
     let wait = first.wait(100_000);
     tokio::pin!(wait);
     tokio::select! {
@@ -128,8 +151,7 @@ async fn aggregate_rate_and_cancellation_are_shared_only_by_user() {
 #[ignore = "requires disposable Redis via SOO_TEST_REDIS_URL"]
 async fn wrong_owner_cannot_release_or_renew_and_abandoned_admission_expires() {
     let ns = namespace();
-    let client = redis::Client::open(redis_url()).unwrap();
-    let mut redis = client.get_multiplexed_async_connection().await.unwrap();
+    let mut redis = redis_connection().await;
     let base = format!("soo:{{{ns}:u:1}}");
     let keys = [
         format!("{base}:leases"),
@@ -258,26 +280,15 @@ async fn dropped_wait_cancels_only_its_session() {
 #[ignore = "requires disposable Redis via SOO_TEST_REDIS_URL"]
 async fn short_ttl_node_does_not_expire_long_ttl_node_state() {
     let ns = namespace();
-    let long = Coordinator::new(
-        &redis_url(),
-        &ns,
-        Duration::from_secs(18),
-        Duration::from_millis(500),
-    )
-    .unwrap();
-    let short = Coordinator::new(
-        &redis_url(),
-        &ns,
-        Duration::from_secs(2),
-        Duration::from_millis(500),
-    )
-    .unwrap();
+    let short_ttl = Duration::from_secs(2).max(request_timeout() * 3);
+    let long = Coordinator::new(&redis_url(), &ns, short_ttl * 9, request_timeout()).unwrap();
+    let short = Coordinator::new(&redis_url(), &ns, short_ttl, request_timeout()).unwrap();
     let first = long.acquire(1, source(1), 1, 2, 0.0).await.unwrap();
     let second = short.acquire(1, source(1), 1, 2, 0.0).await.unwrap();
     second.close().await.unwrap();
-    // The long node's first heartbeat is at 6s. A 2*short-TTL expiry at 4s
-    // must not delete the shared keys before that heartbeat.
-    sleep(Duration::from_millis(4300)).await;
+    // 2*short-TTL expiry must not delete shared keys before the long node's
+    // first heartbeat (3*short-TTL). Scaling supports SSH-forwarded Redis.
+    sleep(short_ttl * 2 + Duration::from_millis(300)).await;
     first.wait(1).await.unwrap();
     assert!(matches!(
         short.acquire(1, source(2), 1, 2, 0.0).await,
@@ -301,10 +312,13 @@ async fn lowest_active_nonzero_rate_applies_even_to_unlimited_node() {
     first.wait(1000).await.unwrap();
     assert!(start.elapsed() >= Duration::from_millis(700));
     second.close().await.unwrap();
-    timeout(Duration::from_millis(500), first.wait(50_000))
-        .await
-        .unwrap()
-        .unwrap();
+    timeout(
+        request_timeout() + Duration::from_millis(500),
+        first.wait(50_000),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     first.close().await.unwrap();
 }
 
@@ -331,29 +345,199 @@ async fn redis_disconnect_cancels_lease_and_rejects_new_admission() {
     });
     let ns = namespace();
     let url = format!("redis://127.0.0.1:{port}/");
-    let node = Coordinator::new(
-        &url,
-        &ns,
-        Duration::from_secs(3),
-        Duration::from_millis(500),
-    )
-    .unwrap();
+    let node = Coordinator::new(&url, &ns, lease_ttl(), request_timeout()).unwrap();
     let lease = node.acquire(1, source(1), 1, 1, 0.0).await.unwrap();
     disconnected.cancel();
     forwarder.await.unwrap();
-    timeout(Duration::from_secs(2), lease.cancel_token().cancelled())
-        .await
-        .unwrap();
+    timeout(
+        lease_ttl() / 3 + request_timeout() + Duration::from_millis(500),
+        lease.cancel_token().cancelled(),
+    )
+    .await
+    .unwrap();
     assert!(matches!(lease.wait(1).await, Err(LimitError::Unavailable)));
     assert!(matches!(
         node.acquire(1, source(1), 1, 1, 0.0).await,
         Err(LimitError::Unavailable)
     ));
     // The unreachable connection cannot release; Redis expiry still converges.
-    sleep(Duration::from_millis(3100)).await;
+    sleep(lease_ttl() + Duration::from_millis(100)).await;
     let replacement = coordinator(&ns)
         .acquire(1, source(2), 1, 1, 0.0)
         .await
         .unwrap();
     replacement.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Redis via SOO_TEST_REDIS_URL"]
+async fn reconnecting_cannot_mint_a_fresh_bandwidth_burst() {
+    let ns = namespace();
+    let mut connection = redis_connection().await;
+    let base = format!("soo:{{{ns}:u:1}}");
+    let keys = [
+        format!("{base}:leases"),
+        format!("{base}:lease_ips"),
+        format!("{base}:state"),
+        format!("{base}:rate"),
+        format!("{base}:speeds"),
+    ];
+    let acquire = lua(include_str!("../src/distributed/acquire.lua"));
+    let release = lua(include_str!("../src/distributed/release.lua"));
+    let rate = lua(include_str!("../src/distributed/rate.lua"));
+    for script in [&acquire, &release, &rate] {
+        script.load_async(&mut connection).await.unwrap();
+    }
+    // Execute all transitions in one Redis transaction so network latency
+    // cannot refill the bucket between consume, release and fresh admission.
+    let mut commands = redis::pipe();
+    commands
+        .atomic()
+        .cmd("EVALSHA")
+        .arg(acquire.get_hash())
+        .arg(keys.len())
+        .arg(&keys)
+        .arg(30_000)
+        .arg(0)
+        .arg(0)
+        .arg("192.0.2.1")
+        .arg("first")
+        .arg("owner")
+        .arg(1000)
+        .cmd("EVALSHA")
+        .arg(rate.get_hash())
+        .arg(keys.len())
+        .arg(&keys)
+        .arg("first")
+        .arg("owner")
+        .arg("192.0.2.1")
+        .arg(250)
+        .cmd("EVALSHA")
+        .arg(release.get_hash())
+        .arg(keys.len())
+        .arg(&keys)
+        .arg("first")
+        .arg("owner")
+        .arg("192.0.2.1")
+        .cmd("EVALSHA")
+        .arg(acquire.get_hash())
+        .arg(keys.len())
+        .arg(&keys)
+        .arg(30_000)
+        .arg(0)
+        .arg(0)
+        .arg("192.0.2.1")
+        .arg("second")
+        .arg("owner")
+        .arg(1000)
+        .cmd("EVALSHA")
+        .arg(rate.get_hash())
+        .arg(keys.len())
+        .arg(&keys)
+        .arg("second")
+        .arg("owner")
+        .arg("192.0.2.1")
+        .arg(250);
+    let result: (i64, (i64, usize), i64, i64, (i64, usize)) =
+        commands.query_async(&mut connection).await.unwrap();
+    assert_eq!(result.0, 1);
+    assert_eq!(result.1, (0, 250));
+    assert_eq!(result.2, 1);
+    assert_eq!(result.3, 1);
+    assert!(result.4.0 > 0);
+    assert_eq!(result.4.1, 0);
+    let _: i64 = release
+        .key(&keys[0])
+        .key(&keys[1])
+        .key(&keys[2])
+        .key(&keys[3])
+        .key(&keys[4])
+        .arg("second")
+        .arg("owner")
+        .arg("192.0.2.1")
+        .invoke_async(&mut connection)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Redis via SOO_TEST_REDIS_URL"]
+async fn missing_lease_metadata_fails_closed_instead_of_resetting_limits() {
+    let mut connection = redis_connection().await;
+    for missing in ["leases", "lease_ips", "state", "speeds"] {
+        let ns = namespace();
+        let node = coordinator(&ns);
+        let lease = node.acquire(1, source(1), 1, 1, 0.008).await.unwrap();
+        let base = format!("soo:{{{ns}:u:1}}");
+        let _: usize = connection.del(format!("{base}:{missing}")).await.unwrap();
+        assert!(
+            matches!(
+                node.acquire(1, source(2), 1, 1, 0.008).await,
+                Err(LimitError::Unavailable)
+            ),
+            "missing {missing}"
+        );
+        assert_eq!(
+            lease.wait(1).await,
+            Err(LimitError::Unavailable),
+            "missing {missing}"
+        );
+        assert!(lease.cancel_token().is_cancelled());
+        // Clear only this test's exact five keys after proving fail-closed.
+        let keys =
+            ["leases", "lease_ips", "state", "speeds", "rate"].map(|name| format!("{base}:{name}"));
+        let _: usize = connection.del(&keys).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable plaintext Redis via SOO_TEST_REDIS_URL"]
+async fn configured_deadline_applies_to_library_response_timeout() {
+    let upstream = redis::Client::open(redis_url()).unwrap();
+    let address = match upstream.get_connection_info().addr() {
+        redis::ConnectionAddr::Tcp(host, port) => (host.clone(), *port),
+        _ => panic!("delay test requires disposable plaintext Redis"),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let disconnected = tokio_util::sync::CancellationToken::new();
+    let shutdown = disconnected.clone();
+    let forwarder = tokio::spawn(async move {
+        let (mut inbound, _) = listener.accept().await.unwrap();
+        drop(listener);
+        let mut outbound = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut client_read, mut client_write) = inbound.split();
+        let (mut server_read, mut server_write) = outbound.split();
+        let delayed_responses = async {
+            let mut buffer = [0u8; 65_536];
+            loop {
+                let size = server_read.read(&mut buffer).await?;
+                if size == 0 {
+                    return Ok::<(), std::io::Error>(());
+                }
+                // Redis-rs defaults to 500ms; this makes that hidden default
+                // deterministically fail unless Coordinator configures it.
+                sleep(Duration::from_millis(650)).await;
+                client_write.write_all(&buffer[..size]).await?;
+            }
+        };
+        tokio::select! {
+            _ = shutdown.cancelled() => {},
+            _ = tokio::io::copy(&mut client_read, &mut server_write) => {},
+            _ = delayed_responses => {},
+        }
+    });
+    let url = format!("redis://127.0.0.1:{port}/");
+    let node = Coordinator::new(
+        &url,
+        namespace(),
+        Duration::from_secs(12),
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    let lease = node.acquire(1, source(1), 1, 1, 0.0).await.unwrap();
+    lease.wait(1).await.unwrap();
+    lease.close().await.unwrap();
+    disconnected.cancel();
+    forwarder.await.unwrap();
 }

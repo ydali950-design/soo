@@ -1,3 +1,4 @@
+if not metadata_consistent() then return -2 end
 local now = clock_ms()
 local ttl = tonumber(ARGV[1])
 cleanup_expired(now)

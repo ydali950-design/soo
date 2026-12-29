@@ -1,3 +1,4 @@
+if not metadata_consistent() then return -2 end
 local now = clock_ms()
 cleanup_expired(now)
 local deadline = tonumber(redis.call('ZSCORE', KEYS[1], ARGV[2]) or '0')
