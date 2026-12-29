@@ -199,7 +199,7 @@ pub struct Process {
     events: Arc<Events>,
 }
 impl Process {
-    async fn start(config: &Path, log_path: Option<&Path>) -> Self {
+    async fn start(config: &Path, log_path: Option<&Path>, redis_url: Option<&str>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut log = log_path.map(|path| {
             std::fs::OpenOptions::new()
@@ -219,6 +219,7 @@ impl Process {
                 listener.local_addr().unwrap().to_string(),
             )
             .env("SOO_RUNTIME_KEY", KEY)
+            .env("SOO_RUNTIME_REDIS_URL", redis_url.unwrap_or(""))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(stderr)
@@ -294,6 +295,7 @@ pub struct Fixture {
     binary: PathBuf,
     fingerprint: String,
     log_directory: Option<PathBuf>,
+    redis_url: Option<String>,
     pub panel: Panel,
 }
 impl Fixture {
@@ -371,6 +373,7 @@ database='traffic.sqlite3'
             binary: binary.to_owned(),
             fingerprint,
             log_directory: None,
+            redis_url: None,
             panel,
         }
     }
@@ -379,7 +382,17 @@ database='traffic.sqlite3'
             .log_directory
             .as_ref()
             .map(|dir| dir.join("daemon.log"));
-        Process::start(&self.config_path, log.as_deref()).await
+        Process::start(&self.config_path, log.as_deref(), self.redis_url.as_deref()).await
+    }
+    pub fn enable_redis(&mut self, url: String) {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.config_path)
+            .unwrap();
+        writeln!(file, "\n[distributed]\nurl_env='SOO_RUNTIME_REDIS_URL'\nnamespace='runtime-redis-fallback'\nlease_secs=10\ntimeout_secs=2\nmax_connections_per_user=16").unwrap();
+        self.config = Config::load(&self.config_path).unwrap();
+        self.redis_url = Some(url);
     }
     pub fn capture_logs(&mut self, directory: &Path) {
         std::fs::create_dir_all(directory).unwrap();

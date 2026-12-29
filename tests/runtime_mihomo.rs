@@ -155,6 +155,42 @@ async fn independent_runtime_ssr_udp_through_trusted_proxy_v2() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires independent SOO_TEST_MIHOMO; real protocols with an unresponsive Redis listener"]
+async fn independent_runtime_redis_blackhole_preserves_all_protocols_and_billing() {
+    let binary = std::env::var_os("SOO_TEST_MIHOMO").expect("SOO_TEST_MIHOMO is required");
+    // Reserve a real local port but never answer Redis requests. No external
+    // instance is contacted and no global process environment is modified.
+    let blackhole = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("redis://{}/", blackhole.local_addr().unwrap());
+    for case in [Case::VmessAes, Case::VmessChacha, Case::Ssr, Case::Trojan] {
+        let mut fixture = Fixture::new(case, Path::new(&binary)).await;
+        fixture.enable_redis(url.clone());
+        let process = fixture.start().await;
+        let mut peer = fixture.peer().await;
+        timeout(Duration::from_secs(30), performance(peer.address, 1))
+            .await
+            .expect("TCP failed while Redis was unavailable");
+        let udp_bytes = timeout(Duration::from_secs(20), udp_echo(peer.address))
+            .await
+            .expect("UDP failed while Redis was unavailable");
+        peer.stop().await;
+        process.stop().await;
+        fixture.assert_empty_journal();
+        let expected = support_runtime::BYTES_PER_CONNECTION as u64 + udp_bytes;
+        assert_eq!(
+            fixture.panel.totals(),
+            (expected, expected),
+            "{} degraded billing mismatch",
+            case.name()
+        );
+        println!(
+            "runtime_redis_fallback {}",
+            json!({"protocol":case.name(), "tcp":true, "udp":true, "upload_bytes":expected, "download_bytes":expected, "journal_empty":true})
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires independent SOO_TEST_MIHOMO; four 30-second 8-worker sustained TCP samples, use --release"]
 async fn independent_runtime_sustained_30_seconds_eight_connections() {
     let binary = std::env::var_os("SOO_TEST_MIHOMO").expect("SOO_TEST_MIHOMO is required");
