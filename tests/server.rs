@@ -32,6 +32,9 @@ struct Fixture {
 }
 impl Fixture {
     async fn new(private: bool, idle: u64) -> Self {
+        Self::with_udp_limits(private, idle, 8, 16).await
+    }
+    async fn with_udp_limits(private: bool, idle: u64, targets: usize, sockets: usize) -> Self {
         let files = tempfile::tempdir().unwrap();
         let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = files.path().join("server.pem");
@@ -69,8 +72,8 @@ impl Fixture {
             handshake_timeout_secs: 1,
             connect_timeout_secs: 1,
             idle_timeout_secs: idle,
-            max_udp_targets: 8,
-            max_udp_sockets: 16,
+            max_udp_targets: targets,
+            max_udp_sockets: sockets,
             block_private_addresses: private,
         };
         let task = tokio::spawn(server::serve(listener, config, state.clone(), stop.clone()));
@@ -110,9 +113,39 @@ fn fixture_user(credential: &str) -> User {
     }
 }
 async fn request(stream: &mut TlsStream<TcpStream>, auth: &str, command: u8, target: SocketAddr) {
+    request_endpoint(
+        stream,
+        auth,
+        command,
+        Endpoint {
+            host: Host::Ip(target.ip()),
+            port: target.port(),
+        },
+    )
+    .await;
+}
+async fn request_endpoint(
+    stream: &mut TlsStream<TcpStream>,
+    auth: &str,
+    command: u8,
+    target: Endpoint,
+) {
     stream.write_all(auth.as_bytes()).await.unwrap();
     stream.write_all(b"\r\n").await.unwrap();
     stream.write_u8(command).await.unwrap();
+    protocol::write_endpoint(stream, &target).await.unwrap();
+    stream.write_all(b"\r\n").await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+async fn closed(stream: &mut TlsStream<TcpStream>) {
+    let result = timeout(Duration::from_secs(2), stream.read(&mut [0]))
+        .await
+        .expect("connection did not close");
+    assert!(result.is_err() || result.unwrap() == 0);
+}
+
+async fn udp_send(stream: &mut TlsStream<TcpStream>, target: SocketAddr) {
     protocol::write_endpoint(
         stream,
         &Endpoint {
@@ -122,8 +155,128 @@ async fn request(stream: &mut TlsStream<TcpStream>, auth: &str, command: u8, tar
     )
     .await
     .unwrap();
-    stream.write_all(b"\r\n").await.unwrap();
+    stream.write_u16(4).await.unwrap();
+    stream.write_all(b"\r\nping").await.unwrap();
     stream.flush().await.unwrap();
+}
+
+async fn udp_echo(stream: &mut TlsStream<TcpStream>, socket: &UdpSocket) {
+    udp_send(stream, socket.local_addr().unwrap()).await;
+    let mut bytes = [0; 16];
+    let (n, source) = timeout(Duration::from_secs(2), socket.recv_from(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&bytes[..n], b"ping");
+    socket.send_to(&bytes[..n], source).await.unwrap();
+    let frame = timeout(Duration::from_secs(2), protocol::read_datagram(stream))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.payload, b"ping");
+}
+
+async fn udp_association(f: &Fixture) -> TlsStream<TcpStream> {
+    let mut stream = f.connect().await;
+    request(&mut stream, &f.credential, 3, "0.0.0.0:0".parse().unwrap()).await;
+    stream
+}
+
+async fn wait_no_leases(f: &Fixture) {
+    timeout(Duration::from_secs(2), async {
+        while !f.state.users.alive().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("association lease was not released");
+}
+
+#[tokio::test]
+async fn domain_resolution_applies_private_and_user_ip_acl_before_connect() {
+    for policy in 0..3 {
+        let f = Fixture::new(policy == 1, 5).await;
+        if policy == 2 {
+            let mut user = fixture_user(&f.credential);
+            user.forbidden_ips = vec!["127.0.0.0/8".parse().unwrap(), "::1/128".parse().unwrap()];
+            f.state
+                .users
+                .apply(UserSnapshot::Active(vec![user]), 0.0)
+                .unwrap();
+        }
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut stream = f.connect().await;
+        request_endpoint(
+            &mut stream,
+            &f.credential,
+            1,
+            Endpoint {
+                host: Host::Name("localhost".into()),
+                port: backend.local_addr().unwrap().port(),
+            },
+        )
+        .await;
+        if policy == 0 {
+            let (mut upstream, _) = timeout(Duration::from_secs(2), backend.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            upstream.write_all(b"resolved").await.unwrap();
+            let mut bytes = [0; 8];
+            timeout(Duration::from_secs(2), stream.read_exact(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&bytes, b"resolved");
+        } else {
+            closed(&mut stream).await;
+            assert!(
+                timeout(Duration::from_millis(100), backend.accept())
+                    .await
+                    .is_err()
+            );
+            assert!(f.state.meter.take(&[]).is_empty());
+        }
+        f.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn udp_association_target_limit_closes_and_releases_global_capacity() {
+    let f = Fixture::with_udp_limits(false, 5, 1, 1).await;
+    let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut stream = udp_association(&f).await;
+    udp_echo(&mut stream, &first).await;
+    udp_send(&mut stream, second.local_addr().unwrap()).await;
+    closed(&mut stream).await;
+    wait_no_leases(&f).await;
+    assert!(
+        timeout(Duration::from_millis(100), second.recv_from(&mut [0; 16]))
+            .await
+            .is_err()
+    );
+    let mut replacement = udp_association(&f).await;
+    udp_echo(&mut replacement, &second).await;
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn udp_global_limit_preserves_holder_and_releases_after_disconnect() {
+    let f = Fixture::with_udp_limits(false, 5, 2, 1).await;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut holder = udp_association(&f).await;
+    udp_echo(&mut holder, &socket).await;
+    let mut denied = udp_association(&f).await;
+    udp_send(&mut denied, socket.local_addr().unwrap()).await;
+    closed(&mut denied).await;
+    udp_echo(&mut holder, &socket).await;
+    holder.shutdown().await.unwrap();
+    closed(&mut holder).await;
+    wait_no_leases(&f).await;
+    let mut replacement = udp_association(&f).await;
+    udp_echo(&mut replacement, &socket).await;
+    f.finish().await;
 }
 
 #[tokio::test]
