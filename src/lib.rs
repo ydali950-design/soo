@@ -2,13 +2,17 @@
 
 pub mod config;
 pub mod daemon;
+pub mod distributed;
 pub mod journal;
 pub mod model;
 pub mod panel;
 pub mod protocol;
 pub mod routing;
 pub mod server;
+pub mod ssr;
 pub mod users;
+pub mod vmess;
+pub mod wire;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

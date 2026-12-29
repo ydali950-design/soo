@@ -19,3 +19,11 @@
 - 两实例 proxy_protocol/tunnel_proxy_protocol/redis_enable 均为 true；日志报告旧 Redis 字段转换、Redis 超时并暂停 IP 限制，未看到恢复事件。
 - 两实例规则文件均为空，声明相同的按日期命名日志路径且均打开该文件；未核验实际写入行为。结束检查时 PID 不变且 NRestarts=0。
 - 脱敏结果、差异和未验证项记录在 docs/SOGA_RUNTIME_REVIEW.md。
+
+## 扩展契约核验
+- 测试节点有效 API：VMess 为 sort=11、TCP、alterId=0、无 TLS；SSR 为 sort=0/mu_only=1，承载账号 is_multi_user=2，chacha20-ietf + auth_aes128_sha1 + tls1.2_ticket_auth。普通用户 passwd 是真实用户凭据，承载账号不计费。
+- 本地实际面板源码目录为 src/Controllers/Mod_Mu（不是 app/Controllers），get_info 返回节点配置，users 请求更新测试节点心跳。只对这两个已授权测试节点读取契约，未发送流量。
+- 6.3 Astra Ultra 设计审查通过隔离方案：Redis 独立 soo 命名空间，只在 soo 实例间共享；用户上传+下载合并限速，IP 限额来自 node_connector，连接数显式配置且 0 不限。失联拒绝新受限会话、续租失败终止对应会话，不默默降级。
+- HAProxy 规范 https://www.haproxy.org/download/3.0/doc/proxy-protocol.txt 。首版 PROXY 模式为关闭或显式要求，验证真实对端可信 CIDR；不自动探测直连/中转共享入口。
+- VMess 参考 MIT cfal/shoes 固定 c6516b0f6c9edda66fc969c5b1b6d1a70e16c4e8 与 V2Fly 官方协议实现；SSR 参考 Apache-2.0 ssrlive/shadowsocksr 固定 046078c9568bee891f0ac74085ee82fc08e99e3e。只移植协议封装，密码原语使用成熟库，并保留来源许可。
+- Redis 驱动核验稳定版 1.8.6（Rust 1.88），使用 tokio/rustls 与脚本支持；没有采用 2.0 预发布版。
