@@ -64,3 +64,5 @@
 - GitHub CI #52610960813在c573e9370d7d7b56cbf04d113ccb64d51d8e81d8成功：Linux/Windows各126项默认测试、fmt、Clippy与release构建通过，Linux额外16项协调器和4项正式服务Redis验收通过。两平台产物已下载，正在整理清单和测试机暂存核验。
 - 隔离Redis清理首次被可执行文件身份检查拦下，未发送停止信号；读取metadata和/proc确认Debian的redis-server实际解析到redis-check-rdb，已按现场精确路径修正清理检查。
 - 隔离Redis已通过pidfd定向停止，回环监听关闭；两个原soga的PID、启动时间和active状态与测试前一致。两实施worktree均干净且git cherry确认全部提交已集成，日志已复制到主仓忽略目录。
+- 两平台交付归档已生成在相邻soo-artifacts目录，包含README、示例、部署说明、许可证和MANIFEST；Windows版本/协议示例实际检查通过。Linux新产物已暂存到测试机独立子目录，二进制/压缩包哈希、版本及VMess/SSR配置检查通过；原服务/配置/程序和备份均未变。
+- 两实施worktree核对干净和提交全部集成后已非强制清理，分支保留。最终交付产品源码和Cargo依赖与成功CI提交c573e93一致，仅补充Markdown验收与迁移记录；测试机正式切换等待可信中转配置、原BT禁止能力处理及迁移表中的差异确认。
