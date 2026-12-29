@@ -66,6 +66,7 @@ impl Fixture {
         let stop = CancellationToken::new();
         let config = ServerConfig {
             listen: address,
+            protocol: Default::default(),
             certificate: cert,
             private_key: key,
             max_connections: 32,
@@ -75,6 +76,7 @@ impl Fixture {
             max_udp_targets: targets,
             max_udp_sockets: sockets,
             block_private_addresses: private,
+            proxy_protocol: Default::default(),
         };
         let task = tokio::spawn(server::serve(listener, config, state.clone(), stop.clone()));
         Self {

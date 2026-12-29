@@ -1,10 +1,12 @@
 use crate::{
     Error,
     config::ServerConfig,
-    model::{Endpoint, Host, IpStrategy, Outbound, Transport},
+    inbound::{Inbound, Kind, ReplayCaches},
+    model::{Endpoint, Host, InboundProtocol, IpStrategy, Outbound, Transport},
     protocol::{self, Datagram},
     routing::RouteTable,
     users::{Lease, Meter, Registry, canonical_ip},
+    wire::{BoxIo, Channel, PacketReader, PacketWriter},
 };
 use rustls::ServerConfig as TlsConfig;
 use std::{
@@ -29,7 +31,24 @@ pub struct ServerState {
     pub users: Arc<Registry>,
     pub meter: Arc<Meter>,
     pub routes: RwLock<Arc<RouteTable>>,
-    pub tls: RwLock<Arc<TlsConfig>>,
+    pub tls: RwLock<Option<Arc<TlsConfig>>>,
+    pub inbound: RwLock<Arc<Inbound>>,
+    pub replays: ReplayCaches,
+    pub distributed: Option<SharedLimits>,
+}
+pub struct SharedLimits {
+    pub coordinator: crate::distributed::Coordinator,
+    pub max_connections: u32,
+}
+
+enum Relay {
+    Tcp(BoxIo, Endpoint),
+    TrojanUdp(BoxIo),
+    PacketUdp {
+        reader: Box<dyn PacketReader>,
+        writer: Box<dyn PacketWriter>,
+        destination: Endpoint,
+    },
 }
 pub fn tls_config(cert: &Path, key: &Path) -> Result<Arc<TlsConfig>, Error> {
     let cert = crate::config::read_limited(cert, 512 * 1024).map_err(|_| Error::TlsConfig)?;
@@ -112,7 +131,7 @@ pub async fn serve(
     result
 }
 async fn connection(
-    socket: TcpStream,
+    mut socket: TcpStream,
     source: SocketAddr,
     config: ServerConfig,
     state: Arc<ServerState>,
@@ -121,14 +140,15 @@ async fn connection(
     socket.set_nodelay(true)?;
     let tls = state.tls.read().unwrap().clone();
     let handshake = async {
+        let source = crate::proxy::read_source(&mut socket, source, &config.proxy_protocol).await?;
         let mut tls = TlsAcceptor::from(tls)
             .accept(socket)
             .await
             .map_err(|_| Error::Protocol)?;
         let request = protocol::read_request(&mut tls).await?;
-        Ok::<_, Error>((tls, request))
+        Ok::<_, Error>((tls, request, source))
     };
-    let (mut tls, request) = timeout(
+    let (mut tls, request, source) = timeout(
         Duration::from_secs(config.handshake_timeout_secs),
         handshake,
     )

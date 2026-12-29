@@ -57,6 +57,7 @@ async fn independent_client_tcp_and_udp_with_pinned_test_certificate() {
     });
     let config = ServerConfig {
         listen: address,
+        protocol: Default::default(),
         certificate: cert_path,
         private_key: key_path,
         max_connections: 16,
@@ -66,6 +67,7 @@ async fn independent_client_tcp_and_udp_with_pinned_test_certificate() {
         max_udp_targets: 8,
         max_udp_sockets: 16,
         block_private_addresses: false,
+        proxy_protocol: Default::default(),
     };
     let stop = CancellationToken::new();
     let _stop_guard = stop.clone().drop_guard();

@@ -23,7 +23,7 @@ impl Limiter {
             next: tokio::sync::Mutex::new(Instant::now()),
         }
     }
-    async fn wait_one(&self, n: usize) {
+    pub(crate) async fn wait_one(&self, n: usize) {
         if self.rate == 0.0 {
             return;
         }
@@ -59,6 +59,7 @@ pub struct Lease {
     pub user: Arc<AuthorizedUser>,
     pub node_limiter: Arc<Limiter>,
     pub source: IpAddr,
+    pub distributed: Option<crate::distributed::DistributedLease>,
 }
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -190,6 +191,7 @@ impl Registry {
             user: user.clone(),
             node_limiter: s.node_limiter.clone(),
             source,
+            distributed: None,
         })
     }
     pub fn alive(&self) -> Vec<AliveIp> {

@@ -1,6 +1,8 @@
 //! Exact SSPanel `/mod_mu` contract. No retries, redirects, or response diagnostics.
 
-use crate::model::{AliveIp, Node, Traffic, User, UserSnapshot};
+use crate::model::{
+    AliveIp, Authentication, InboundProtocol, Node, PanelSnapshot, Traffic, User, UserSnapshot,
+};
 use ipnet::IpNet;
 use reqwest::{Client, Method, Url};
 use serde_json::{Map, Value, json};
@@ -148,30 +150,91 @@ impl PanelClient {
             )
             .await?;
         let node = object(&value)?;
-        if node.get("sort").and_then(Value::as_u64) != Some(14) {
-            return Err(PanelError::Unsupported);
-        }
+        let protocol = match node.get("sort").and_then(Value::as_u64) {
+            Some(14) => InboundProtocol::Trojan,
+            Some(11) => InboundProtocol::Vmess,
+            Some(0 | 10) if node.get("mu_only").and_then(Value::as_u64) == Some(1) => {
+                InboundProtocol::Ssr
+            }
+            _ => return Err(PanelError::Unsupported),
+        };
         if node.get("type").and_then(Value::as_str) != Some("ss-panel-v3-mod_Uim") {
             return Err(PanelError::Unsupported);
         }
         let server = required_text(node, "server")?;
-        validate_server(server)?;
+        match protocol {
+            InboundProtocol::Trojan => validate_server(server)?,
+            InboundProtocol::Vmess => validate_vmess_server(server)?,
+            InboundProtocol::Ssr
+                if server.is_empty()
+                    || server.chars().any(char::is_whitespace)
+                    || server.contains(';') =>
+            {
+                return Err(PanelError::Response);
+            }
+            InboundProtocol::Ssr => {}
+        }
         Ok(Node {
             id: self.node_id,
+            protocol,
             speed_mbps: speed(node)?,
             server: server.to_owned(),
         })
     }
 
     pub async fn users(&self) -> Result<UserSnapshot, PanelError> {
+        Ok(self.users_for(InboundProtocol::Trojan).await?.users)
+    }
+
+    pub async fn users_for(&self, protocol: InboundProtocol) -> Result<PanelSnapshot, PanelError> {
         let value = self.request(Method::GET, "/mod_mu/users", None).await?;
         if value.is_null() {
-            return Ok(UserSnapshot::Disabled);
+            return Ok(PanelSnapshot {
+                users: UserSnapshot::Disabled,
+                authentication: Authentication::Disabled,
+            });
         }
         let rows = value.as_array().ok_or(PanelError::Response)?;
+        if rows.is_empty() {
+            return Ok(PanelSnapshot {
+                users: UserSnapshot::Active(Vec::new()),
+                authentication: Authentication::Disabled,
+            });
+        }
+        let mut carrier = None;
+        if protocol == InboundProtocol::Ssr {
+            for row in rows {
+                let row = object(row)?;
+                match row.get("is_multi_user").and_then(Value::as_u64) {
+                    Some(0) => {}
+                    Some(2) if carrier.is_none() => {
+                        if required_text(row, "method")? != "chacha20-ietf"
+                            || required_text(row, "protocol")? != "auth_aes128_sha1"
+                            || required_text(row, "obfs")? != "tls1.2_ticket_auth"
+                            || !nullable_text(row, "protocol_param")?.is_empty()
+                            || !nullable_text(row, "obfs_param")?.is_empty()
+                        {
+                            return Err(PanelError::Unsupported);
+                        }
+                        let password = required_text(row, "passwd")?;
+                        if password.is_empty() || password.len() > 1024 {
+                            return Err(PanelError::Credential);
+                        }
+                        carrier = Some(password.to_owned());
+                    }
+                    _ => return Err(PanelError::Unsupported),
+                }
+            }
+            if carrier.is_none() {
+                return Err(PanelError::Response);
+            }
+        }
         let mut users = Vec::with_capacity(rows.len());
         let mut ids = HashSet::new();
         let mut credentials = HashSet::new();
+        let mut vmess = Vec::new();
+        let mut ssr = Vec::new();
+        let mut uuids = HashSet::new();
         for row in rows {
             let row = object(row)?;
             let multi = row
@@ -187,17 +250,47 @@ impl PanelClient {
                 .and_then(Value::as_u64)
                 .filter(|n| *n > 0 && *n <= i64::MAX as u64)
                 .ok_or(PanelError::Response)?;
-            let uuid = required_text(row, "uuid")?;
-            let credential = required_text(row, "sha224uuid")?;
-            if uuid.is_empty() || credential != hex::encode(Sha224::digest(uuid.as_bytes())) {
-                return Err(PanelError::Credential);
-            }
-            if !ids.insert(id) || !credentials.insert(credential.to_owned()) {
+            let credential = match protocol {
+                InboundProtocol::Trojan => {
+                    let uuid = required_text(row, "uuid")?;
+                    let credential = required_text(row, "sha224uuid")?;
+                    if uuid.is_empty() || credential != hex::encode(Sha224::digest(uuid.as_bytes()))
+                    {
+                        return Err(PanelError::Credential);
+                    }
+                    credential.to_owned()
+                }
+                InboundProtocol::Vmess => {
+                    let uuid = uuid_bytes(required_text(row, "uuid")?)?;
+                    if !uuids.insert(uuid) {
+                        return Err(PanelError::Response);
+                    }
+                    vmess.push((id, uuid));
+                    auth_fingerprint(b"vmess", id, &uuid, b"")
+                }
+                InboundProtocol::Ssr => {
+                    if id > u32::MAX as u64 {
+                        return Err(PanelError::Response);
+                    }
+                    let password = required_text(row, "passwd")?;
+                    if password.is_empty() || password.len() > 1024 {
+                        return Err(PanelError::Credential);
+                    }
+                    ssr.push((id, password.to_owned()));
+                    auth_fingerprint(
+                        b"ssr",
+                        id,
+                        password.as_bytes(),
+                        carrier.as_ref().ok_or(PanelError::Response)?.as_bytes(),
+                    )
+                }
+            };
+            if !ids.insert(id) || !credentials.insert(credential.clone()) {
                 return Err(PanelError::Response);
             }
             users.push(User {
                 id,
-                credential: credential.to_owned(),
+                credential,
                 speed_mbps: speed(row)?,
                 max_ips: connector(row.get("node_connector").ok_or(PanelError::Response)?)?,
                 forbidden_ips: list(nullable_text(row, "forbidden_ip")?)?
@@ -218,7 +311,18 @@ impl PanelClient {
                     .collect::<Result<_, _>>()?,
             });
         }
-        Ok(UserSnapshot::Active(users))
+        let authentication = match protocol {
+            InboundProtocol::Trojan => Authentication::Trojan,
+            InboundProtocol::Vmess => Authentication::Vmess(vmess),
+            InboundProtocol::Ssr => Authentication::Ssr {
+                carrier_password: carrier.ok_or(PanelError::Response)?,
+                users: ssr,
+            },
+        };
+        Ok(PanelSnapshot {
+            users: UserSnapshot::Active(users),
+            authentication,
+        })
     }
 
     async fn report(&self, path: &str, body: Value) -> Result<(), PanelError> {
@@ -262,6 +366,78 @@ impl PanelClient {
         )
         .await
     }
+}
+
+fn auth_fingerprint(protocol: &[u8], id: u64, secret: &[u8], carrier: &[u8]) -> String {
+    let mut hash = Sha224::new();
+    hash.update(protocol);
+    hash.update(id.to_be_bytes());
+    hash.update((secret.len() as u64).to_be_bytes());
+    hash.update(secret);
+    hash.update(carrier);
+    hex::encode(hash.finalize())
+}
+
+fn uuid_bytes(raw: &str) -> Result<[u8; 16], PanelError> {
+    if raw.len() != 36
+        || ![8, 13, 18, 23]
+            .into_iter()
+            .all(|n| raw.as_bytes()[n] == b'-')
+    {
+        return Err(PanelError::Credential);
+    }
+    let mut compact = Vec::with_capacity(32);
+    for (index, byte) in raw.bytes().enumerate() {
+        if [8, 13, 18, 23].contains(&index) {
+            continue;
+        }
+        if !byte.is_ascii_hexdigit() {
+            return Err(PanelError::Credential);
+        }
+        compact.push(byte);
+    }
+    let mut result = [0; 16];
+    hex::decode_to_slice(&compact, &mut result).map_err(|_| PanelError::Credential)?;
+    Ok(result)
+}
+
+// Exact shape from this panel's Tools::v2Array and URL::parse_args.
+// This release implements AEAD VMess over plain TCP only.
+fn validate_vmess_server(server: &str) -> Result<(), PanelError> {
+    let parts: Vec<_> = server.split(';').collect();
+    if !(3..=6).contains(&parts.len())
+        || parts[0].is_empty()
+        || parts[0].chars().any(char::is_whitespace)
+    {
+        return Err(PanelError::Response);
+    }
+    if parts[1] != "0" && !parts[1].is_empty() {
+        port(parts[1])?;
+    }
+    if parts[2] != "0"
+        || parts.get(3).is_some_and(|v| *v != "tcp")
+        || parts.get(4).is_some_and(|v| !v.is_empty())
+    {
+        return Err(PanelError::Unsupported);
+    }
+    if let Some(options) = parts.get(5).filter(|v| !v.is_empty()) {
+        let mut seen = HashSet::new();
+        for option in options.split('|') {
+            let (key, value) = option.split_once('=').ok_or(PanelError::Response)?;
+            if !seen.insert(key) {
+                return Err(PanelError::Response);
+            }
+            match key {
+                "server" | "relayserver"
+                    if !value.is_empty() && !value.chars().any(char::is_whitespace) => {}
+                "inside_port" | "outside_port" => {
+                    port(value)?;
+                }
+                _ => return Err(PanelError::Unsupported),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn transport_error(error: reqwest::Error) -> PanelError {

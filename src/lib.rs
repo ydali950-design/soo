@@ -3,10 +3,12 @@
 pub mod config;
 pub mod daemon;
 pub mod distributed;
+pub mod inbound;
 pub mod journal;
 pub mod model;
 pub mod panel;
 pub mod protocol;
+pub mod proxy;
 pub mod routing;
 pub mod server;
 pub mod ssr;
@@ -38,6 +40,12 @@ pub enum Error {
     Accounting,
     #[error("destination_unavailable")]
     Destination,
+    #[error("proxy_protocol_invalid")]
+    ProxyProtocol,
+    #[error("proxy_protocol_untrusted")]
+    ProxyProtocolUntrusted,
+    #[error(transparent)]
+    Distributed(#[from] crate::distributed::LimitError),
 }
 impl From<std::io::Error> for Error {
     fn from(_: std::io::Error) -> Self {

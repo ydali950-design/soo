@@ -51,8 +51,34 @@ pub struct User {
 
 pub struct Node {
     pub id: u64,
+    pub protocol: InboundProtocol,
     pub speed_mbps: f64,
     pub server: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboundProtocol {
+    #[default]
+    Trojan,
+    Vmess,
+    Ssr,
+}
+
+// Authentication material is intentionally not Debug/Serialize.
+pub enum Authentication {
+    Disabled,
+    Trojan,
+    Vmess(Vec<(u64, [u8; 16])>),
+    Ssr {
+        carrier_password: String,
+        users: Vec<(u64, String)>,
+    },
+}
+
+pub struct PanelSnapshot {
+    pub users: UserSnapshot,
+    pub authentication: Authentication,
 }
 
 pub enum UserSnapshot {

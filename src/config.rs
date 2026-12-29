@@ -1,4 +1,5 @@
-use crate::Error;
+use crate::{Error, model::InboundProtocol};
+use ipnet::IpNet;
 use serde::Deserialize;
 use std::io::Read;
 use std::{
@@ -13,6 +14,7 @@ pub struct Config {
     pub server: ServerConfig,
     pub state: StateConfig,
     pub routes: Option<PathBuf>,
+    pub distributed: Option<DistributedConfig>,
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,7 +37,11 @@ pub struct PanelConfig {
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     pub listen: SocketAddr,
+    #[serde(default)]
+    pub protocol: InboundProtocol,
+    #[serde(default)]
     pub certificate: PathBuf,
+    #[serde(default)]
     pub private_key: PathBuf,
     #[serde(default = "connections")]
     pub max_connections: usize,
@@ -51,6 +57,49 @@ pub struct ServerConfig {
     pub max_udp_sockets: usize,
     #[serde(default = "yes")]
     pub block_private_addresses: bool,
+    #[serde(default)]
+    pub proxy_protocol: ProxyProtocolConfig,
+}
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DistributedConfig {
+    pub url_env: String,
+    pub namespace: String,
+    #[serde(default = "lease_seconds")]
+    pub lease_secs: u64,
+    #[serde(default = "redis_timeout")]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub max_connections_per_user: u32,
+}
+fn lease_seconds() -> u64 {
+    30
+}
+fn redis_timeout() -> u64 {
+    3
+}
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyProtocolMode {
+    #[default]
+    Disabled,
+    Required,
+}
+#[derive(Clone, Deserialize, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyProtocolConfig {
+    #[serde(default)]
+    pub mode: ProxyProtocolMode,
+    #[serde(default)]
+    pub trusted_cidrs: Vec<IpNet>,
+}
+impl Default for ProxyProtocolConfig {
+    fn default() -> Self {
+        Self {
+            mode: ProxyProtocolMode::Disabled,
+            trusted_cidrs: Vec::new(),
+        }
+    }
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,7 +144,7 @@ impl Config {
             &mut config.server.private_key,
             &mut config.state.database,
         ] {
-            if file.is_relative() {
+            if !file.as_os_str().is_empty() && file.is_relative() {
                 *file = parent.join(&*file);
             }
         }
@@ -127,9 +176,32 @@ impl Config {
             || !(1..=3600).contains(&s.idle_timeout_secs)
             || !(1..=256).contains(&s.max_udp_targets)
             || !(1..=4096).contains(&s.max_udp_sockets)
-            || s.certificate.as_os_str().is_empty()
-            || s.private_key.as_os_str().is_empty()
+            || (s.protocol == InboundProtocol::Trojan
+                && (s.certificate.as_os_str().is_empty() || s.private_key.as_os_str().is_empty()))
             || self.state.database.as_os_str().is_empty()
+        {
+            return Err(Error::Config);
+        }
+        if s.proxy_protocol.mode != ProxyProtocolMode::Disabled
+            && s.proxy_protocol.trusted_cidrs.is_empty()
+        {
+            return Err(Error::Config);
+        }
+        if let Some(d) = &self.distributed
+            && (d.url_env.is_empty()
+                || !d
+                    .url_env
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                || d.namespace.is_empty()
+                || d.namespace.len() > 64
+                || !d
+                    .namespace
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+                || !(10..=120).contains(&d.lease_secs)
+                || !(1..=10).contains(&d.timeout_secs)
+                || d.timeout_secs * 3 >= d.lease_secs)
         {
             return Err(Error::Config);
         }

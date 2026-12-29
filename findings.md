@@ -27,3 +27,5 @@
 - HAProxy 规范 https://www.haproxy.org/download/3.0/doc/proxy-protocol.txt 。首版 PROXY 模式为关闭或显式要求，验证真实对端可信 CIDR；不自动探测直连/中转共享入口。
 - VMess 参考 MIT cfal/shoes 固定 c6516b0f6c9edda66fc969c5b1b6d1a70e16c4e8 与 V2Fly 官方协议实现；SSR 参考 Apache-2.0 ssrlive/shadowsocksr 固定 046078c9568bee891f0ac74085ee82fc08e99e3e。只移植协议封装，密码原语使用成熟库，并保留来源许可。
 - Redis 驱动核验稳定版 1.8.6（Rust 1.88），使用 tokio/rustls 与脚本支持；没有采用 2.0 预发布版。
+- 面板 Tools::v2Array 的 VMess 分段为地址、端口、alterId、传输、传输选项、管道分隔键值；本轮仅接受已核验的 TCP/alterId=0/空TLS选项。server、relayserver、inside_port、outside_port 的字段来源均已读取。
+- 承载记录 node_Config 清空 protocol_param/obfs_param；真实 SSR 用户由用户 id 与 passwd 鉴权，承载密码只用于外层封装。新会话计费身份必须来自真实用户。
