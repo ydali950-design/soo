@@ -24,6 +24,10 @@
 - [ ] 6.3 Astra Ultra 审计，完整 fmt/clippy/test/release、CI、文档及 GitHub 同步。
 - 主任务负责 src/config.rs、src/server.rs、tests/runtime_mihomo.rs、tests/support_runtime/、文档与最终集成。
 - proxy_optional：仅 src/proxy.rs，实现 accept_stream(TcpStream, SocketAddr, &ProxyProtocolConfig) -> Result<(SocketAddr, BoxIo), Error> 与 datagram_source optional 行为及模块单测；不改依赖和公共配置。
+  - 分支 `codex/20261230-150923/proxy_optional`，Worktree `C:\Users\barne\.codex\worktrees\parallel\soo\20261230-150923\proxy_optional`。
+  - 基线 `d4c2eaea3c954753d485a8284f939fd73b1ddb25`；验证 `cargo test --locked --lib proxy::`；仅合同依赖，无实现前置。
+  - 测试任务分支 `codex/20261230-150923/proxy_runtime_tests`，Worktree `C:\Users\barne\.codex\worktrees\parallel\soo\20261230-150923\proxy_runtime_tests`，同基线；仅 `tests/support_server/proxy.rs`，先 `cargo test --locked --test server --no-run`，集成解析器后完整运行。
+  - 两个 Worktree 已附加当前聊天；6.3 Astra Ultra 只读设计审计通过，最终代码待复核。主任务独立验证四协议直连/v1/v2并存与SSR逐包混用。
 - proxy_runtime_tests：仅 tests/support_server/proxy.rs，按新 Optional 枚举编写独立真实服务回归；产品行为验证等待主任务集成。
 - 两子任务基于本轮配置契约提交创建独立 worktree；只提交，不合并、推送或操作远程机器。
 

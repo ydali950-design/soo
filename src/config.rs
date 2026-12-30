@@ -222,3 +222,35 @@ pub fn read_limited(path: &Path, limit: usize) -> Result<Vec<u8>, Error> {
     }
     Ok(bytes)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_modes_require_explicit_trust_only_when_enabled() {
+        let base = include_str!("../examples/config-vmess.toml");
+        let default: Config = toml::from_str(base).unwrap();
+        assert_eq!(
+            default.server.proxy_protocol.mode,
+            ProxyProtocolMode::Disabled
+        );
+        default.validate().unwrap();
+        for (mode, expected) in [
+            ("disabled", ProxyProtocolMode::Disabled),
+            ("optional", ProxyProtocolMode::Optional),
+            ("required", ProxyProtocolMode::Required),
+        ] {
+            let text = format!("{base}\n[server.proxy_protocol]\nmode='{mode}'\n");
+            let config: Config = toml::from_str(&text).unwrap();
+            assert_eq!(config.server.proxy_protocol.mode, expected);
+            assert_eq!(
+                config.validate().is_ok(),
+                expected == ProxyProtocolMode::Disabled
+            );
+            let trusted: Config =
+                toml::from_str(&(text + "trusted_cidrs=['192.0.2.10/32']\n")).unwrap();
+            trusted.validate().unwrap();
+        }
+    }
+}

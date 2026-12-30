@@ -12,7 +12,8 @@ block_private_addresses = true
 [state]
 database = "/var/lib/soo/traffic.db"
 
-# 仅通过可信中转接入时启用；取消注释并填写实际中转网段。
+# 仅通过可信中转接入用required；同时允许直连用optional。
+# 取消注释前填写实际中转网段，以下地址仅为文档示例。
 # [server.proxy_protocol]
 # mode = "required"
 # trusted_cidrs = ["192.0.2.10/32"]

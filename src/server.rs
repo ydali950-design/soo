@@ -155,7 +155,7 @@ pub async fn serve(
     result
 }
 async fn connection(
-    mut socket: TcpStream,
+    socket: TcpStream,
     source: SocketAddr,
     config: ServerConfig,
     state: Arc<ServerState>,
@@ -163,7 +163,8 @@ async fn connection(
 ) -> Result<(), Error> {
     socket.set_nodelay(true)?;
     let handshake = async {
-        let source = crate::proxy::read_source(&mut socket, source, &config.proxy_protocol).await?;
+        let (source, socket) =
+            crate::proxy::accept_stream(socket, source, &config.proxy_protocol).await?;
         let inbound = state.inbound.read().unwrap().clone();
         if !inbound.matches(config.protocol) {
             return Err(Error::Config);
@@ -187,7 +188,7 @@ async fn connection(
                 ))
             }
             (Kind::Vmess(auth), InboundProtocol::Vmess) => {
-                let session = crate::vmess::accept(Box::new(socket), auth).await?;
+                let session = crate::vmess::accept(socket, auth).await?;
                 let credential = inbound.credential(session.user_id)?;
                 let lease = reserve(&state, credential, source.ip())?;
                 Ok((
@@ -199,7 +200,7 @@ async fn connection(
                 ))
             }
             (Kind::Ssr(auth), InboundProtocol::Ssr) => {
-                let session = crate::ssr::accept(Box::new(socket), auth).await?;
+                let session = crate::ssr::accept(socket, auth).await?;
                 let credential = inbound.credential(session.user_id)?;
                 let lease = reserve(&state, credential, source.ip())?;
                 Ok((

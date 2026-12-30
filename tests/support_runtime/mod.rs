@@ -6,7 +6,7 @@ use axum::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha224, Sha256};
 use soo::{
-    config::Config,
+    config::{Config, ProxyProtocolMode},
     daemon,
     journal::Journal,
     model::{Endpoint, Host},
@@ -300,15 +300,23 @@ pub struct Fixture {
 }
 impl Fixture {
     pub async fn new(case: Case, binary: &Path) -> Self {
-        Self::with_proxy(case, binary, false, 120).await
+        Self::with_proxy(case, binary, ProxyProtocolMode::Disabled, 120).await
     }
     pub async fn new_ssr_proxy(binary: &Path) -> Self {
-        Self::with_proxy(Case::Ssr, binary, true, 120).await
+        Self::with_proxy(Case::Ssr, binary, ProxyProtocolMode::Required, 120).await
+    }
+    pub async fn new_optional_proxy(case: Case, binary: &Path) -> Self {
+        Self::with_proxy(case, binary, ProxyProtocolMode::Optional, 120).await
     }
     pub async fn new_sustained(case: Case, binary: &Path) -> Self {
-        Self::with_proxy(case, binary, false, 5).await
+        Self::with_proxy(case, binary, ProxyProtocolMode::Disabled, 5).await
     }
-    async fn with_proxy(case: Case, binary: &Path, required_proxy: bool, report_secs: u64) -> Self {
+    async fn with_proxy(
+        case: Case,
+        binary: &Path,
+        mode: ProxyProtocolMode,
+        report_secs: u64,
+    ) -> Self {
         let files = tempfile::tempdir().unwrap();
         let panel = Panel::new(case).await;
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -324,10 +332,14 @@ impl Fixture {
         // SSR binds UDP at the same address. Verify both are available while reserved.
         let udp_reservation = UdpSocket::bind(address).await.unwrap();
         let config_path = files.path().join("soo.toml");
-        let proxy_config = if required_proxy {
-            "[server.proxy_protocol]\nmode='required'\ntrusted_cidrs=['127.0.0.1/32']\n"
-        } else {
-            ""
+        let proxy_config = match mode {
+            ProxyProtocolMode::Disabled => "",
+            ProxyProtocolMode::Required => {
+                "[server.proxy_protocol]\nmode='required'\ntrusted_cidrs=['127.0.0.1/32']\n"
+            }
+            ProxyProtocolMode::Optional => {
+                "[server.proxy_protocol]\nmode='optional'\ntrusted_cidrs=['127.0.0.1/32']\n"
+            }
         };
         std::fs::write(
             &config_path,
@@ -413,7 +425,7 @@ database='traffic.sqlite3'
     pub async fn peer_via_port(&self, proxy_port: u16) -> Peer {
         let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = reservation.local_addr().unwrap();
-        let dir = self.files.path().join("mihomo");
+        let dir = self.files.path().join(format!("mihomo-{}", address.port()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("mihomo.yaml");
         std::fs::write(&path,format!("mixed-port: {}\nallow-lan: false\nbind-address: 127.0.0.1\nmode: rule\nlog-level: warning\nipv6: false\nproxies:\n{}rules:\n  - MATCH,soo-runtime\n",address.port(),self.case.proxy(proxy_port,&self.fingerprint))).unwrap();
@@ -422,7 +434,7 @@ database='traffic.sqlite3'
             self.log_directory
                 .as_ref()
                 .unwrap_or(&dir)
-                .join("client.log"),
+                .join(format!("client-{}.log", address.port())),
         )
         .unwrap();
         let mut child = Command::new(&self.binary)
@@ -464,14 +476,75 @@ impl Peer {
     }
 }
 
-/// One sequential test flow. Each client datagram receives a complete HAProxy
-/// v2 IPv4/DGRAM header; only the unwrapped server reply goes back to that peer.
+/// Local TCP relay prepending one header before the independent client's
+/// untouched protocol handshake. Cancellation also drops all owned relays.
+pub struct ProxyStreamRelay {
+    pub address: SocketAddr,
+    task: JoinHandle<()>,
+}
+impl ProxyStreamRelay {
+    pub async fn start(server: SocketAddr, version: u8) -> Self {
+        assert!(server.ip().is_loopback());
+        let SocketAddr::V4(destination) = server else {
+            panic!("this fixture requires IPv4 loopback")
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut jobs = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (mut client, peer) = accepted.unwrap();
+                        jobs.spawn(async move {
+                            let mut backend = TcpStream::connect(server).await.unwrap();
+                            backend.set_nodelay(true).unwrap();
+                            let header = match version {
+                                1 => format!("PROXY TCP4 192.0.2.7 {} {} {}\r\n", destination.ip(), peer.port(), destination.port()).into_bytes(),
+                                2 => {
+                                    let mut header = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
+                                    header.extend_from_slice(&[0x21, 0x11, 0, 12]);
+                                    header.extend_from_slice(&[192, 0, 2, 7]);
+                                    header.extend_from_slice(&destination.ip().octets());
+                                    header.extend_from_slice(&peer.port().to_be_bytes());
+                                    header.extend_from_slice(&destination.port().to_be_bytes());
+                                    header
+                                }
+                                _ => panic!("unsupported test header version"),
+                            };
+                            backend.write_all(&header).await.unwrap();
+                            // Clients may close without TLS close_notify after all payloads
+                            // have been verified. The payload/accounting assertions own success.
+                            let _ = tokio::io::copy_bidirectional(&mut client, &mut backend).await;
+                        });
+                    }
+                    done = jobs.join_next(), if !jobs.is_empty() => { done.unwrap().unwrap(); }
+                }
+            }
+        });
+        Self { address, task }
+    }
+}
+impl Drop for ProxyStreamRelay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// One sequential test flow. Adds v2 IPv4/DGRAM headers to every packet, or
+/// alternates direct/v2/direct on one backend socket; replies use the real peer.
 pub struct ProxyDatagramRelay {
     pub address: SocketAddr,
     task: JoinHandle<(usize, usize, usize)>,
 }
 impl ProxyDatagramRelay {
     pub async fn start(server: SocketAddr, packets: usize) -> Self {
+        Self::with_mixed_packets(server, packets, false).await
+    }
+    pub async fn start_mixed(server: SocketAddr, packets: usize) -> Self {
+        Self::with_mixed_packets(server, packets, true).await
+    }
+    async fn with_mixed_packets(server: SocketAddr, packets: usize, mixed: bool) -> Self {
         assert!(server.ip().is_loopback());
         let SocketAddr::V4(destination) = server else {
             panic!("this fixture requires an IPv4 loopback server")
@@ -498,6 +571,9 @@ impl ProxyDatagramRelay {
                 packet.extend_from_slice(&peer.port().to_be_bytes());
                 packet.extend_from_slice(&destination.port().to_be_bytes());
                 assert_eq!(packet.len(), 28);
+                if mixed && received % 2 == 0 {
+                    packet.clear();
+                }
                 header_bytes += packet.len();
                 packet.extend_from_slice(&input[..size]);
                 assert_eq!(backend.send(&packet).await.unwrap(), packet.len());

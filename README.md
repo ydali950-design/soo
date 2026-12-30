@@ -81,7 +81,7 @@ soo check --config /etc/soo/config.toml
 - VMess 仅支持 AEAD、`alterId=0`、原生 TCP、AES-128-GCM / ChaCha20-Poly1305，支持标准固定目标 UDP。未实现 TLS/WebSocket 等外层传输、XUDP、加密长度选项和无加密模式。单帧总长度上限 16384 字节，超过上限的 UDP 数据报会拒绝，不提供大包分片。
 - SSR 仅支持已核验的 `chacha20-ietf` + `auth_aes128_sha1` + `tls1.2_ticket_auth` 多用户组合；`is_multi_user=2` 承载记录与普通用户记录同时由面板下发。SSR 同一监听地址绑定 TCP 和 UDP；两种端口均需可用。
 - VMess/SSR 不读取 Trojan 证书文件。可参考 [VMess 配置](examples/config-vmess.toml) 和 [SSR 配置](examples/config-ssr.toml)。
-- `[server.proxy_protocol]` 的 `mode="required"` 要求每次连接携带头部；`trusted_cidrs` 必须明确列出实际中转端。默认 `disabled`。没有自动混用直连/中转模式，源 IP 仅在可信传输对端校验通过后用于授权、限额和在线上报。
+- `[server.proxy_protocol]` 默认 `mode="disabled"`。`optional` 允许同端口直连与 PROXY 混用，`required` 要求每次连接携带头部；后两种模式均须在 `trusted_cidrs` 明确列出实际中转端。TCP 支持 v1/v2，SSR UDP 按每个数据包识别 v2 DGRAM。无头部使用真实来源 IP；完整头部必须通过可信对端和格式校验，否则拒绝，不回退成直连。已核验的来源 IP 用于授权、限额和在线列表，UDP 回包仍送真实对端。配置与验收见 [可选 PROXY 模式](docs/PROXY_OPTIONAL_ACCEPTANCE.md)。
 - `[distributed]` 的 `url_env` 是 Redis URL 环境变量名；`namespace` 只在同一个面板的 soo 节点间共享，不能与其他程序共用状态。IP 上限来自 `node_connector`，连接上限来自 `max_connections_per_user`，`0` 不限；同用户活跃会话采用最严格的非零速率。节点自身速率限制同时生效。
 - Redis 使用专用实例/容量预算与 `maxmemory-policy noeviction`；启用访问认证，跨主机使用验证证书的 `rediss://`。Redis 不可用、超时或租约失效时自动使用本机限制，保留已有连接并允许本机额度内的新连接；本机 IP 数、连接数、用户/节点上下行总限速与实际流量计费继续生效。故障期间无法保证跨节点总额度，后台恢复协调，不补扣失联期间的速率额度。
 - 恢复时按原会话身份登记仍存续的连接，避免重复计数；既有连接不会因恢复时总数超限而被关闭，健康协调状态下超限的新连接仍拒绝。元数据不一致时使用本机限制并告警，不擅自清空 Redis 状态。全部键丢失无法与新用户区分；短连接关闭不重置仍有效的速率额度。

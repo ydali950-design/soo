@@ -8,7 +8,9 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use support_runtime::{Case, Fixture, ProxyDatagramRelay, performance, sustained_load, udp_echo};
+use support_runtime::{
+    Case, Fixture, ProxyDatagramRelay, ProxyStreamRelay, performance, sustained_load, udp_echo,
+};
 use tokio::{io::AsyncReadExt, net::TcpStream, time::timeout};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{filter::Targets, prelude::*};
@@ -188,6 +190,75 @@ async fn independent_runtime_redis_blackhole_preserves_all_protocols_and_billing
             json!({"protocol":case.name(), "tcp":true, "udp":true, "upload_bytes":expected, "download_bytes":expected, "journal_empty":true})
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires independent SOO_TEST_MIHOMO; direct and PROXY clients share one listener"]
+async fn independent_runtime_optional_proxy_mixed_connections_and_datagrams() {
+    let binary = std::env::var_os("SOO_TEST_MIHOMO").expect("SOO_TEST_MIHOMO is required");
+    let mut results = Vec::new();
+    for case in [Case::VmessAes, Case::VmessChacha, Case::Ssr, Case::Trojan] {
+        let fixture = Fixture::new_optional_proxy(case, Path::new(&binary)).await;
+        let process = fixture.start().await;
+        let relay_v1 = ProxyStreamRelay::start(fixture.address(), 1).await;
+        let relay_v2 = ProxyStreamRelay::start(fixture.address(), 2).await;
+        let mut direct = fixture.peer().await;
+        let mut via_v1 = fixture.peer_via_port(relay_v1.address.port()).await;
+        let mut via_v2 = fixture.peer_via_port(relay_v2.address.port()).await;
+        timeout(Duration::from_secs(60), async {
+            tokio::join!(
+                performance(direct.address, 1),
+                performance(via_v1.address, 1),
+                performance(via_v2.address, 1)
+            );
+        })
+        .await
+        .expect("mixed direct/PROXY TCP payload deadline");
+        let mut udp_bytes = timeout(Duration::from_secs(20), udp_echo(direct.address))
+            .await
+            .expect("optional mode direct UDP deadline");
+        let mut mixed_datagrams = None;
+        if matches!(case, Case::Ssr) {
+            let relay = ProxyDatagramRelay::start_mixed(fixture.address(), 3).await;
+            let mut datagram_peer = fixture.peer_via_port(relay.address.port()).await;
+            udp_bytes += timeout(Duration::from_secs(20), udp_echo(datagram_peer.address))
+                .await
+                .expect("optional SSR direct/v2/direct datagrams deadline");
+            let stats = relay.finish().await;
+            assert_eq!(stats, (3, 3, 28));
+            mixed_datagrams =
+                Some(json!({"requests":stats.0,"replies":stats.1,"proxy_header_bytes":stats.2}));
+            datagram_peer.stop().await;
+        } else {
+            udp_bytes += timeout(Duration::from_secs(20), udp_echo(via_v1.address))
+                .await
+                .expect("optional UDP over v1 TCP deadline");
+            udp_bytes += timeout(Duration::from_secs(20), udp_echo(via_v2.address))
+                .await
+                .expect("optional UDP over v2 TCP deadline");
+        }
+        direct.stop().await;
+        via_v1.stop().await;
+        via_v2.stop().await;
+        process.stop().await;
+        fixture.assert_empty_journal();
+        let expected = 3 * support_runtime::BYTES_PER_CONNECTION as u64 + udp_bytes;
+        assert_eq!(
+            fixture.panel.totals(),
+            (expected, expected),
+            "{} mixed payload billing mismatch",
+            case.name()
+        );
+        results.push(json!({"protocol":case.name(),"proxy_mode":"optional","tcp_paths":["direct","v1","v2"],"udp_payload_bytes_each_direction":udp_bytes,
+            "mixed_datagrams":mixed_datagrams,"expected_bytes_each_direction":expected,"reported_bytes":fixture.panel.totals(),
+            "traffic_requests":fixture.panel.traffic(),"journal_empty":true}));
+    }
+    let report = json!({"kind":"optional-proxy-mixed-runtime-acceptance","metadata":support_runtime::metadata(Path::new(&binary)),
+        "scope":"synthetic loopback panel and independent client; source authorization covered by server integration tests","results":results});
+    if let Some(path) = std::env::var_os("SOO_TEST_RUNTIME_OPTIONAL_PROXY_REPORT") {
+        std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+    }
+    println!("runtime_optional_proxy_acceptance {report}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
