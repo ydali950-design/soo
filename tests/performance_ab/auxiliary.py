@@ -1,12 +1,19 @@
 """Linux-only auxiliary acceptance; never part of the throughput A/B aggregate.
 
     python3 auxiliary.py memory DIRECTORY
+    python3 auxiliary.py ratelimit DIRECTORY
     python3 auxiliary.py self-test
 
 DIRECTORY/manifest.json must contain before, after, mihomo and runner, each with
 an absolute path and SHA256. runner is the reviewed performance_ab/run.py. Both
 server binaries are soo release builds. The runner starts fresh isolated services
 with synthetic identities; it does not stop or change installed services.
+Memory runs both protocols for three alternating before/after rounds (12 trials).
+Ratelimit runs both protocols once before/after (4 trials); each trial checks
+16 x 64KiB uploads, 100 P32 and 100 combined P32/U16KiB requests on an absolute
+250ms schedule, with an independent unlimited user probing throughout.
+Outputs are DIRECTORY/memory or DIRECTORY/ratelimit; use a new directory when
+repeating the same mode. The --timeout bound defaults to 1800 seconds per mode.
 
 The private target retains the P/U + big-endian u32 length envelope, but every
 payload begins with u64 connection ID and u64 sequence. P echoes the complete
@@ -33,6 +40,7 @@ import sys
 import threading
 import time
 import types
+import urllib.parse
 
 
 HEADER = struct.Struct("!cI")
@@ -40,6 +48,8 @@ IDENTITY = struct.Struct("!QQ")
 PATTERN = bytes((i * 31 + 17) & 255 for i in range(256))
 IDS = itertools.count(1)
 IO_TIMEOUT = 5.0
+UNLIMITED_UUID = "22334455-6677-4889-99aa-bbccddeeff00"
+UNLIMITED_PASSWORD = "aux-unlimited-fixture"
 
 
 def exact(sock, count):
@@ -196,6 +206,36 @@ class Session:
                 "sent_monotonic": now, "ack_monotonic": time.monotonic(),
                 "idle_gap_seconds": idle_gap}
 
+    def probe(self, planned, upload=False):
+        time.sleep(max(0, planned - time.monotonic()))
+        started = time.monotonic()
+        if started - self.last_command >= 12:
+            raise RuntimeError("session_keepalive_gap")
+        message, echoed = self.frame(b"P", 32)
+        ping_sequence = self.sequence
+        uploaded = None
+        if upload:
+            frame, uploaded = self.frame(b"U", 16 * 1024)
+            message += frame
+        self.last_command = started
+        # The combined experiment deliberately puts P32 and U16KiB in one write.
+        self.sock.sendall(message)
+        sent = time.monotonic()
+        if exact(self.sock, 32) != echoed:
+            raise ValueError("probe_echo")
+        echo_time = time.monotonic()
+        if uploaded is not None and exact(self.sock, 17) != b"A" + uploaded[:16]:
+            raise ValueError("probe_upload_ack")
+        return {"connection": self.identity, "ping_sequence": ping_sequence,
+                "upload_sequence": self.sequence if upload else None,
+                "mode": "P32+U16KiB" if upload else "P32",
+                "planned_monotonic": planned, "sent_monotonic": started,
+                "send_complete_monotonic": sent, "echo_monotonic": echo_time,
+                "upload_ack_monotonic": time.monotonic() if upload else None,
+                "late_ms": (started - planned) * 1000,
+                "echo_latency_ms": (echo_time - started) * 1000,
+                "scheduled_echo_latency_ms": (echo_time - planned) * 1000}
+
 
 def alive(pool, sessions):
     return list(pool.map(lambda session: session.exchange(), sessions))
@@ -282,6 +322,171 @@ def memory_workload(base, directory, socks, target, pids, *, target_state, count
             session.close()
 
 
+def rate_users(protocol, uuid, proxy_port):
+    # Exact UIM fields from the reviewed run.py Panel. Only ordinary user 7 is capped.
+    user = {"id": 7, "email": "benchmark@example.invalid", "passwd": "local-user-fixture", "uuid": uuid,
+            "u": 0, "d": 0, "port": 1025, "method": "rc4-md5", "node_speedlimit": 1,
+            "node_connector": 0, "protocol": "origin", "protocol_param": "", "obfs": "plain",
+            "obfs_param": "", "forbidden_ip": "", "forbidden_port": "", "disconnect_ip": "", "is_multi_user": 0}
+    users = [user, dict(user, id=8, email="aux-unlimited@example.invalid", passwd=UNLIMITED_PASSWORD,
+                        uuid=UNLIMITED_UUID, port=1026, node_speedlimit=0)]
+    if protocol == "ssr":
+        users.append(dict(user, id=900001, is_multi_user=2, passwd="local-carrier-fixture",
+                          uuid="11223344-5566-4778-8899-aabbccddeeff", port=proxy_port,
+                          node_speedlimit=0, method="chacha20-ietf",
+                          protocol="auth_aes128_sha1", obfs="tls1.2_ticket_auth"))
+    return users
+
+
+def rate_panel(base):
+    class Panel(base.Panel):
+        def do_GET(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path != "/mod_mu/users":
+                return super().do_GET()
+            query = urllib.parse.parse_qs(parsed.query)
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 <= length <= 4 * 1024 * 1024:
+                self.send_error(413)
+                return
+            body = self.rfile.read(length)
+            self.server.requests.append({"method": self.command, "path": parsed.path,
+                                         "query_keys": sorted(query), "body_bytes": len(body),
+                                         "content_type": self.headers.get("Content-Type")})
+            if query.get("key") != [base.KEY]:
+                self.send_error(403)
+                return
+            encoded = json.dumps({"ret": 1, "data": rate_users(
+                self.server.case, base.UUID, self.server.proxy_port)}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+    return Panel
+
+
+def latency_summary(rows):
+    values = sorted(row["echo_latency_ms"] for row in rows)
+    return {"count": len(values), "p50_ms": values[(len(values) - 1) * 50 // 100] if values else None,
+            "p95_ms": values[(len(values) - 1) * 95 // 100] if values else None,
+            "max_ms": max(values) if values else None,
+            "max_late_ms": max((row["late_ms"] for row in rows), default=None)}
+
+
+def rate_sessions(base, directory, limited_socks, unlimited_socks, target, *,
+                  capacity_blocks=16, probe_count=100, interval=0.25):
+    sessions, capacity, probes, control, errors = [], [], [], [], []
+    stop = threading.Event()
+    worker = None
+
+    def companion(session):
+        origin, slot = time.monotonic(), 0
+        try:
+            while not stop.is_set():
+                planned = origin + slot * interval
+                if stop.wait(max(0, planned - time.monotonic())):
+                    break
+                control.append(session.probe(planned))
+                slot += 1
+        except Exception as error:
+            errors.append({"phase": "unlimited", "error": type(error).__name__ + ":" + str(error)})
+
+    try:
+        limited = Session(limited_socks, target.server_address)
+        sessions.append(limited)
+        unlimited = Session(unlimited_socks, target.server_address)
+        sessions.append(unlimited)
+        worker = threading.Thread(target=companion, args=(unlimited,), name="aux-unlimited-probes")
+        worker.start()
+        for _ in range(capacity_blocks):
+            capacity.append(limited.exchange(b"U", 65536))
+        target_count(target, 2)
+        capacity_seconds = capacity[-1]["ack_monotonic"] - capacity[0]["sent_monotonic"]
+        origin = time.monotonic() + interval
+        for slot in range(2 * probe_count):
+            if errors:
+                raise RuntimeError("unlimited_probe_failed")
+            probes.append(limited.probe(origin + slot * interval, upload=slot >= probe_count))
+        stop.set()
+        worker.join(timeout=IO_TIMEOUT + 1)
+        if worker.is_alive():
+            raise RuntimeError("unlimited_probe_thread_timeout")
+        if errors or not control:
+            raise RuntimeError("unlimited_probe_failed")
+        target_count(target, 2)
+        business = capacity_blocks * 65536
+        capacity_end = capacity[-1]["ack_monotonic"]
+        boundary = origin + probe_count * interval
+        unlimited_capacity = [row for row in control if row["sent_monotonic"] <= capacity_end]
+        unlimited_solo = [row for row in control if origin <= row["sent_monotonic"] < boundary]
+        unlimited_combined = [row for row in control if row["sent_monotonic"] >= boundary]
+        # U has a 5-byte request header and a 17-byte sequenced ACK per block.
+        return {"mode": "ratelimit", "valid": True, "capacity": capacity,
+                "capacity_seconds": capacity_seconds, "capacity_business_bytes": business,
+                "expected_payload_seconds_at_1_mbps": business / 125000,
+                "expected_with_command_and_ack_seconds": (business + capacity_blocks * 22) / 125000,
+                "measured_business_mbps": business * 8 / capacity_seconds / 1_000_000,
+                "capacity_elapsed_over_payload_theory": capacity_seconds / (business / 125000),
+                "probes": probes, "unlimited_probes": control, "errors": errors,
+                "schedule_interval_seconds": interval,
+                "limited_P32": latency_summary(probes[:probe_count]),
+                "limited_P32_U16KiB": latency_summary(probes[probe_count:]),
+                "unlimited_P32": latency_summary(control),
+                "unlimited_during_capacity": latency_summary(unlimited_capacity),
+                "unlimited_during_P32": latency_summary(unlimited_solo),
+                "unlimited_during_P32_U16KiB": latency_summary(unlimited_combined),
+                "note": "valid means complete verified data, not a latency/performance verdict; inspect capacity ratio."}
+    except BaseException as error:
+        errors.append({"phase": "limited_or_setup", "error": type(error).__name__ + ":" + str(error)})
+        raise
+    finally:
+        stop.set()
+        if worker is not None:
+            worker.join(timeout=IO_TIMEOUT + 1)
+        for session in sessions:
+            session.close()
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=IO_TIMEOUT + 1)
+            if worker.is_alive():
+                raise RuntimeError("unlimited_probe_thread_not_stopped")
+        base.dump(directory / "ratelimit-raw.json", {"capacity": capacity, "probes": probes,
+                                                   "unlimited_probes": control, "errors": errors})
+        target_count(target, 0)
+
+
+def rate_workload(base, directory, binaries, limited_socks, target):
+    config = json.loads((directory / "client.json").read_text())
+    proxy = config["proxies"][0]
+    if proxy["type"] == "vmess":
+        proxy["uuid"] = UNLIMITED_UUID
+    elif proxy["type"] == "ssr":
+        proxy["protocol-param"] = "8:" + UNLIMITED_PASSWORD
+    else:
+        raise ValueError("unexpected_proxy_type")
+    number = base.port()
+    config["mixed-port"] = number
+    secondary = directory / "unlimited-client"
+    secondary.mkdir()
+    client_conf = secondary / "client.json"
+    client_conf.write_text(json.dumps(config))
+    base.dump(directory / "limits.json", {"node_node_speedlimit": 0, "ordinary_user_7_node_speedlimit": 1,
+                                         "ordinary_user_8_node_speedlimit": 0, "carrier_node_speedlimit": 0,
+                                         "rate_bytes_per_second": 125000})
+    child = None
+    with (secondary / "client.log").open("w") as log:
+        try:
+            child = base.spawn([binaries["mihomo"], "-d", str(secondary), "-f", str(client_conf)],
+                               secondary, log, log)
+            base.wait_port(child, number)
+            result = rate_sessions(base, directory, limited_socks, ("127.0.0.1", number), target)
+            result["unlimited_mihomo_pid"] = child.pid
+            return result
+        finally:
+            if child is not None:
+                base.stop(child)
+
+
 class ManagedPanelServer(http.server.ThreadingHTTPServer):
     daemon_threads = False
 
@@ -320,7 +525,7 @@ def verified_manifest(directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("memory", "self-test"))
+    parser.add_argument("mode", choices=("memory", "ratelimit", "self-test"))
     parser.add_argument("directory", type=pathlib.Path, nargs="?")
     parser.add_argument("--timeout", type=int, default=1800)
     args = parser.parse_args()
@@ -335,7 +540,12 @@ def main():
     manifest = verified_manifest(root)
     spec = importlib.util.spec_from_file_location("aux_reviewed_runner", manifest["runner"]["path"])
     base = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(base)
+    previous_bytecode = sys.dont_write_bytecode
+    try:
+        sys.dont_write_bytecode = True
+        spec.loader.exec_module(base)
+    finally:
+        sys.dont_write_bytecode = previous_bytecode
     original_stop = base.stop
 
     def stop(child):
@@ -353,6 +563,8 @@ def main():
         "path": str(pathlib.Path(__file__).resolve()),
         "sha256": hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest()}))
     base.http = types.SimpleNamespace(server=types.SimpleNamespace(ThreadingHTTPServer=ManagedPanelServer))
+    if args.mode == "ratelimit":
+        base.Panel = rate_panel(base)
     target = None
     results = []
 
@@ -366,7 +578,8 @@ def main():
     try:
         target = Target()
         for protocol in ("vmess", "ssr"):
-            for round_number in range(1, 4):
+            rounds = 3 if args.mode == "memory" else 1
+            for round_number in range(1, rounds + 1):
                 order = ("before", "after") if round_number % 2 else ("after", "before")
                 for version in order:
                     label = f"{protocol}-{round_number}-{version}"
@@ -375,6 +588,8 @@ def main():
 
                     def workload(directory, _binaries, socks, _target, pids, _duration):
                         host, port = socks.rsplit(":", 1)
+                        if args.mode == "ratelimit":
+                            return rate_workload(base, directory, _binaries, (host, int(port)), target)
                         return memory_workload(base, directory, (host, int(port)), target.server_address, pids,
                                                target_state=target)
 
@@ -434,11 +649,21 @@ def self_test():
         assert [stage["sessions"] for stage in result["stages"]] == [0, 2, 4, 0]
         assert all(stage["sample_count"] == 3 for stage in result["stages"])
         assert result["server_close_residual_kib"] == 0
+        rate = rate_sessions(fake, pathlib.Path("unused"), target.server_address,
+                             target.server_address, target, capacity_blocks=2, probe_count=4, interval=0.02)
+        assert len(rate["capacity"]) == 2 and len(rate["probes"]) == 8
+        assert rate["limited_P32"]["count"] == rate["limited_P32_U16KiB"]["count"] == 4
+        assert rate["unlimited_P32"]["count"] >= 4
+        times = [row["planned_monotonic"] for row in rate["probes"]]
+        assert all(abs(times[i + 1] - times[i] - 0.02) < 1e-6 for i in range(len(times) - 1))
+        users = rate_users("ssr", "00112233-4455-4677-8899-aabbccddeeff", 20111)
+        assert {user["id"]: user["node_speedlimit"] for user in users} == {7: 1, 8: 0, 900001: 0}
+        assert len({user["uuid"] for user in users}) == 3
         assert not target.errors
     finally:
         target.close()
     assert not target.sockets and not target.thread.is_alive()
-    print("auxiliary self-test passed: sequenced P/U, ACK, memory stages, cleanup")
+    print("auxiliary self-test passed: sequenced P/U, ACK, memory, absolute probes, user fixtures, cleanup")
 
 
 if __name__ == "__main__":
