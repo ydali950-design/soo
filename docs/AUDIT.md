@@ -1,5 +1,17 @@
 # soo 0.1.0 实现与审计记录
 
+## PROXY来源名单可选
+
+用户明确要求接收PROXY头不必匹配中转IP。`e23db39`移除来源列表必填要求，并让TCP optional、TCP required和SSR UDP共用空列表允许逻辑；非空列表仍限制。默认关闭、头部校验、用户认证、握手期限与计费身份保留。6.3 Astra Ultra只读复核产品及新增服务测试，未发现高、中风险阻断；文档中无头UDP的描述已明确只适用于optional。
+
+本地fmt、Clippy、150项默认测试、release及独立客户端混用验收通过；测试由主任务执行。完整结果与CI状态见 [可选PROXY验收](PROXY_OPTIONAL_ACCEPTANCE.md#本轮来源白名单可选)。
+
+| 子任务 | 分支 | 原提交 | 主仓集成 |
+| --- | --- | --- | --- |
+| proxy_source_tests | codex/20261230-160450/proxy_source_tests | f70d74cf799e4e18dc5dd9ef10e1dcbc8e49ac45 | a9cd1fb7d4ae9e24c4cae188c6d95a6f47c10b5f |
+
+该实施Worktree在完整本地验证通过、状态干净且git cherry确认已集成后非强制清理；保留原分支和提交，无遗留实施Worktree。
+
 ## 非强制 PROXY 接收
 
 用户要求兼容“允许直连，同时接收 PROXY”。产品及测试提交 `6684f65c1f73b4b204f4b86ff8f470a6e24106f9` 新增显式 `optional`，保留 `disabled` 默认和 `required` 行为。6.3 Astra Ultra 的设计、初审和最终代码复核完成；最终未发现高、中风险阻断。真实测试修正零容量读等待，初审建议的测试任务取消和异常观察已落实。

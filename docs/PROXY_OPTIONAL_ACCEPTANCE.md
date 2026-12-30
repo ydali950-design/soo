@@ -25,7 +25,16 @@ mode = "optional"
 
 ### 本轮：来源白名单可选
 
-用户明确要求不必来自可信中转IP；省略或空名单允许任意来源，显式非空名单仍限制。正在执行本轮新增回归和独立客户端验证，以下上一轮结果不冒充本轮结果。
+用户明确要求不必来自可信中转IP；省略或空名单允许任意来源，显式非空名单仍限制。产品及完整测试提交为 `a9cd1fb7d4ae9e24c4cae188c6d95a6f47c10b5f`。
+
+- Windows 本地 `cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`、`cargo build --release --locked` 全部通过；默认 **150 项**测试，其中 PROXY 解析器14项、正式服务13项。
+- 新增服务测试覆盖空名单的直连/v1/v2、来源记录和双向精确计费；`required` 继续拒绝无头连接，完整非法头拒绝，合法PROXY头不能绕过业务用户认证。原非空白名单限制回归保留并通过。
+- 实际release二进制分别检查省略 `trusted_cidrs` 和显式 `trusted_cidrs=[]` 的配置，均输出 `configuration_valid`。
+- 独立 Mihomo release 混用验收 **9.82 秒通过**。本轮四组配置均省略来源名单，报告明确记录 `trusted_cidrs=[]`；直连/v1/v2、SSR同一套接字direct/v2/direct及实际HTTP计费通过。VMess两组和Trojan每向25,169,550字节，SSR每向25,168,308字节，均与业务载荷一致；账本为空，SSR的28字节头未计费。该次记录提交为 `e23db3964f37410f3f6ef5b7fc37f584daad5f6a`，后续提交仅修改文档和服务测试，产品源码及该互通测试无差异。
+- 6.3 Astra Ultra只读交叉审计未发现高、中风险阻断；已落实文档建议，将无头UDP进入SSR解码明确限定为 `optional`。执行测试的是主任务。
+- [GitHub CI #52709528178](https://github.com/ydali950-design/soo/actions/runs/52709528178) 已全部成功：Linux/Windows各150项默认测试、fmt、Clippy、release构建通过；Linux额外16项真实Redis协调器和4项正式服务回归通过。两平台产物已下载，文档记录提交不改变已验证的产品和测试代码。
+
+以下上一轮测试保留为历史证据。来源声明真实性及尚未单独覆盖的UDP权限负向验收边界仍适用。
 
 ### 上一轮：optional混用与显式来源名单
 
