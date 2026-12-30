@@ -1,6 +1,7 @@
 # soo 实施计划
 
 ## 已批准
+- 当前仅交付 Linux 程序包，Windows 暂不构建或交付。
 - Rust 原生代理核心。
 - 软件和新 GitHub 仓库名称均为 soo；默认创建私有仓库。
 - 6.3 Astra Ultra 独立审计。
@@ -16,6 +17,11 @@
 
 ## Next Step
 端口默认站点下发、双栈监听和自动账本已实现，本地回归、独立客户端验收和双平台CI通过。交付包及两份审阅配置已暂存测试机并通过check，原服务继续运行。后续切换仍需处理BT禁止、SSR设备数、在线IP门槛和旧tunnel字段差异；不以配置check成功认定可以正式替换。
+
+## 新增：仅交付 Linux
+- [x] 移除 CI 的 Windows 构建目标及专用依赖步骤，保留 Linux 验证和产物上传。
+- [x] 项目要求和 README 明确当前仅交付 Linux x86_64 GNU 程序包。
+- [x] YAML 解析及旧新工作流结构对比通过，Linux 步骤保持一致；git diff --check 通过，现有 Linux 归档 SHA-256 与记录一致。
 
 ## 新增：取消手填端口和内部账本路径
 - [x] 公共模型：Node.listen_port和PanelSnapshot.listen_port为Option<u16>，ServerConfig.port_from_panel默认为false供旧配置兼容。2205bc4全target编译通过。

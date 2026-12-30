@@ -1,5 +1,8 @@
 # 进度
 
+- 用户收窄交付范围：仅 Linux 程序包，Windows 暂不需要。CI 移除 Windows matrix 和专用依赖步骤，AGENTS.md、README.md、task_plan.md 同步。独立只读核对确认没有其他 Git 跟踪的 Windows 自动打包入口。
+- 本轮仅调整交付配置和文档：YAML 解析及结构对比确认 Linux 全部步骤保持一致，git diff --check 通过；既有 Linux 归档 SHA-256 为 b8c5cbf08f906536bd24508b46b5aeb76770a340e8a71f8c16289ca045cc68f9，与交付记录相符。未重新构建程序或运行设备测试，产品源码和已验收 Linux 二进制未变。
+
 - 两平台交付归档已生成在相邻soo-artifacts目录；Linux binary SHA dc720902edfef963da68f7e1400e1e0bf92996f1a13a019ff0b073cf77634d84，Windows binary SHA 3efcdd01455278cd0dbd4043b08ab11d49e85ea6b7b8c58d495234e52bac121d。Windows归档程序版本及VMess/SSR示例check通过。
 - 新Linux归档已暂存既有root专属备份目录的独立子目录；两份实际配置生成在review-only目录，权限0600，默认面板端口/自动账本，均configuration_valid。MIGRATION-BLOCKERS列明BT/在线门槛/SSR设备数/旧tunnel/DNS缓存差异，migration_ready=false。只运行version/check，没有启动/停止服务；前后配置、程序、备份hash与服务状态一致。脱敏结果保存在忽略目录.local/automatic-config-results/staging-result.json。
 - 两实施Worktree核对干净、git cherry确认全部集成后非强制清理，保留原分支。主仓当前仅本任务文档补充，产品src与Cargo依赖仍与成功CI提交f10c206一致。

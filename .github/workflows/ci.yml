@@ -26,10 +26,6 @@ jobs:
             platform: linux-x86_64-gnu
             target: x86_64-unknown-linux-gnu
             binary: soo
-          - os: windows-2022
-            platform: windows-x86_64-msvc
-            target: x86_64-pc-windows-msvc
-            binary: soo.exe
     env:
       CARGO_TERM_COLOR: always
       AWS_LC_SYS_USE_SYSTEM: '0'
@@ -43,10 +39,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes build-essential ca-certificates
-      - name: Windows assembly fallback
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: '"AWS_LC_SYS_PREBUILT_NASM=1" >> $env:GITHUB_ENV'
       - name: Rust 1.96.0
         run: rustup toolchain install 1.96.0 --profile minimal --component rustfmt --component clippy --target ${{ matrix.target }}
       - name: Cargo cache

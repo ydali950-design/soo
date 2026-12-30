@@ -2,6 +2,8 @@
 
 Rust 原生 SSPanel 节点服务端。代理数据由本进程处理，TLS 使用 rustls / AWS-LC，不调用外置代理核心。当前版本为 `0.1.0`，处于首版验收阶段，尚未发布生产版本。
 
+当前仅交付 Linux 程序包，CI 构建目标为 Linux x86_64 GNU。Windows 暂不构建或交付。
+
 ## 支持范围
 
 | 项目 | 首版行为 |
@@ -43,18 +45,7 @@ cargo +1.96.0 test --locked
 cargo +1.96.0 build --release --locked
 ```
 
-Windows x64 使用 Rust MSVC 工具链和 Visual Studio C++ Build Tools / Windows SDK。按照 [AWS-LC Windows 构建说明](https://aws.github.io/aws-lc-rs/requirements/windows.html) 安装 NASM，或在当前非 FIPS x64 构建中显式启用依赖提供的预编译 NASM 对象：
-
-```powershell
-$env:AWS_LC_SYS_PREBUILT_NASM = '1'
-rustup toolchain install 1.96.0 --profile minimal --component rustfmt --component clippy
-cargo +1.96.0 fmt --all -- --check
-cargo +1.96.0 clippy --locked --all-targets -- -D warnings
-cargo +1.96.0 test --locked
-cargo +1.96.0 build --release --locked
-```
-
-如果已安装 NASM，依赖仍优先使用本机 NASM。CMake 不是当前非 FIPS 配置的硬性要求；切换 FIPS 或其他目标必须重新核对上游依赖，不能仅靠这组命令。输出分别为 `target/release/soo` 和 `target/release/soo.exe`，均是服务端命令行程序，没有客户端安装器。
+本地构建输出为 `target/release/soo`，是服务端命令行程序。CI 显式指定目标，输出为 `target/x86_64-unknown-linux-gnu/release/soo`。
 
 ## 配置
 
