@@ -254,6 +254,21 @@ impl Coordinator {
         max_connections: u32,
         speed_mbps: f64,
     ) -> Result<DistributedLease, LimitError> {
+        self.acquire_with_ip_tracking(user, source, max_ips, max_connections, speed_mbps, true)
+            .await
+    }
+
+    /// Disabling shared IP tracking does not consume another node's IP quota.
+    /// Connection and rate ownership still use this same lease lifecycle.
+    pub async fn acquire_with_ip_tracking(
+        &self,
+        user: u64,
+        source: IpAddr,
+        max_ips: u32,
+        max_connections: u32,
+        speed_mbps: f64,
+        count_ip: bool,
+    ) -> Result<DistributedLease, LimitError> {
         if user == 0 || !speed_mbps.is_finite() || !(0.0..=1_000_000.0).contains(&speed_mbps) {
             return Err(LimitError::Invalid);
         }
@@ -261,8 +276,13 @@ impl Coordinator {
         let state = Arc::new(LeaseState {
             core: self.core.clone(),
             user,
-            source: source.to_string(),
-            max_ips,
+            // Must match the reserved non-IP marker in common.lua.
+            source: if count_ip {
+                source.to_string()
+            } else {
+                "__untracked_ip".into()
+            },
+            max_ips: if count_ip { max_ips } else { 0 },
             max_connections,
             speed: speed_mbps * 1_000_000.0 / 8.0,
             session: format!("{}:{:032x}", self.core.instance, rand::random::<u128>()),

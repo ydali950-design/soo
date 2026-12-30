@@ -53,6 +53,135 @@ fn source(last: u8) -> IpAddr {
     IpAddr::from([192, 0, 2, last])
 }
 
+#[tokio::test]
+#[ignore = "requires disposable Redis via SOO_TEST_REDIS_URL"]
+async fn untracked_ip_leases_preserve_connection_caps_and_tracked_ip_quota() {
+    let ns = namespace();
+    let untracked_node = coordinator(&ns);
+    let tracked_node = coordinator(&ns);
+    let untracked = untracked_node
+        .acquire_with_ip_tracking(1, source(1), 1, 3, 0.008, false)
+        .await
+        .unwrap();
+    let tracked = tracked_node.acquire(1, source(2), 1, 3, 0.0).await.unwrap();
+    assert!(matches!(
+        tracked_node.acquire(1, source(3), 1, 3, 0.0).await,
+        Err(LimitError::IpLimit)
+    ));
+    let another = untracked_node
+        .acquire_with_ip_tracking(1, source(4), 1, 3, 0.008, false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        untracked_node
+            .acquire_with_ip_tracking(1, source(5), 0, 3, 0.0, false)
+            .await,
+        Err(LimitError::ConnectionLimit)
+    ));
+    let mut redis = redis_connection().await;
+    let state = format!("soo:{{{ns}:u:1}}:state");
+    let counts: (usize, usize, usize) = redis
+        .hmget(&state, ("__ip_count", "__conn", "__untracked_ip"))
+        .await
+        .unwrap();
+    assert_eq!(counts, (1, 3, 2));
+    // Renewal must retain the same registration identity and counts.
+    sleep(lease_ttl() + Duration::from_millis(100)).await;
+    let renewed: (usize, usize, usize) = redis
+        .hmget(&state, ("__ip_count", "__conn", "__untracked_ip"))
+        .await
+        .unwrap();
+    assert_eq!(renewed, counts);
+    assert!(!untracked.is_degraded());
+    assert!(!tracked.is_degraded());
+    untracked.close().await.unwrap();
+    another.close().await.unwrap();
+    let after: (usize, usize) = redis.hmget(&state, ("__ip_count", "__conn")).await.unwrap();
+    assert_eq!(after, (1, 1));
+    let marker: bool = redis.hexists(&state, "__untracked_ip").await.unwrap();
+    assert!(!marker);
+    tracked.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Redis via SOO_TEST_REDIS_URL"]
+async fn untracked_ip_expiry_and_owner_checks_do_not_decrement_tracked_count() {
+    let ns = namespace();
+    let mut redis = redis_connection().await;
+    let base = format!("soo:{{{ns}:u:1}}");
+    let keys =
+        ["leases", "lease_ips", "state", "rate", "speeds"].map(|suffix| format!("{base}:{suffix}"));
+    let acquire = lua(include_str!("../src/distributed/acquire.lua"));
+    let release = lua(include_str!("../src/distributed/release.lua"));
+    for script in [&acquire, &release] {
+        script.load_async(&mut redis).await.unwrap();
+    }
+    let mut commands = redis::pipe();
+    commands.atomic();
+    for (source, session) in [("__untracked_ip", "untracked"), ("192.0.2.1", "tracked")] {
+        commands
+            .cmd("EVALSHA")
+            .arg(acquire.get_hash())
+            .arg(keys.len())
+            .arg(&keys)
+            .arg(30_000)
+            .arg(1)
+            .arg(4)
+            .arg(source)
+            .arg(session)
+            .arg("owner")
+            .arg(0);
+    }
+    commands
+        .cmd("EVALSHA")
+        .arg(release.get_hash())
+        .arg(keys.len())
+        .arg(&keys)
+        .arg("untracked")
+        .arg("wrong-owner")
+        .arg("__untracked_ip");
+    commands.cmd("ZADD").arg(&keys[0]).arg(0).arg("untracked");
+    commands
+        .cmd("EVALSHA")
+        .arg(acquire.get_hash())
+        .arg(keys.len())
+        .arg(&keys)
+        .arg(30_000)
+        .arg(1)
+        .arg(4)
+        .arg("192.0.2.1")
+        .arg("tracked2")
+        .arg("owner")
+        .arg(0);
+    let results: (i64, i64, i64, i64, i64) = commands.query_async(&mut redis).await.unwrap();
+    assert_eq!(results, (1, 1, 0, 0, 1));
+    let counts: (usize, usize) = redis
+        .hmget(&keys[2], ("__ip_count", "__conn"))
+        .await
+        .unwrap();
+    assert_eq!(counts, (1, 2));
+    let marker: bool = redis.hexists(&keys[2], "__untracked_ip").await.unwrap();
+    assert!(!marker);
+    for session in ["tracked", "tracked2"] {
+        let removed: i64 = release
+            .prepare_invoke()
+            .key(&keys[0])
+            .key(&keys[1])
+            .key(&keys[2])
+            .key(&keys[3])
+            .key(&keys[4])
+            .arg(session)
+            .arg("owner")
+            .arg("192.0.2.1")
+            .invoke_async(&mut redis)
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+    }
+    let remaining: usize = redis.exists(&keys).await.unwrap();
+    assert_eq!(remaining, 0);
+}
+
 async fn recovered(lease: &DistributedLease) {
     timeout(
         lease_ttl() + request_timeout() * 4 + Duration::from_secs(6),
@@ -480,8 +609,13 @@ async fn redis_disconnect_preserves_sessions_and_recovers_all_existing_counts() 
     let ns = namespace();
     let node = Coordinator::new(&proxy.url, &ns, lease_ttl(), request_timeout()).unwrap();
     let lease = node.acquire(1, source(1), 1, 1, 0.0).await.unwrap();
+    let untracked = node
+        .acquire_with_ip_tracking(2, source(1), 1, 2, 0.0, false)
+        .await
+        .unwrap();
     proxy.disconnect();
     degraded(&lease).await;
+    degraded(&untracked).await;
     assert!(lease.is_degraded());
     assert!(!lease.cancel_token().is_cancelled());
     let started = Instant::now();
@@ -500,6 +634,7 @@ async fn redis_disconnect_preserves_sessions_and_recovers_all_existing_counts() 
     proxy.reconnect();
     recovered(&lease).await;
     recovered(&second).await;
+    recovered(&untracked).await;
     assert!(!lease.cancel_token().is_cancelled());
     assert!(!second.cancel_token().is_cancelled());
     assert!(matches!(
@@ -516,8 +651,22 @@ async fn redis_disconnect_preserves_sessions_and_recovers_all_existing_counts() 
         .await
         .unwrap();
     assert_eq!(count, 2);
+    let state = format!("soo:{{{ns}:u:2}}:state");
+    let untracked_counts: (usize, usize, usize) = connection
+        .hmget(&state, ("__ip_count", "__conn", "__untracked_ip"))
+        .await
+        .unwrap();
+    assert_eq!(untracked_counts, (0, 1, 1));
+    let tracked_after_recovery = node.acquire(2, source(2), 1, 2, 0.0).await.unwrap();
+    let mixed_counts: (usize, usize, usize) = connection
+        .hmget(&state, ("__ip_count", "__conn", "__untracked_ip"))
+        .await
+        .unwrap();
+    assert_eq!(mixed_counts, (1, 2, 1));
     lease.close().await.unwrap();
     second.close().await.unwrap();
+    untracked.close().await.unwrap();
+    tracked_after_recovery.close().await.unwrap();
     proxy.close().await;
 }
 

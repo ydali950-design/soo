@@ -61,6 +61,7 @@ pub struct Lease {
     pub node_limiter: Arc<Limiter>,
     pub source: IpAddr,
     pub distributed: Option<crate::distributed::DistributedLease>,
+    pub distributed_speed_limit: bool,
     admitted: bool,
 }
 impl Lease {
@@ -240,6 +241,7 @@ impl Registry {
             node_limiter: s.node_limiter.clone(),
             source,
             distributed: None,
+            distributed_speed_limit: true,
             admitted: false,
         })
     }

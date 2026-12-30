@@ -21,6 +21,8 @@ use tokio::{
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use tokio_util::sync::CancellationToken;
 
+#[path = "support_server/config_switches.rs"]
+mod config_switches;
 #[path = "support_server/proxy.rs"]
 mod proxy_acceptance;
 #[path = "support_server/redis.rs"]

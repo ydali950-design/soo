@@ -4,6 +4,32 @@ use std::{
     task::{Context, Poll},
 };
 
+#[tokio::test]
+async fn udp_target_reaping_honors_the_selected_idle_timeout_and_releases_capacity() {
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let address = socket.local_addr().unwrap();
+    let budget = Arc::new(Semaphore::new(1));
+    let permit = budget.clone().acquire_owned().await.unwrap();
+    let task = tokio::spawn(async move {
+        let _permit = permit;
+        std::future::pending::<()>().await;
+    });
+    let mut sockets = HashMap::from([(
+        (address, address),
+        UdpTarget {
+            socket,
+            last: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(70))),
+            task,
+        },
+    )]);
+    reap_udp_targets(&mut sockets, Duration::from_secs(120)).await;
+    assert_eq!(sockets.len(), 1);
+    assert_eq!(budget.available_permits(), 0);
+    reap_udp_targets(&mut sockets, Duration::from_secs(60)).await;
+    assert!(sockets.is_empty());
+    assert_eq!(budget.available_permits(), 1);
+}
+
 // Like a framed protocol writer: write accepts into memory; flush reaches the socket.
 struct BufferedFailure {
     accepted: usize,

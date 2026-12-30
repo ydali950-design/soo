@@ -26,6 +26,8 @@ fn settings_with_timeout(url: &str, ns: &str, deadline: Duration) -> server::Sha
     server::SharedLimits {
         coordinator: Coordinator::new(url, ns, lease_ttl(deadline), deadline).unwrap(),
         max_connections: 8,
+        ip_limit: true,
+        speed_limit: true,
     }
 }
 
@@ -392,6 +394,147 @@ async fn redis_connection(url: &str) -> redis::aio::MultiplexedConnection {
         .get_multiplexed_async_connection_with_config(&config)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Redis via SOO_TEST_REDIS_URL"]
+async fn disabled_shared_ip_and_speed_do_not_consume_other_node_limits_but_keep_local_caps() {
+    let url = std::env::var("SOO_TEST_REDIS_URL").unwrap();
+    let ns = format!("runtime-independent-flags-{:032x}", rand::random::<u128>());
+    let coordinator =
+        Coordinator::new(&url, &ns, lease_ttl(request_timeout()), request_timeout()).unwrap();
+    let tracked = coordinator
+        .acquire(7, "198.51.100.1".parse().unwrap(), 1, 8, 0.001)
+        .await
+        .unwrap();
+    let mut shared = settings(&url, &ns);
+    shared.ip_limit = false;
+    shared.speed_limit = false;
+    let f = local_fixture(
+        shared,
+        0.0,
+        0.008,
+        1,
+        32,
+        ProxyProtocolConfig {
+            mode: ProxyProtocolMode::Required,
+            trusted_cidrs: vec![],
+        },
+    )
+    .await;
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = proxy_client(&f, "192.0.2.1").await;
+    request(&mut client, &f.credential, 1, backend.local_addr().unwrap()).await;
+    let (mut upstream, _) = timeout(Duration::from_secs(10), backend.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let started = tokio::time::Instant::now();
+    exchange(&mut client, &mut upstream, &[b'x'; 1000]).await;
+    assert!(
+        started.elapsed() >= Duration::from_millis(1800),
+        "local speed cap bypassed"
+    );
+    let mut redis = redis_connection(&url).await;
+    let state = format!("soo:{{{ns}:u:7}}:state");
+    let rate = format!("soo:{{{ns}:u:7}}:rate");
+    let count: usize = redis.hget(&state, "__ip_count").await.unwrap();
+    assert_eq!(count, 1, "IP-disabled session used another node's IP quota");
+    let rate_exists: bool = redis.exists(&rate).await.unwrap();
+    assert!(
+        !rate_exists,
+        "speed-disabled relay called the shared rate script"
+    );
+    assert!(matches!(
+        coordinator
+            .acquire(7, "198.51.100.2".parse().unwrap(), 1, 8, 0.001)
+            .await,
+        Err(soo::distributed::LimitError::IpLimit)
+    ));
+    let mut rejected = proxy_client(&f, "192.0.2.2").await;
+    request(
+        &mut rejected,
+        &f.credential,
+        1,
+        backend.local_addr().unwrap(),
+    )
+    .await;
+    closed(&mut rejected).await;
+    assert!(
+        timeout(Duration::from_millis(150), backend.accept())
+            .await
+            .is_err()
+    );
+    assert_meter(&f, 1000, 1000);
+    f.finish().await;
+    tracked.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Redis via SOO_TEST_REDIS_URL"]
+async fn ip_only_and_speed_only_nodes_do_not_apply_each_others_disabled_limits() {
+    let url = std::env::var("SOO_TEST_REDIS_URL").unwrap();
+    let ns = format!("runtime-mixed-flags-{:032x}", rand::random::<u128>());
+    let mut speed_only = settings(&url, &ns);
+    speed_only.ip_limit = false;
+    let speed_node = local_fixture(
+        speed_only,
+        0.0,
+        0.008,
+        1,
+        32,
+        ProxyProtocolConfig {
+            mode: ProxyProtocolMode::Required,
+            trusted_cidrs: vec![],
+        },
+    )
+    .await;
+    let mut ip_only = settings(&url, &ns);
+    ip_only.speed_limit = false;
+    let ip_node = local_fixture(
+        ip_only,
+        0.0,
+        0.0,
+        1,
+        32,
+        ProxyProtocolConfig {
+            mode: ProxyProtocolMode::Required,
+            trusted_cidrs: vec![],
+        },
+    )
+    .await;
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = backend.local_addr().unwrap();
+    let mut speed_client = proxy_client(&speed_node, "192.0.2.1").await;
+    request(&mut speed_client, &speed_node.credential, 1, destination).await;
+    let (mut speed_upstream, _) = timeout(Duration::from_secs(10), backend.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut ip_client = proxy_client(&ip_node, "192.0.2.2").await;
+    request(&mut ip_client, &ip_node.credential, 1, destination).await;
+    let (mut ip_upstream, _) = timeout(Duration::from_secs(10), backend.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut redis = redis_connection(&url).await;
+    let state = format!("soo:{{{ns}:u:7}}:state");
+    let rate = format!("soo:{{{ns}:u:7}}:rate");
+    let counts: (usize, usize, usize) = redis
+        .hmget(&state, ("__ip_count", "__conn", "__untracked_ip"))
+        .await
+        .unwrap();
+    assert_eq!(counts, (1, 2, 1));
+    exchange(&mut ip_client, &mut ip_upstream, &[b'i'; 1000]).await;
+    let exists: bool = redis.exists(&rate).await.unwrap();
+    assert!(!exists, "IP-only node executed the shared rate script");
+    exchange(&mut speed_client, &mut speed_upstream, &[b's'; 1000]).await;
+    let exists: bool = redis.exists(&rate).await.unwrap();
+    assert!(exists, "speed-only node skipped the shared rate script");
+    assert_meter(&ip_node, 1000, 1000);
+    assert_meter(&speed_node, 1000, 1000);
+    ip_node.finish().await;
+    speed_node.finish().await;
 }
 
 async fn wait_lease_count(

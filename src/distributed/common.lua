@@ -1,5 +1,8 @@
 -- All scripts use the same five keys in one user-specific Redis cluster slot:
 -- leases, lease_ips, state, rate, speeds.
+-- A reserved non-IP identity retains connection/rate ownership without using
+-- the global IP quota. IpAddr input cannot collide with this marker.
+local untracked_ip = '__untracked_ip'
 local function clock_ms()
     local clock = redis.call('TIME')
     return tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
@@ -22,7 +25,7 @@ local function metadata_consistent()
         if name ~= '__conn' and name ~= '__ip_count' then
             local count = tonumber(entries[index + 1])
             if not count or count <= 0 or count ~= math.floor(count) then return false end
-            actual_ips = actual_ips + 1
+            if name ~= untracked_ip then actual_ips = actual_ips + 1 end
             actual_connections = actual_connections + count
         end
     end
@@ -32,6 +35,14 @@ local function metadata_consistent()
     return true
 end
 
+local function remove_source_count(ip)
+    local count = redis.call('HINCRBY', KEYS[3], ip, -1)
+    if count <= 0 then
+        redis.call('HDEL', KEYS[3], ip)
+        if ip ~= untracked_ip then redis.call('HINCRBY', KEYS[3], '__ip_count', -1) end
+    end
+end
+
 local function cleanup_expired(now)
     local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now)
     for _, session in ipairs(expired) do
@@ -39,11 +50,7 @@ local function cleanup_expired(now)
         if record then
             local split = string.find(record, '|', 1, true)
             local ip = string.sub(record, split + 1)
-            local count = redis.call('HINCRBY', KEYS[3], ip, -1)
-            if count <= 0 then
-                redis.call('HDEL', KEYS[3], ip)
-                redis.call('HINCRBY', KEYS[3], '__ip_count', -1)
-            end
+            remove_source_count(ip)
             redis.call('HINCRBY', KEYS[3], '__conn', -1)
         end
         redis.call('HDEL', KEYS[2], session)

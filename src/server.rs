@@ -44,6 +44,8 @@ pub struct ServerState {
 pub struct SharedLimits {
     pub coordinator: crate::distributed::Coordinator,
     pub max_connections: u32,
+    pub ip_limit: bool,
+    pub speed_limit: bool,
 }
 
 pub fn tls_config(cert: &Path, key: &Path) -> Result<Arc<TlsConfig>, Error> {
@@ -79,6 +81,9 @@ impl Activity {
         *self.0.lock().unwrap() = Instant::now();
     }
     async fn expired(&self, idle: Duration) {
+        if idle.is_zero() {
+            std::future::pending::<()>().await;
+        }
         loop {
             let due = *self.0.lock().unwrap() + idle;
             tokio::time::sleep_until(due).await;
@@ -87,6 +92,15 @@ impl Activity {
             }
         }
     }
+}
+
+fn session_idle_timeout(config: &ServerConfig, transport: Transport) -> Duration {
+    Duration::from_secs(match transport {
+        Transport::Tcp => config.idle_timeout_secs,
+        Transport::Udp => config
+            .udp_idle_timeout_secs
+            .unwrap_or(config.idle_timeout_secs),
+    })
 }
 
 pub async fn serve(
@@ -223,6 +237,7 @@ async fn connection(
     // Redis has its own bounded admission deadline. A slow coordinator must not
     // consume the client's protocol handshake budget or prevent local fallback.
     lease.distributed = distributed_lease(&state, &lease).await?;
+    lease.distributed_speed_limit = state.distributed.as_ref().is_some_and(|v| v.speed_limit);
     lease.admit()?;
     let activity = Activity::new();
     let transfer = async {
@@ -280,7 +295,7 @@ async fn connection(
     let result = tokio::select! { biased;
         _=lease.user.cancel.cancelled()=>Err(Error::Revoked),
         _=shared_cancel.cancelled()=>Err(Error::Revoked),
-        _=activity.expired(Duration::from_secs(config.idle_timeout_secs))=>Err(Error::Timeout),
+        _=activity.expired(session_idle_timeout(&config, transport))=>Err(Error::Timeout),
         result=transfer=>result,
     };
     // Drop returns local admission slots immediately; the distributed lease
@@ -318,12 +333,13 @@ async fn distributed_lease(
         _ = lease.user.cancel.cancelled() => Err(Error::Revoked),
         result = shared
         .coordinator
-        .acquire(
+        .acquire_with_ip_tracking(
             lease.user.policy.id,
             lease.source,
-            lease.user.policy.max_ips,
+            if shared.ip_limit { lease.user.policy.max_ips } else { 0 },
             shared.max_connections,
-            lease.user.policy.speed_mbps,
+            if shared.speed_limit { lease.user.policy.speed_mbps } else { 0.0 },
+            shared.ip_limit,
         ) => result.map(Some).map_err(Error::from),
     }
 }
@@ -509,7 +525,9 @@ async fn wait_rate(lease: &Lease, bytes: usize, activity: &Activity) -> Result<(
             // Keep the same local buckets active across Redis failure/recovery.
             // Shared permissions add the aggregate cap when coordination works.
             lease.user.limiter.wait(&lease.node_limiter, n).await;
-            if let Some(shared) = &lease.distributed {
+            if let Some(shared) = &lease.distributed
+                && lease.distributed_speed_limit
+            {
                 shared.wait(n).await?;
             }
             Ok::<(), Error>(())
@@ -630,6 +648,7 @@ async fn udp(
     let (send, mut receive) = mpsc::channel::<Datagram>(4);
     let (failed, mut failures) = mpsc::channel::<()>(1);
     let writing = std::sync::atomic::AtomicBool::new(false);
+    let target_idle = Duration::from_secs(config.udp_idle_timeout_secs.unwrap_or(60));
     let upload = async {
         let mut sockets: HashMap<(SocketAddr, SocketAddr), UdpTarget> = HashMap::new();
         let mut cleanup = tokio::time::interval_at(
@@ -645,14 +664,14 @@ async fn udp(
             let frame = loop {
                 tokio::select! {
                     result = &mut next => break result?,
-                    _ = cleanup.tick(), if !sockets.is_empty() => reap_udp_targets(&mut sockets).await,
+                    _ = cleanup.tick(), if !sockets.is_empty() => reap_udp_targets(&mut sockets, target_idle).await,
                 }
             };
             let Some(frame) = frame else {
                 return Ok(());
             };
             activity.touch();
-            reap_udp_targets(&mut sockets).await;
+            reap_udp_targets(&mut sockets, target_idle).await;
             let out = select(state, &frame.destination, Transport::Udp, lease)?;
             let remotes = timeout(
                 Duration::from_secs(config.connect_timeout_secs),
@@ -723,10 +742,13 @@ async fn udp(
     result
 }
 
-async fn reap_udp_targets(sockets: &mut HashMap<(SocketAddr, SocketAddr), UdpTarget>) {
+async fn reap_udp_targets(
+    sockets: &mut HashMap<(SocketAddr, SocketAddr), UdpTarget>,
+    idle: Duration,
+) {
     let stale: Vec<_> = sockets
         .iter()
-        .filter(|(_, target)| target.last.lock().unwrap().elapsed() >= Duration::from_secs(60))
+        .filter(|(_, target)| target.last.lock().unwrap().elapsed() >= idle)
         .map(|(key, _)| *key)
         .collect();
     for key in stale {
@@ -751,6 +773,10 @@ async fn ssr_datagrams(
     let mut associations: HashMap<Key, mpsc::Sender<Datagram>> = HashMap::new();
     let mut tasks = JoinSet::new();
     let mut bytes = vec![0u8; 65536];
+    let proxy_protocol = config
+        .udp_proxy_protocol
+        .as_ref()
+        .unwrap_or(&config.proxy_protocol);
     let result = loop {
         tokio::select! { biased;
             _=stop.cancelled()=>break Ok(()),
@@ -763,7 +789,7 @@ async fn ssr_datagrams(
             }
             received=socket.recv_from(&mut bytes)=>{
                 let (size, peer) = match received { Ok(value) => value, Err(_) => break Err(Error::Io) };
-                let (source, packet) = match crate::proxy::datagram_source(&bytes[..size], peer, &config.proxy_protocol) {
+                let (source, packet) = match crate::proxy::datagram_source(&bytes[..size], peer, proxy_protocol) {
                     Ok(v) => v, Err(_) => continue,
                 };
                 let inbound = state.inbound.read().unwrap().clone();
@@ -787,13 +813,14 @@ async fn ssr_datagrams(
                     let _permit = permit;
                     let session = async {
                         lease.distributed = distributed_lease(&state, &lease).await?;
+                        lease.distributed_speed_limit = state.distributed.as_ref().is_some_and(|v| v.speed_limit);
                         lease.admit()?;
                         let activity = Activity::new();
                         let shared_cancel = shared_cancel(&lease);
                         let result = tokio::select! { biased;
                             _=lease.user.cancel.cancelled()=>Err(Error::Revoked),
                             _=shared_cancel.cancelled()=>Err(Error::Revoked),
-                            _=activity.expired(Duration::from_secs(config.idle_timeout_secs))=>Err(Error::Timeout),
+                            _=activity.expired(session_idle_timeout(&config, Transport::Udp))=>Err(Error::Timeout),
                             result=udp(DatagramInput::Queued(receive), DatagramOutput::Ssr(socket, peer, auth),
                                 &config, &state, &lease, &activity, budget)=>result,
                         };

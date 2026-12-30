@@ -18,7 +18,7 @@ end
 -- exceeds the newly visible global quota. Count every restored session so
 -- subsequent genuinely new admissions are rejected until usage decreases.
 local restoring = ARGV[8] == '1'
-if not restoring and max_ips > 0 and redis.call('HEXISTS', KEYS[3], ip) == 0
+if not restoring and ip ~= untracked_ip and max_ips > 0 and redis.call('HEXISTS', KEYS[3], ip) == 0
     and tonumber(redis.call('HGET', KEYS[3], '__ip_count') or '0') >= max_ips then
     return 2
 end
@@ -30,7 +30,8 @@ redis.call('ZADD', KEYS[1], now + ttl, session)
 redis.call('ZADD', KEYS[5], tonumber(ARGV[7]), session)
 redis.call('HSET', KEYS[2], session, ARGV[6] .. '|' .. ip)
 redis.call('HINCRBY', KEYS[3], '__conn', 1)
-if redis.call('HEXISTS', KEYS[3], ip) == 0 then
+redis.call('HSETNX', KEYS[3], '__ip_count', 0)
+if ip ~= untracked_ip and redis.call('HEXISTS', KEYS[3], ip) == 0 then
     redis.call('HINCRBY', KEYS[3], '__ip_count', 1)
 end
 redis.call('HINCRBY', KEYS[3], ip, 1)

@@ -3,11 +3,7 @@ if redis.call('HGET', KEYS[2], ARGV[1]) ~= ARGV[2] .. '|' .. ARGV[3] then return
 redis.call('HDEL', KEYS[2], ARGV[1])
 redis.call('ZREM', KEYS[1], ARGV[1])
 redis.call('ZREM', KEYS[5], ARGV[1])
-local count = redis.call('HINCRBY', KEYS[3], ARGV[3], -1)
-if count <= 0 then
-    redis.call('HDEL', KEYS[3], ARGV[3])
-    redis.call('HINCRBY', KEYS[3], '__ip_count', -1)
-end
+remove_source_count(ARGV[3])
 local connections = redis.call('HINCRBY', KEYS[3], '__conn', -1)
 if connections <= 0 then
     -- Keep the token bucket until its own idle TTL expires. Reconnecting must
