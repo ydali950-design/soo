@@ -1,5 +1,7 @@
 # soo 性能优化方案与 Rust 实现边界
 
+最新要求：用户将目标提高为相对soga达到2倍性能和速度。四方向吞吐门槛、当前差距、性能指标建议和下一阶段计划见[2倍目标与验收定义](PERFORMANCE_2X_TARGET.md)。下面的完成状态指上一轮优化，不代表新目标已经达成。
+
 状态：本轮热点定位、定向修改、限速回归及最终Linux三轮满载/定速验收已完成。VMess额外预读经相邻实验撤回，SSR预读保留。SSR上传满载吞吐和CPU成本领先，VMess下载与SSR下载仍是明确差距，未达到全面优于soga。最终数据及两阶段等速资格失配见[优化验收报告](PERFORMANCE_OPTIMIZATION_ACCEPTANCE.md)，热点依据见[采样报告](PERFORMANCE_PROFILING.md)。下文保留初始方案和Rust实现边界，不把单项提高当作全面达标。
 
 ## Rust 实现的准确含义
