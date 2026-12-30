@@ -16,7 +16,7 @@
 - [x] CI、部署说明、发布构建并同步 GitHub。
 
 ## Next Step
-分因素预读、内存及发送缓冲验证完成，VMess预读已撤回；最终2c3c064 Linux CI通过并隔离安装。继续SSR相邻定速、限速修复、最终四配置TCP/UDP及两套三轮soga对比；每段串行且前unit成功退出，仅交付Linux。
+本轮定位、定向修改和两套最终三轮测试完成，数据经6.3 Astra Ultra和独立审查复算。原服务不变，0临时测试进程，三个worktree已清理。交付最终2c3c064 Linux包与原始证据。全面领先目标未达成，后续优先VMess下载CPU与新建连接延迟、SSR下载CPU，再单独定位VMess上传；不以历史/失配数据宣称全部胜出。
 
 ## 新增：Rust实现核验与性能优化方案
 - [x] 核对Cargo、产品入口、协议来源、Redis脚本和测试工具，独立只读复核语言及外置核心边界。
@@ -33,9 +33,9 @@
 - relay_granularity：基线35a8f5d，分支codex/20261231-010334/relay_granularity；worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-010334/relay_granularity；仅src/server.rs、src/server_tests.rs；首提交pump缓冲16200；cargo fmt及cargo test --locked --lib server::tests。后续上传合并需主任务另行放行。
 - vmess_granularity：同基线，分支codex/20261231-010334/vmess_granularity；worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-010334/vmess_granularity；仅src/vmess/stream.rs、src/vmess/tests.rs；TCP_CHUNK16200和合法大帧/背压/半关闭回归；cargo fmt、cargo test --locked --lib vmess::及--test vmess_codec。两分支不共享写入，均已附加聊天，主任务串行集成并验证。
 - 两首提交c4cc6b2/543be70已集成为e920aa7/700a3dc，主仓4项server及19项VMess回归通过；文档同步53b4368已推送Linux CI #52799664739。后续实验暂存独立提交：relay_granularity仅src/server.rs/src/server_tests.rs实现最多4次立即就绪上传合并；vmess_granularity新的范围仅src/vmess/mod.rs/src/ssr/tls.rs及src/vmess/tests.rs/tests/ssr_codec.rs实现16KiB有限预读。与阶段1收益分开测，不并行写共享文件。
-- [ ] 依据证据实施聚焦改动，计量、授权、限速及协议回归；独立审计。
-- [ ] 相同条件旧soo/新soo/soga交替复测，逐指标核验是否优于soga；未达标明确记录并继续定位。
-- [ ] 清理隔离环境，核验原服务，归档证据、提交及交付。
+- [x] 依据证据实施聚焦改动，计量、授权、限速及协议回归；独立审计。
+- [x] 完成相邻旧/新版因素对照及最终版/soga三轮满载、三轮定速；逐指标核验，明确未达到全面领先。
+- [x] 核验原四服务及六文件不变、全部测试进程退出；清理三个已集成worktree，保留分支和受限原始采样证据。归档脚本完成校验，随最终文档提交交付Linux包。
 
 ## 新增：Linux同机性能A/B
 - [x] 核验现场与已有脚本，固定协议/加密/限速/客户端/目标，独立审查计时与公平性。

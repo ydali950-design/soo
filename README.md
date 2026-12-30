@@ -143,7 +143,7 @@ sudo -u soo /usr/local/bin/soo batches --config /etc/soo/soo.conf
 
 ## CI 与验收
 
-[CI 工作流](.github/workflows/ci.yml) 在 Linux x64 和 Windows x64 上执行格式检查、Clippy、测试、release 构建，上传对应二进制和示例配置。Action 固定到经 GitHub API 核验的完整提交 SHA；仅授予 `contents: read`，不部署节点、不发布 Release、不向面板发送请求。推送工作流后，以实际 Actions 结果确认平台验证状态。
+[CI 工作流](.github/workflows/ci.yml) 仅在 Linux x86_64 GNU 上执行格式检查、Clippy、测试、release 构建，上传 Linux 二进制和示例配置。Action 固定到经 GitHub API 核验的完整提交 SHA；仅授予 `contents: read`，不部署节点、不发布 Release、不向面板发送请求。推送工作流后，以实际 Actions 结果确认验证状态。
 
 现有测试使用本地模拟面板、合成用户和临时 TLS 证书，不依赖生产凭据。自动化测试通过不等同于真实客户端、真实面板、不同发行版或生产负载已验收；部署前还需完成目标环境的端到端验收。
 
@@ -160,4 +160,4 @@ Linux 对应命令为 `SOO_TEST_MIHOMO=/absolute/path/to/mihomo cargo +1.96.0 te
 
 新增协议的正式运行层、逐字节计费及性能证据见 [协议验收记录](docs/PROTOCOL_ACCEPTANCE.md)。运行 `cargo test --release --locked --test runtime_mihomo -- --ignored --test-threads=1 --nocapture` 验证三协议四种组合；独立客户端由 `SOO_TEST_MIHOMO` 指定。Linux CI 另执行真实隔离 Redis 的协调器和运行会话故障测试。
 
-与 soga 的同机 VMess / SSR 三轮实测见 [Linux A/B 性能报告](docs/PERFORMANCE_AB_ACCEPTANCE.md)：本次单核回环测试中，soo 常驻内存更低，吞吐更低、单位流量 CPU 时间更高。完整条件、逐轮 CSV、延迟、失败率及适用边界均在报告中；复测方法见 [压测夹具](tests/performance_ab/README.md)。
+与 soga 的最新同机 VMess / SSR 三轮实测及优化取舍见 [Linux 优化验收报告](docs/PERFORMANCE_OPTIMIZATION_ACCEPTANCE.md)：最终版在本次单核回环满载中，SSR上传吞吐高23.68%、服务端CPU秒/GiB低27.42%，其余三方向吞吐仍落后。服务端RSS更低，不代表全链路内存都更低；尚未达到全面领先。旧版数据保留在[原始 A/B 报告](docs/PERFORMANCE_AB_ACCEPTANCE.md)，复测方法见 [压测夹具](tests/performance_ab/README.md)。
