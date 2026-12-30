@@ -57,7 +57,7 @@ sudo systemctl status soo --no-pager
 
 `ProtectSystem=strict` 将常规文件系统设为只读，systemd 自动允许服务写入自己的 StateDirectory。`ProtectHome=true` 会阻止读取用户 home 下的证书；因此使用 `/etc/soo/tls`。`UMask=0077` 限制运行时新建文件的权限。
 
-新配置不需要填写`soo_state_database`，程序在`/var/lib/soo`自动为每个面板和节点生成独立流量账本，不需要安装数据库服务。同一面板/节点重复启动会被账本锁拒绝。已有部署继续保留原显式路径；若确需指定其他目录，应同步调整服务写入权限。
+新配置不需要填写`soo_state_database`，程序在`/var/lib/soo`自动为每个面板和节点生成独立流量账本，不需要安装数据库服务。使用同一实际账本路径重复启动会被锁拒绝；显式使用不同路径或不同机器不能依赖该锁防止重复运行。已有部署继续保留原显式路径；若确需指定其他目录，应同步调整服务写入权限。
 
 ## 更新、停机和诊断
 

@@ -226,6 +226,25 @@ impl Default for PanelState {
     }
 }
 impl PanelState {
+    async fn wait_billable(&self) {
+        timeout(Duration::from_secs(8), async {
+            loop {
+                let notified = self.changed.notified();
+                if self
+                    .traffic
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|body| !body["data"].as_array().unwrap().is_empty())
+                {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("billable traffic did not arrive");
+    }
     fn traffic(&self) -> Vec<Value> {
         self.traffic.lock().unwrap().clone()
     }
@@ -314,7 +333,7 @@ async fn traffic(State(state): State<Arc<PanelState>>, Json(body): Json<Value>) 
     let billable = !body["data"].as_array().unwrap().is_empty();
     state.traffic.lock().unwrap().push(body);
     state.changed.notify_waiters();
-    if state.hold_traffic_response.load(Ordering::SeqCst) {
+    if billable && state.hold_traffic_response.load(Ordering::SeqCst) {
         state.release.acquire().await.unwrap().forget();
     }
     if billable && state.unknown_traffic_response.swap(false, Ordering::SeqCst) {
@@ -579,13 +598,21 @@ async fn listener_reload_does_not_cancel_an_inflight_traffic_report() {
         .replace("request_timeout_secs=1", "request_timeout_secs=5")
         .replace("stale_secs=4", "stale_secs=12");
     std::fs::write(&f.config_path, text).unwrap();
-    let process = f.start().await;
     f.panel
         .state
         .hold_traffic_response
         .store(true, Ordering::SeqCst);
+    let process = f.start().await;
     transfer(&f).await;
-    f.panel.state.wait_traffic(1).await;
+    f.panel.state.wait_billable().await;
+    let held: Vec<_> = f
+        .panel
+        .state
+        .traffic()
+        .into_iter()
+        .filter(|body| !body["data"].as_array().unwrap().is_empty())
+        .collect();
+    assert_eq!(held, [json!({"data":[{"user_id":7,"u":6,"d":8}]})]);
     let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = reserved.local_addr().unwrap();
     drop(reserved);
@@ -603,16 +630,20 @@ async fn listener_reload_does_not_cancel_an_inflight_traffic_report() {
     f.panel.state.release.add_permits(1);
     process.events.wait("traffic_acknowledged", 2).await;
     process.stop().await;
-    let total = f
+    let reports: Vec<_> = f
         .panel
         .state
         .traffic()
-        .iter()
-        .flat_map(|v| v["data"].as_array().unwrap())
-        .fold((0, 0), |(u, d), v| {
-            (u + v["u"].as_u64().unwrap(), d + v["d"].as_u64().unwrap())
-        });
-    assert_eq!(total, (12, 16));
+        .into_iter()
+        .filter(|body| !body["data"].as_array().unwrap().is_empty())
+        .collect();
+    assert_eq!(
+        reports,
+        vec![
+            json!({"data":[{"user_id":7,"u":6,"d":8}]}),
+            json!({"data":[{"user_id":7,"u":6,"d":8}]})
+        ]
+    );
     let summary = f.journal().unwrap().summary().unwrap();
     assert_eq!((summary.pending, summary.quarantined), (0, 0));
 }
@@ -637,6 +668,7 @@ async fn automatic_journal_path_runs_accounts_and_reopens_on_restart() {
         .join(format!("traffic-{}.db", f.config.scope()));
     assert!(!f.config.state.database.exists());
     let process = f.start().await;
+    assert!(matches!(f.journal(), Err(JournalError::Locked)));
     transfer(&f).await;
     process.stop().await;
     assert!(f.config.state.database.is_file());
@@ -645,6 +677,7 @@ async fn automatic_journal_path_runs_accounts_and_reopens_on_restart() {
     let reports = f.panel.state.traffic();
     assert_eq!(reports, [json!({"data":[{"user_id":7,"u":6,"d":8}]})]);
     let restarted = f.start().await;
+    assert!(matches!(f.journal(), Err(JournalError::Locked)));
     restarted.stop().await;
     assert_eq!(f.panel.state.traffic(), reports);
 }
