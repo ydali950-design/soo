@@ -7,6 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod flat;
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -149,9 +151,12 @@ fn yes() -> bool {
 impl Config {
     pub fn load(path: &Path) -> Result<Self, Error> {
         let raw = read_limited(path, 256 * 1024)?;
-        let mut config: Self =
-            toml::from_str(std::str::from_utf8(&raw).map_err(|_| Error::Config)?)
-                .map_err(|_| Error::Config)?;
+        let text = std::str::from_utf8(&raw).map_err(|_| Error::Config)?;
+        let mut config: Self = if path.extension() == Some(std::ffi::OsStr::new("conf")) {
+            flat::parse(text)?
+        } else {
+            toml::from_str(text).map_err(|_| Error::Config)?
+        };
         config.validate()?;
         let parent = path.parent().unwrap_or(Path::new("."));
         for file in [
@@ -185,6 +190,7 @@ impl Config {
             || !(1..=60).contains(&s.handshake_timeout_secs)
             || !(1..=60).contains(&s.connect_timeout_secs)
             || s.idle_timeout_secs > 604800
+            || (s.idle_timeout_secs == 0 && s.udp_idle_timeout_secs.is_none())
             || s.udp_idle_timeout_secs
                 .is_some_and(|v| !(1..=604800).contains(&v))
             || !(1..=256).contains(&s.max_udp_targets)

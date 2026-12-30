@@ -2,6 +2,8 @@
 
 新配置采用 `.conf` 文件，每行一个 `key=value`；原 `.toml` 继续支持。字段区分大小写，不猜别名。整行 `#` 注释、空行、CRLF和UTF-8 BOM可以使用；值是等号后的原始文本，仅去除两端空白，不执行变量替换，不把值中的 `#` 或 `=` 当成分隔符，不需要引号。
 
+示例：[VMess](../examples/soo.conf)、[SSR](../examples/soo-ssr.conf)、[Trojan](../examples/soo-trojan.conf)。[测试与审计记录](FLAT_CONFIG_ACCEPTANCE.md)。
+
 这是soo配置格式与已实现功能的字段兼容，不代表完整soga功能复刻。未知项、重复项、未实现的功能和不支持的组合明确报错，日志只含行号、已知字段名和固定原因，不回显配置值。
 
 ## 字段契约
@@ -24,8 +26,10 @@
 - 支持已核实的旧IP限制字段`redis_enable/addr/password/db/tls`及`conn_limit_expiry`。新IP字段任一出现时按文档优先新配置，不读取旧字段作回退；旧字段仍须格式正确。
 - soo目前使用一个协调器，已开启项目必须使用相同Redis地址、密码、数据库与TLS设置；不同服务配置明确拒绝。`redis_tcp_limit_enable=true`对应的仅TCP连接计数尚未实现，明确拒绝；false可填写。现有soo跨节点连接/关联总限额可用`soo_redis_max_connections_per_user`，它不是soga的仅TCP限额。
 - 还可用`soo_redis_url_env`替代地址/密码等连接项，不能混写；该项只有启用限制时使用。`soo_redis_namespace`在启用时必须填写，同面板的soo节点共用，不同面板隔离；不与soga共享内部Redis数据格式。
+- 单独启用`soo_redis_max_connections_per_user`时必须使用`soo_redis_url_env`；已有启用的IP或速度组时可沿用该组连接信息。只填写连接信息、各限制均未开启时不建立协调器。
 - `redis_ip_limit_expiry`/`conn_limit_expiry`映射现有租约期限，默认60秒，范围10..120。`soo_redis_timeout_secs`默认3秒，范围1..10，三倍超时必须小于租约期限。
 - 不支持`redis_speed_limit_sync_interval`配置，soo使用现有连续限速协调器；Redis故障仍按现有本机降级与后台恢复处理。
+- 同一namespace的soo节点先统一升级，再启用独立IP/速度开关。旧版本无法识别不占IP名额的会话元数据，混跑会触发协调故障降级；更新后允许各节点独立选择开关。
 
 ## 不支持的配置
 

@@ -2,7 +2,7 @@
 
 适用于有 systemd 的 Linux 主机。先在目标架构构建 release 二进制，或下载已通过 CI 的对应架构产物；不要在 Linux 上使用 Windows 二进制。这里提供安装步骤，不会自动执行生产部署。
 
-服务以独立非 root 用户 `soo` 运行，默认端口 `8443`，不需要网络管理或低端口绑定权限。示例仅监听 IPv4；需要 IPv6 时明确修改 `server.listen` 并验收系统的双栈行为。
+服务以独立非 root 用户 `soo` 运行，默认端口 `8443`，不需要网络管理或低端口绑定权限。示例仅监听 IPv4；需要 IPv6 时明确修改 `listen`（IP）和`soo_listen_port`（端口） 并验收系统的双栈行为。
 
 ## 首次安装
 
@@ -12,7 +12,7 @@
 sudo useradd --system --user-group --home-dir /var/lib/soo --shell /usr/sbin/nologin soo
 sudo install -o root -g root -m 0755 target/release/soo /usr/local/bin/soo
 sudo install -d -o root -g soo -m 0750 /etc/soo /etc/soo/tls
-sudo install -o root -g soo -m 0640 examples/config.toml /etc/soo/config.toml
+sudo install -o root -g soo -m 0640 examples/soo-trojan.conf /etc/soo/soo.conf
 sudo install -o root -g soo -m 0640 examples/routes.toml /etc/soo/routes.toml
 sudo install -o root -g root -m 0600 deploy/soo.env.example /etc/soo/soo.env
 sudo install -o root -g root -m 0644 deploy/soo.service /etc/systemd/system/soo.service
@@ -21,20 +21,20 @@ sudo install -o root -g root -m 0644 deploy/soo.service /etc/systemd/system/soo.
 使用管理员编辑器填写配置和密钥，不要把密钥放入 shell 命令参数或提交仓库：
 
 ```sh
-sudoedit /etc/soo/config.toml
+sudoedit /etc/soo/soo.conf
 sudoedit /etc/soo/soo.env
 ```
 
 在 `soo.env` 中填写 `SOO_PANEL_KEY=...`。这是 systemd 环境文件，不执行 shell，不要写 `export` 或命令替换。root 管理的 systemd 读取 `0600` 文件后，将变量传给服务进程；`soo` 用户不需要直接读取该环境文件。
 
-`base_url` 使用自己的 HTTPS 面板根地址，`node_id` 对应已配置的 Trojan TLS 节点。节点订阅里的客户端地址与端口应指向本机和 `8443`。面板 API 需要允许节点访问 `/mod_mu` 接口，不能套用仅放行 `/api/client/v1/` 的客户端入口规则。
+`webapi_url` 使用自己的 HTTPS 面板根地址，`node_id` 对应已配置的 Trojan TLS 节点。节点订阅里的客户端地址与端口应指向本机和 `8443`。面板 API 需要允许节点访问 `/mod_mu` 接口，不能套用仅放行 `/api/client/v1/` 的客户端入口规则。
 
 自行提供有效证书及匹配私钥；以下 `/path/to/...` 是要替换的输入文件路径：
 
 ```sh
 sudo install -o root -g soo -m 0640 /path/to/fullchain.pem /etc/soo/tls/fullchain.pem
 sudo install -o root -g soo -m 0640 /path/to/privkey.pem /etc/soo/tls/privkey.pem
-sudo -u soo /usr/local/bin/soo check --config /etc/soo/config.toml
+sudo -u soo /usr/local/bin/soo check --config /etc/soo/soo.conf
 sudo systemd-analyze verify /etc/systemd/system/soo.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now soo
@@ -57,14 +57,14 @@ sudo systemctl status soo --no-pager
 
 `ProtectSystem=strict` 将常规文件系统设为只读，systemd 自动允许服务写入自己的 StateDirectory。`ProtectHome=true` 会阻止读取用户 home 下的证书；因此使用 `/etc/soo/tls`。`UMask=0077` 限制运行时新建文件的权限。
 
-保持 `state.database="/var/lib/soo/traffic.db"`，或同步调整服务允许写入的目录；不要只修改数据库路径后假定仍有写权限。不能让多个 soo 实例共用同一个账本。
+保持 `soo_state_database=/var/lib/soo/trojan-traffic.db`，或同步调整服务允许写入的目录；不要只修改数据库路径后假定仍有写权限。不能让多个 soo 实例共用同一个账本。
 
 ## 更新、停机和诊断
 
 ```sh
 sudo journalctl -u soo --since '10 minutes ago' --no-pager
 sudo systemctl stop soo
-sudo -u soo /usr/local/bin/soo batches --config /etc/soo/config.toml
+sudo -u soo /usr/local/bin/soo batches --config /etc/soo/soo.conf
 ```
 
 停止操作发送 SIGTERM，程序结束连接、隔离结果不确定的发送批次，并尝试最终落盘/上报。最终流量上报的网络等待最多 20 秒；超时后未发送批次仍保留为 `pending`。示例服务最多等待 120 秒；系统调用或磁盘故障导致停机超时后，systemd 仍可能强制结束进程，未落盘计量可能丢失，不能把有限停机时间当作绝对无损保证。
@@ -75,4 +75,10 @@ sudo -u soo /usr/local/bin/soo batches --config /etc/soo/config.toml
 
 新版本部署完成后至少验收：面板授权同步、真实客户端 TLS 校验、TCP 请求、UDP 请求、撤权断开、SIGTERM 停机及账本状态。示例和 CI 不代表生产环境已经通过这些验收。
 
-VMess/SSR 使用对应的 `server.protocol` 和独立面板节点ID。SSR需开放配置端口的TCP和UDP，且不需要Trojan证书。共享限制启用时，将 `SOO_REDIS_URL` 放入权限受限的 `soo.env`；Redis使用专用实例、设置 `maxmemory-policy noeviction` 并监控内存，跨主机使用证书验证的TLS连接。不同面板不能共用 `distributed.namespace`。Redis不可达、超时或元数据不一致时自动降级为本机限制，已有连接继续，新连接按本机限额准入；故障期间跨节点总额度不能保证。后台恢复后自动登记存续会话，不要求客户端重连；查看固定类别的降级/恢复事件，并对实际代理流量及远端租约计数进行验收。
+VMess/SSR 使用对应的 `server_type` 和独立面板节点ID。SSR需开放配置端口的TCP和UDP，且不需要Trojan证书。共享限制启用时，将 `SOO_REDIS_URL` 放入权限受限的 `soo.env`；Redis使用专用实例、设置 `maxmemory-policy noeviction` 并监控内存，跨主机使用证书验证的TLS连接。不同面板不能共用 `soo_redis_namespace`。Redis不可达、超时或元数据不一致时自动降级为本机限制，已有连接继续，新连接按本机限额准入；故障期间跨节点总额度不能保证。后台恢复后自动登记存续会话，不要求客户端重连；查看固定类别的降级/恢复事件，并对实际代理流量及远端租约计数进行验收。
+
+## 已有TOML部署升级
+
+同一面板和节点只转换配置格式时，`soo_state_database`必须沿用原`state.database`解析后的实际路径。不要直接套用新示例的账本文件名；旧文件中的pending/quarantined不能遗留或用空库替代。
+
+已有服务可继续指向原config.toml，无需强制转换。新systemd模板指向soo.conf；升级前先准备该文件并运行check，或保留原ExecStartPre/ExecStart路径。不要仅替换服务模板后重启。平铺字段和暂未支持项见[配置说明](../docs/FLAT_CONFIG.md)。VMess/SSR分别选择examples/soo.conf或examples/soo-ssr.conf，并使用独立账本。Redis开关必须显式启用，仅填写SOO_REDIS_URL不会启用共享限制。

@@ -129,8 +129,11 @@ pub fn check(config: &Config) -> Result<(), String> {
 }
 pub async fn run(config: Config, shutdown: CancellationToken) -> Result<(), String> {
     check(&config)?;
-    let key = std::env::var(&config.panel.key_env)
-        .map_err(|_| "panel_key_environment_missing".to_string())?;
+    let key = match &config.panel.key {
+        Some(key) => key.clone(),
+        None => std::env::var(&config.panel.key_env)
+            .map_err(|_| "panel_key_environment_missing".to_string())?,
+    };
     if key.is_empty() {
         return Err("panel_key_environment_empty".into());
     }
@@ -188,9 +191,14 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<(), Stri
     users
         .apply(snapshot.users, node.speed_mbps)
         .map_err(|e| e.to_string())?;
-    let distributed = if let Some(configured) = &config.distributed {
-        let url = std::env::var(&configured.url_env)
-            .map_err(|_| "distributed_url_missing".to_string())?;
+    let distributed = if let Some(configured) = config.distributed.as_ref().filter(|configured| {
+        configured.ip_limit || configured.speed_limit || configured.max_connections_per_user != 0
+    }) {
+        let url = match &configured.url {
+            Some(url) => url.clone(),
+            None => std::env::var(&configured.url_env)
+                .map_err(|_| "distributed_url_missing".to_string())?,
+        };
         Some(server::SharedLimits {
             coordinator: crate::distributed::Coordinator::new(
                 &url,
@@ -200,6 +208,8 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<(), Stri
             )
             .map_err(|e| e.to_string())?,
             max_connections: configured.max_connections_per_user,
+            ip_limit: configured.ip_limit,
+            speed_limit: configured.speed_limit,
         })
     } else {
         None

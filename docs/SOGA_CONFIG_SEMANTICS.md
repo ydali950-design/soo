@@ -21,6 +21,7 @@
 
 ## 对 soo 迁移判断的修正
 
+- soo已提供[整份key=value配置](FLAT_CONFIG.md)，TCP、SSR原生UDP接收分别使用`proxy_protocol`、`udp_proxy_protocol`，`force_proxy_protocol`只约束已开启的方向。旧TOML仍兼容；格式兼容不代表原soga的全部能力已实现。
 - soo 的 `optional` 入站 PROXY 模式对应“接收已开、强制未开”的直连与中转混用行为，不能映射成 `required`。按用户新要求，`trusted_cidrs` 省略或空列表允许任意来源发送合法头部，非空列表才限制中转IP。头部声明来源用于IP策略但不替代用户凭据认证。实现和验证状态见 [可选 PROXY 模式](PROXY_OPTIONAL_ACCEPTANCE.md)。
 - BT 禁止是实际配置差异，soo 目前尚未实现等价检测。不能因原自定义规则文件为空就认定该能力未开启。
 - SSR 设备数限制与 soo 当前按来源 IP 的限额不同；SSR 重放保护中的 client ID 不等同设备配额实现。

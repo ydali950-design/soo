@@ -198,7 +198,8 @@ async fn independent_runtime_optional_proxy_mixed_connections_and_datagrams() {
     let binary = std::env::var_os("SOO_TEST_MIHOMO").expect("SOO_TEST_MIHOMO is required");
     let mut results = Vec::new();
     for case in [Case::VmessAes, Case::VmessChacha, Case::Ssr, Case::Trojan] {
-        let fixture = Fixture::new_optional_proxy(case, Path::new(&binary)).await;
+        let mut fixture = Fixture::new_optional_proxy(case, Path::new(&binary)).await;
+        fixture.use_flat_config(true, true, false);
         let process = fixture.start().await;
         let relay_v1 = ProxyStreamRelay::start(fixture.address(), 1).await;
         let relay_v2 = ProxyStreamRelay::start(fixture.address(), 2).await;
@@ -251,7 +252,7 @@ async fn independent_runtime_optional_proxy_mixed_connections_and_datagrams() {
             "{} mixed payload billing mismatch",
             case.name()
         );
-        results.push(json!({"protocol":case.name(),"proxy_mode":"optional","trusted_cidrs":[],"tcp_paths":["direct","v1","v2"],"udp_payload_bytes_each_direction":udp_bytes,
+        results.push(json!({"protocol":case.name(),"configuration_format":"soga-conf","proxy_mode":"optional","trusted_cidrs":[],"tcp_paths":["direct","v1","v2"],"udp_payload_bytes_each_direction":udp_bytes,
             "mixed_datagrams":mixed_datagrams,"expected_bytes_each_direction":expected,"reported_bytes":fixture.panel.totals(),
             "traffic_requests":fixture.panel.traffic(),"journal_empty":true}));
     }
@@ -368,4 +369,69 @@ async fn independent_runtime_sustained_30_seconds_eight_connections() {
     report.as_object_mut().unwrap().remove("active_protocol");
     std::fs::write(&report_path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     println!("runtime_sustained_report {}", report_path.display());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires independent SOO_TEST_MIHOMO; flat config SSR TCP/UDP switches"]
+async fn independent_runtime_flat_config_separates_tcp_and_udp_proxy_switches() {
+    let binary = std::env::var_os("SOO_TEST_MIHOMO").expect("SOO_TEST_MIHOMO is required");
+    let mut results = Vec::new();
+    for tcp_enabled in [true, false] {
+        let mut fixture = Fixture::new(Case::Ssr, Path::new(&binary)).await;
+        fixture.use_flat_config(tcp_enabled, !tcp_enabled, true);
+        let process = fixture.start().await;
+        let tcp_relay = if tcp_enabled {
+            Some(ProxyStreamRelay::start(fixture.address(), 2).await)
+        } else {
+            None
+        };
+        let mut tcp_peer = fixture
+            .peer_via_port(
+                tcp_relay
+                    .as_ref()
+                    .map_or(fixture.address().port(), |relay| relay.address.port()),
+            )
+            .await;
+        timeout(Duration::from_secs(30), performance(tcp_peer.address, 1))
+            .await
+            .expect("flat configuration TCP deadline");
+        let udp_relay = if tcp_enabled {
+            None
+        } else {
+            Some(ProxyDatagramRelay::start(fixture.address(), 3).await)
+        };
+        let mut udp_peer = fixture
+            .peer_via_port(
+                udp_relay
+                    .as_ref()
+                    .map_or(fixture.address().port(), |relay| relay.address.port()),
+            )
+            .await;
+        let udp_bytes = timeout(Duration::from_secs(20), udp_echo(udp_peer.address))
+            .await
+            .expect("flat configuration UDP deadline");
+        assert_eq!(udp_bytes, 1242);
+        let headers = if let Some(relay) = udp_relay {
+            let stats = relay.finish().await;
+            assert_eq!(stats, (3, 3, 84));
+            stats.2
+        } else {
+            0
+        };
+        tcp_peer.stop().await;
+        udp_peer.stop().await;
+        if let Some(relay) = tcp_relay {
+            relay.stop().await;
+        }
+        process.stop().await;
+        fixture.assert_empty_journal();
+        let expected = support_runtime::BYTES_PER_CONNECTION as u64 + udp_bytes;
+        assert_eq!(fixture.panel.totals(), (expected, expected));
+        results.push(json!({"proxy_protocol":tcp_enabled,"udp_proxy_protocol":!tcp_enabled,"force_proxy_protocol":true,"udp_proxy_header_bytes_not_billed":headers,"expected_bytes_each_direction":expected,"reported_bytes":fixture.panel.totals(),"journal_empty":true}));
+    }
+    let report = json!({"kind":"flat-config-independent-proxy-directions","metadata":support_runtime::metadata(Path::new(&binary)),"results":results});
+    if let Some(path) = std::env::var_os("SOO_TEST_RUNTIME_FLAT_REPORT") {
+        std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+    }
+    println!("runtime_flat_config_acceptance {report}");
 }

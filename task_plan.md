@@ -22,6 +22,11 @@
 - [x] 6.3 Astra Ultra只读核验：三个开关分别控制TCP/UDP和已开启方向的强制头，当前实现需拆分方向；不是单纯别名替换。
 - [x] 用户选择A：整份配置；保留现有TOML兼容，明确拒绝新旧冲突配置。不要求原soga.conf无修改直接启动，也不静默放弃现有迁移差异。
 - [ ] 按确认范围实现、补回归、交叉审计并验证。
+  - 公共接口基准`c659dc4061ec64dc622b286397fe8d418907088f`；`cargo check --locked --all-targets`通过。
+  - flat_parser：分支`codex/20261230-164941/flat_parser`，Worktree `C:\Users\barne\.codex\worktrees\parallel\soo\20261230-164941\flat_parser`；仅`src/config/flat.rs`及内部测试，无实现依赖。解析合同见docs/FLAT_CONFIG.md，主任务接入后执行配置回归。
+  - flat_runtime：分支`codex/20261230-164941/flat_runtime`，Worktree同运行目录下`flat_runtime`；仅`src/server.rs`、`src/server_tests.rs`、`tests/server.rs`、`tests/support_server/redis.rs`和可选新增`tests/support_server/config_switches.rs`。负责UDP开关/时限与Redis IP/速度开关，主任务负责daemon初始化。运行server回归与fmt，最终全量由主任务执行。
+  - 两任务均不修改依赖、锁文件、计划、远程或其他文件；仅提交，主任务统一审查cherry-pick、验证和清理。
+  - 审计发现同namespace混合开关必须隔离计数与执行，已扩展flat_runtime允许范围到`src/users.rs`、`src/distributed/`和`tests/distributed_redis.rs`：速度关闭跳过共享RATE但保留本机限速，IP关闭不登记共享IP名额，补混配及恢复回归。主任务不写此范围。
 
 ## 新增：PROXY来源白名单可选
 - [x] 读取现有配置、三个入站入口、测试及文档，确认修改范围。

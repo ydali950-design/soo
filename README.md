@@ -58,7 +58,31 @@ cargo +1.96.0 build --release --locked
 
 ## 配置
 
-从 [examples/config.toml](examples/config.toml) 和 [examples/routes.toml](examples/routes.toml) 开始；Linux 服务的完整安装步骤见 [deploy/README.md](deploy/README.md)。示例域名使用 `.invalid`，必须替换为自己的面板和节点配置。
+主配置使用与soga相同的逐行 `key=value` 格式。选择 [VMess示例](examples/soo.conf)、[SSR示例](examples/soo-ssr.conf) 或 [Trojan示例](examples/soo-trojan.conf)，保存为 `soo.conf`。完整字段、Redis开关和兼容边界见 [平铺配置说明](docs/FLAT_CONFIG.md)，安装步骤见 [deploy/README.md](deploy/README.md)。示例域名使用 `.invalid`，必须替换为自己的面板和节点配置。
+
+```ini
+type=sspanel-uim
+api=webapi
+server_type=v2ray
+node_id=1
+webapi_url=https://panel.example.invalid/
+soo_webapi_key_env=SOO_PANEL_KEY
+listen=0.0.0.0
+soo_listen_port=20111
+soo_state_database=/var/lib/soo/traffic.db
+proxy_protocol=true
+udp_proxy_protocol=false
+force_proxy_protocol=false
+```
+
+可以删除 `soo_webapi_key_env` 改填 `webapi_key`，二者不能混写。填写密钥后的配置仅保存在受限的服务器文件中，不提交仓库。`check` 不联网、不读取环境密钥；启动才实际认证面板。
+
+```sh
+soo check --config /etc/soo/soo.conf
+soo run --config /etc/soo/soo.conf
+```
+
+原 [TOML配置](examples/config.toml) 继续兼容，按原路径启动即可。以下字段名说明针对旧TOML；新格式的对应字段见上方说明。
 
 - `panel.base_url` 为面板 HTTPS 根地址，例如 `https://panel.example.invalid/`；不能包含 `/mod_mu`、账号、query 或 fragment。程序按固定契约拼接接口，不跟随重定向，也不使用系统代理。
 - `panel.key_env` 只填环境变量名。密钥通过该变量传入，配置文件中没有明文 `key` 字段。生产保持 `allow_http_loopback = false`；该开关只允许测试环境的 HTTP 回环 IP。
@@ -122,7 +146,7 @@ soo check --config /etc/soo/config.toml
 Linux 使用 `systemctl stop soo` 发送 SIGTERM；前台运行可使用 Ctrl+C。程序停止接收连接、撤权并尝试最后一次落盘和上报，最终流量上报的网络等待最多 `20` 秒；超时只隔离已经进入发送阶段的批次，未发送的 `pending` 保留。不要用 `kill -9` 代替正常停机。停止后可查看账本：
 
 ```sh
-sudo -u soo /usr/local/bin/soo batches --config /etc/soo/config.toml
+sudo -u soo /usr/local/bin/soo batches --config /etc/soo/soo.conf
 ```
 
 输出 `pending=<数量> quarantined=<数量>`。该命令持有独占锁，运行服务期间调用会失败；它会将遗留的发送中批次标记为待核对。备份或人工检查数据库前停止服务，并保留账本文件及备份，不在运行中复制或编辑数据库。

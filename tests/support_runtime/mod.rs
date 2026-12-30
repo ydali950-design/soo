@@ -394,6 +394,18 @@ database='traffic.sqlite3'
             .map(|dir| dir.join("daemon.log"));
         Process::start(&self.config_path, log.as_deref(), self.redis_url.as_deref()).await
     }
+    pub fn use_flat_config(&mut self, tcp: bool, udp: bool, force: bool) {
+        let server_type = match self.case {
+            Case::VmessAes | Case::VmessChacha => "v2ray",
+            Case::Ssr => "ssr",
+            Case::Trojan => "trojan",
+        };
+        self.config_path = self.files.path().join("soo.conf");
+        std::fs::write(&self.config_path, format!(
+            "type=sspanel-uim\napi=webapi\nserver_type={server_type}\nnode_id=42\nwebapi_url={}\nwebapi_key={KEY}\nlisten=127.0.0.1\nsoo_listen_port={}\nsoo_state_database=traffic.sqlite3\ncert_file=server.pem\nkey_file=server.key\nssr_cid_limit=false\nproxy_protocol={tcp}\nudp_proxy_protocol={udp}\nforce_proxy_protocol={force}\ncheck_interval=60\nsubmit_interval={}\nsoo_request_timeout_secs=5\nsoo_stale_secs=180\nsoo_allow_http_loopback=true\nban_private_ip=false\ntcp_timeout=1\nudp_timeout=1\nsoo_max_connections=64\nsoo_handshake_timeout_secs=15\nsoo_connect_timeout_secs=15\nsoo_max_udp_targets=8\nsoo_max_udp_sockets=16\n", self.panel.url, self.config.server.listen.port(), self.config.panel.report_secs
+        )).unwrap();
+        self.config = Config::load(&self.config_path).unwrap();
+    }
     pub fn enable_redis(&mut self, url: String) {
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()

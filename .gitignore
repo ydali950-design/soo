@@ -7,5 +7,7 @@
 *.pem
 *.key
 /config.toml
+/soo.conf
+/soo-*.conf
 /reference/
 *.log

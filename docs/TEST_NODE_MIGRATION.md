@@ -15,7 +15,7 @@
 
 | 原配置或现场事实 | soo 对照及待确认内容 |
 | --- | --- |
-| `proxy_protocol=true`，未配置 `force_proxy_protocol` | 文档默认 force=false，接收不等于强制中转。soo 使用 `optional` 兼容同端口直连/中转；按用户要求可省略 `trusted_cidrs` 接受任意来源合法头部，非空列表才限制来源。验收状态见 [可选 PROXY 模式](PROXY_OPTIONAL_ACCEPTANCE.md)。旧 `tunnel_proxy_protocol` 不能作为隧道在用或 UDP 已启用的证据；soo 当前 TCP/SSR UDP 共用这一模式配置。 |
+| `proxy_protocol=true`，未配置 `force_proxy_protocol` | 文档默认 force=false，接收不等于强制中转。soo 使用 `optional` 兼容同端口直连/中转；按用户要求可省略来源白名单接受任意来源合法头部，非空列表才限制来源。新 `.conf` 的 `proxy_protocol`、`udp_proxy_protocol` 分别控制 TCP 和 SSR 原生 UDP；旧 TOML 只有省略 `server.udp_proxy_protocol` 时才沿用 TCP 配置。验收状态见 [可选 PROXY 模式](PROXY_OPTIONAL_ACCEPTANCE.md)。旧 `tunnel_proxy_protocol` 不能作为隧道在用或 UDP 已启用的证据。 |
 | `forbidden_bit_torrent=true` | soo 当前未实现等价 BT 流量识别/禁止，不能静默取消。需要保留该能力后切换，或用户明确允许仅测试机暂不限制 BT。 |
 | `submit_alive_ip_min_traffic=30` | 已确认每上报周期用户流量不足 30 KB 时不上报其在线 IP；soo 目前没有该过滤，属于明确差异。 |
 | `ssr_cid_limit=true` | 已确认 SSR 协议单端口按设备数限制，关闭才改为 IP 数；soo 的来源 IP、连接数和撤权控制不能替代该设备计数。 |

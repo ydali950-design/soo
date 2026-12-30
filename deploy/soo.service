@@ -1,5 +1,5 @@
 [Unit]
-Description=soo native Trojan TLS node
+Description=soo native SSPanel node
 Wants=network-online.target
 After=network-online.target
 
@@ -12,8 +12,8 @@ WorkingDirectory=/var/lib/soo
 StateDirectory=soo
 StateDirectoryMode=0700
 UMask=0077
-ExecStartPre=/usr/local/bin/soo check --config /etc/soo/config.toml
-ExecStart=/usr/local/bin/soo run --config /etc/soo/config.toml
+ExecStartPre=/usr/local/bin/soo check --config /etc/soo/soo.conf
+ExecStart=/usr/local/bin/soo run --config /etc/soo/soo.conf
 Restart=on-failure
 RestartSec=5s
 KillSignal=SIGTERM

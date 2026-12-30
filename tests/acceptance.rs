@@ -1,7 +1,7 @@
 //! Full daemon acceptance in isolated child processes; every endpoint and key is synthetic.
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Query, State},
     routing::{get, post},
 };
 use serde_json::{Value, json};
@@ -14,6 +14,7 @@ use soo::{
     protocol,
 };
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
@@ -141,6 +142,7 @@ impl Process {
                 control.local_addr().unwrap().to_string(),
             )
             .env("SOO_ACCEPTANCE_KEY", "synthetic-acceptance-key")
+            .env_remove("SOO_DISABLED_REDIS_ACCEPTANCE_URL")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -193,6 +195,7 @@ impl Process {
 }
 
 struct PanelState {
+    keys: Mutex<Vec<String>>,
     node_protocol: AtomicU8,
     // 0 = authorized, 1 = disabled node, 2 = failed refresh, 3 = empty user list.
     users: AtomicU8,
@@ -205,6 +208,7 @@ struct PanelState {
 impl Default for PanelState {
     fn default() -> Self {
         Self {
+            keys: Mutex::new(Vec::new()),
             node_protocol: AtomicU8::new(14),
             users: AtomicU8::new(0),
             unknown_traffic_response: AtomicBool::new(false),
@@ -258,7 +262,15 @@ impl Drop for Panel {
         self.task.abort();
     }
 }
-async fn node(State(state): State<Arc<PanelState>>) -> Json<Value> {
+async fn node(
+    State(state): State<Arc<PanelState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    state
+        .keys
+        .lock()
+        .unwrap()
+        .push(query.get("key").unwrap().clone());
     let sort = state.node_protocol.load(Ordering::SeqCst);
     let server = if sort == 11 {
         "localhost;443;0;tcp;;"
@@ -269,7 +281,15 @@ async fn node(State(state): State<Arc<PanelState>>) -> Json<Value> {
         json!({"ret":1,"data":{"sort":sort,"type":"ss-panel-v3-mod_Uim","node_speedlimit":0,"server":server}}),
     )
 }
-async fn users(State(state): State<Arc<PanelState>>) -> Json<Value> {
+async fn users(
+    State(state): State<Arc<PanelState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    state
+        .keys
+        .lock()
+        .unwrap()
+        .push(query.get("key").unwrap().clone());
     Json(match state.users.load(Ordering::SeqCst) {
         0 => {
             json!({"ret":1,"data":[{"id":7,"is_multi_user":0,"uuid":UUID,"sha224uuid":credential(),"node_speedlimit":0,"node_connector":0,"forbidden_ip":"","forbidden_port":"","disconnect_ip":""}]})
@@ -436,6 +456,62 @@ async fn transfer(f: &Fixture) {
         .unwrap()
         .unwrap();
     assert_eq!(bytes, b"download");
+}
+
+#[tokio::test]
+async fn flat_configuration_authenticates_relays_and_accounts_with_both_secret_sources() {
+    for (entry, expected_key) in [
+        (
+            "webapi_key=inline-synthetic#=+&credential",
+            "inline-synthetic#=+&credential",
+        ),
+        (
+            "soo_webapi_key_env=SOO_ACCEPTANCE_KEY",
+            "synthetic-acceptance-key",
+        ),
+    ] {
+        let mut f = Fixture::new(60, None).await;
+        f.config_path = f.files.path().join("soo.conf");
+        std::fs::write(&f.config_path, format!(
+            "type=sspanel-uim\napi=webapi\nserver_type=trojan\nnode_id=42\nwebapi_url={}\n{entry}\nlisten=127.0.0.1\nsoo_listen_port={}\nsoo_state_database=traffic.sqlite3\ncert_file=certificate.pem\nkey_file=private-key.pem\nsoo_request_timeout_secs=1\ncheck_interval=1\nsubmit_interval=60\nsoo_stale_secs=4\nsoo_allow_http_loopback=true\nban_private_ip=false\ntcp_timeout=1\nudp_timeout=1\n",
+            f.panel.url, f.config.server.listen.port(),
+        )).unwrap();
+        f.config = Config::load(&f.config_path).unwrap();
+        let process = f.start().await;
+        transfer(&f).await;
+        process.stop().await;
+        let keys = f.panel.state.keys.lock().unwrap();
+        assert!(!keys.is_empty());
+        assert!(keys.iter().all(|key| key == expected_key));
+        let traffic = f.panel.state.traffic();
+        let (upload, download) = traffic
+            .iter()
+            .flat_map(|request| request["data"].as_array().unwrap())
+            .fold((0, 0), |(u, d), row| {
+                (
+                    u + row["u"].as_u64().unwrap(),
+                    d + row["d"].as_u64().unwrap(),
+                )
+            });
+        assert_eq!((upload, download), (6, 8));
+        let summary = f.journal().unwrap().summary().unwrap();
+        assert_eq!((summary.pending, summary.quarantined), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn explicitly_disabled_toml_redis_does_not_require_a_connection_url() {
+    use std::io::Write;
+    let f = Fixture::new(60, None).await;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&f.config_path)
+        .unwrap();
+    writeln!(file, "\n[distributed]\nurl_env='SOO_DISABLED_REDIS_ACCEPTANCE_URL'\nnamespace='disabled-acceptance'\nip_limit=false\nspeed_limit=false\nmax_connections_per_user=0").unwrap();
+    drop(file);
+    let process = f.start().await;
+    transfer(&f).await;
+    process.stop().await;
 }
 
 #[tokio::test]
