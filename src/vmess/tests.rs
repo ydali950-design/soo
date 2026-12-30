@@ -76,7 +76,7 @@ impl Drop for TracedIo {
 }
 
 #[tokio::test]
-async fn tcp_prefetch_starts_after_auth_and_retains_coalesced_frames() {
+async fn authenticated_tcp_udp_reads_preserve_record_boundaries() {
     for name in ["aes_tcp_padded", "chacha_tcp_padded", "aes_udp_padded"] {
         let case = CASES.iter().find(|c| c.name == name).unwrap();
         let (mut client, server) = tokio::io::duplex(65536);
@@ -101,15 +101,18 @@ async fn tcp_prefetch_starts_after_auth_and_retains_coalesced_frames() {
         assert!(!trace.lock().unwrap().requests.contains(&(16 * 1024)));
         match session.channel {
             Channel::Tcp(mut stream) => {
-                let before = trace.lock().unwrap().requests.len();
                 let mut first = [0; 11];
                 stream.read_exact(&mut first).await.unwrap();
                 assert_eq!(&first, b"wire-vector");
-                assert_eq!(trace.lock().unwrap().bytes, bytes.len());
+                assert_eq!(
+                    trace.lock().unwrap().bytes,
+                    header.len() + hex(case.body).len()
+                );
                 let mut rest = Vec::new();
                 stream.read_to_end(&mut rest).await.unwrap();
                 assert_eq!(rest, b"next");
-                assert_eq!(&trace.lock().unwrap().requests[before..], &[16 * 1024]);
+                assert_eq!(trace.lock().unwrap().bytes, bytes.len());
+                assert!(!trace.lock().unwrap().requests.contains(&(16 * 1024)));
                 assert!(!trace.lock().unwrap().dropped);
                 drop(stream);
             }
