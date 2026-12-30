@@ -524,6 +524,12 @@ impl ProxyStreamRelay {
         });
         Self { address, task }
     }
+    pub async fn stop(mut self) {
+        self.task.abort();
+        if let Err(error) = (&mut self.task).await {
+            assert!(error.is_cancelled(), "TCP test relay panicked: {error}");
+        }
+    }
 }
 impl Drop for ProxyStreamRelay {
     fn drop(&mut self) {
@@ -722,6 +728,13 @@ pub async fn udp_echo(mixed: SocketAddr) -> u64 {
             echo.send_to(&buf[..n], from).await.unwrap();
         }
     });
+    struct Abort(tokio::task::AbortHandle);
+    impl Drop for Abort {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _guard = Abort(backend.abort_handle());
     let (control, relay) = socks(mixed, 3, "127.0.0.1:0".parse().unwrap()).await;
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     udp.connect(relay).await.unwrap();

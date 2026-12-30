@@ -240,6 +240,8 @@ async fn independent_runtime_optional_proxy_mixed_connections_and_datagrams() {
         direct.stop().await;
         via_v1.stop().await;
         via_v2.stop().await;
+        relay_v1.stop().await;
+        relay_v2.stop().await;
         process.stop().await;
         fixture.assert_empty_journal();
         let expected = 3 * support_runtime::BYTES_PER_CONNECTION as u64 + udp_bytes;
@@ -254,7 +256,7 @@ async fn independent_runtime_optional_proxy_mixed_connections_and_datagrams() {
             "traffic_requests":fixture.panel.traffic(),"journal_empty":true}));
     }
     let report = json!({"kind":"optional-proxy-mixed-runtime-acceptance","metadata":support_runtime::metadata(Path::new(&binary)),
-        "scope":"synthetic loopback panel and independent client; source authorization covered by server integration tests","results":results});
+        "scope":"synthetic loopback panel and independent client; TCP source authorization covered by server integration tests; SSR UDP test verifies per-packet parsing, reply peer and billing","results":results});
     if let Some(path) = std::env::var_os("SOO_TEST_RUNTIME_OPTIONAL_PROXY_REPORT") {
         std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     }
