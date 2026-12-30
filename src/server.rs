@@ -627,7 +627,10 @@ async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     meter: &Meter,
     activity: &Activity,
 ) -> Result<(), Error> {
-    let mut buf = vec![0; 16 * 1024];
+    // Two 8100-byte SSR payloads avoid a third short frame after a full read.
+    // This also fits VMess's 16384-byte wire body with its 16-byte tag and
+    // at most 63 padding bytes. write_counted still confirms each flush.
+    let mut buf = vec![0; 16_200];
     loop {
         let n = r.read(&mut buf).await?;
         if n == 0 {
