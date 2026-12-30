@@ -337,9 +337,7 @@ impl Fixture {
             ProxyProtocolMode::Required => {
                 "[server.proxy_protocol]\nmode='required'\ntrusted_cidrs=['127.0.0.1/32']\n"
             }
-            ProxyProtocolMode::Optional => {
-                "[server.proxy_protocol]\nmode='optional'\ntrusted_cidrs=['127.0.0.1/32']\n"
-            }
+            ProxyProtocolMode::Optional => "[server.proxy_protocol]\nmode='optional'\n",
         };
         std::fs::write(
             &config_path,

@@ -91,6 +91,7 @@ pub enum ProxyProtocolMode {
 pub struct ProxyProtocolConfig {
     #[serde(default)]
     pub mode: ProxyProtocolMode,
+    // Omitted/empty allows headers from any peer; nonempty restricts source IPs.
     #[serde(default)]
     pub trusted_cidrs: Vec<IpNet>,
 }
@@ -183,11 +184,6 @@ impl Config {
         {
             return Err(Error::Config);
         }
-        if s.proxy_protocol.mode != ProxyProtocolMode::Disabled
-            && s.proxy_protocol.trusted_cidrs.is_empty()
-        {
-            return Err(Error::Config);
-        }
         if let Some(d) = &self.distributed
             && (d.url_env.is_empty()
                 || !d
@@ -228,7 +224,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn proxy_modes_require_explicit_trust_only_when_enabled() {
+    fn proxy_modes_allow_omitted_empty_or_explicit_source_lists() {
         let base = include_str!("../examples/config-vmess.toml");
         let default: Config = toml::from_str(base).unwrap();
         assert_eq!(
@@ -244,13 +240,16 @@ mod tests {
             let text = format!("{base}\n[server.proxy_protocol]\nmode='{mode}'\n");
             let config: Config = toml::from_str(&text).unwrap();
             assert_eq!(config.server.proxy_protocol.mode, expected);
-            assert_eq!(
-                config.validate().is_ok(),
-                expected == ProxyProtocolMode::Disabled
-            );
+            assert!(config.server.proxy_protocol.trusted_cidrs.is_empty());
+            config.validate().unwrap();
+            let empty: Config = toml::from_str(&(text.clone() + "trusted_cidrs=[]\n")).unwrap();
+            assert!(empty.server.proxy_protocol.trusted_cidrs.is_empty());
+            empty.validate().unwrap();
             let trusted: Config =
-                toml::from_str(&(text + "trusted_cidrs=['192.0.2.10/32']\n")).unwrap();
+                toml::from_str(&(text.clone() + "trusted_cidrs=['192.0.2.10/32']\n")).unwrap();
             trusted.validate().unwrap();
+            assert_eq!(trusted.server.proxy_protocol.trusted_cidrs.len(), 1);
+            assert!(toml::from_str::<Config>(&(text + "trusted_cidrs=['invalid']\n")).is_err());
         }
     }
 }

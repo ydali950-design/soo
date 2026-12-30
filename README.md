@@ -11,7 +11,7 @@ Rust 原生 SSPanel 节点服务端。代理数据由本进程处理，TLS 使�
 | 用户授权 | 同步用户、撤销连接、来源 IP 数限制、指定来源 IP 断开、目的 IP/端口限制 |
 | 限速 | 每用户及节点总限速；上下行共享额度，单位 Mbps，`0` 表示不限速 |
 | 跨节点 | 可选 Redis 共享来源 IP 数、连接数和用户上下行总速率；故障自动降级为本机限制，已有连接继续、新连接按本机限制准入 |
-| PROXY protocol | 可信来源白名单，TCP 入站 v1/v2；SSR UDP 入站 v2 DGRAM |
+| PROXY protocol | TCP 入站 v1/v2、SSR UDP 入站 v2 DGRAM；可混合直连，来源白名单可选 |
 | 出站 | `direct`、`redirect`，IPv4/IPv6 绑定和地址族优先顺序 |
 | 流量 | 计量转发成功的有效载荷字节，SQLite 账本记录待发送批次；不包含 TLS/协议封装开销 |
 | 运维 | 本地配置检查、JSON 日志、SIGTERM/Ctrl+C 停机、路由和证书定时重载 |
@@ -81,7 +81,7 @@ soo check --config /etc/soo/config.toml
 - VMess 仅支持 AEAD、`alterId=0`、原生 TCP、AES-128-GCM / ChaCha20-Poly1305，支持标准固定目标 UDP。未实现 TLS/WebSocket 等外层传输、XUDP、加密长度选项和无加密模式。单帧总长度上限 16384 字节，超过上限的 UDP 数据报会拒绝，不提供大包分片。
 - SSR 仅支持已核验的 `chacha20-ietf` + `auth_aes128_sha1` + `tls1.2_ticket_auth` 多用户组合；`is_multi_user=2` 承载记录与普通用户记录同时由面板下发。SSR 同一监听地址绑定 TCP 和 UDP；两种端口均需可用。
 - VMess/SSR 不读取 Trojan 证书文件。可参考 [VMess 配置](examples/config-vmess.toml) 和 [SSR 配置](examples/config-ssr.toml)。
-- `[server.proxy_protocol]` 默认 `mode="disabled"`。`optional` 允许同端口直连与 PROXY 混用，`required` 要求每次连接携带头部；后两种模式均须在 `trusted_cidrs` 明确列出实际中转端。TCP 支持 v1/v2，SSR UDP 按每个数据包识别 v2 DGRAM。无头部使用真实来源 IP；完整头部必须通过可信对端和格式校验，否则拒绝，不回退成直连。已核验的来源 IP 用于授权、限额和在线列表，UDP 回包仍送真实对端。配置与验收见 [可选 PROXY 模式](docs/PROXY_OPTIONAL_ACCEPTANCE.md)。
+- `[server.proxy_protocol]` 默认 `mode="disabled"`。`optional` 允许同端口直连与 PROXY 混用，`required` 要求每次连接携带头部。`trusted_cidrs` 可省略或设为 `[]`，此时允许任意来源发送合法头部；填写非空列表才限制传输对端 IP。TCP 支持 v1/v2，SSR UDP 按每个数据包识别 v2 DGRAM。无头部使用真实来源 IP；完整头部仍须校验格式，违规拒绝且不回退成直连。用户凭据认证始终执行；PROXY 声明 IP 用于来源策略、限额、在线列表和源 IP 选路，未配置白名单时不保证其真实性，UDP 回包仍送真实对端。配置与验收见 [可选 PROXY 模式](docs/PROXY_OPTIONAL_ACCEPTANCE.md)。
 - `[distributed]` 的 `url_env` 是 Redis URL 环境变量名；`namespace` 只在同一个面板的 soo 节点间共享，不能与其他程序共用状态。IP 上限来自 `node_connector`，连接上限来自 `max_connections_per_user`，`0` 不限；同用户活跃会话采用最严格的非零速率。节点自身速率限制同时生效。
 - Redis 使用专用实例/容量预算与 `maxmemory-policy noeviction`；启用访问认证，跨主机使用验证证书的 `rediss://`。Redis 不可用、超时或租约失效时自动使用本机限制，保留已有连接并允许本机额度内的新连接；本机 IP 数、连接数、用户/节点上下行总限速与实际流量计费继续生效。故障期间无法保证跨节点总额度，后台恢复协调，不补扣失联期间的速率额度。
 - 恢复时按原会话身份登记仍存续的连接，避免重复计数；既有连接不会因恢复时总数超限而被关闭，健康协调状态下超限的新连接仍拒绝。元数据不一致时使用本机限制并告警，不擅自清空 Redis 状态。全部键丢失无法与新用户区分；短连接关闭不重置仍有效的速率额度。

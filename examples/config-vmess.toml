@@ -12,10 +12,11 @@ block_private_addresses = true
 [state]
 database = "/var/lib/soo/traffic.db"
 
-# 仅通过可信中转接入用required；同时允许直连用optional。
-# 取消注释前填写实际中转网段，以下地址仅为文档示例。
+# 只接收PROXY连接用required；同时允许直连用optional。
 # [server.proxy_protocol]
-# mode = "required"
+# mode = "optional"
+# 来源白名单可选：省略或[]允许任意来源。填写非空列表时才限制中转IP。
+# 以下仅为文档示例，启用来源限制时替换为实际地址。
 # trusted_cidrs = ["192.0.2.10/32"]
 
 # 同一面板多个soo节点使用相同namespace和Redis服务。

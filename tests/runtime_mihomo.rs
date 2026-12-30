@@ -251,7 +251,7 @@ async fn independent_runtime_optional_proxy_mixed_connections_and_datagrams() {
             "{} mixed payload billing mismatch",
             case.name()
         );
-        results.push(json!({"protocol":case.name(),"proxy_mode":"optional","tcp_paths":["direct","v1","v2"],"udp_payload_bytes_each_direction":udp_bytes,
+        results.push(json!({"protocol":case.name(),"proxy_mode":"optional","trusted_cidrs":[],"tcp_paths":["direct","v1","v2"],"udp_payload_bytes_each_direction":udp_bytes,
             "mixed_datagrams":mixed_datagrams,"expected_bytes_each_direction":expected,"reported_bytes":fixture.panel.totals(),
             "traffic_requests":fixture.panel.traffic(),"journal_empty":true}));
     }

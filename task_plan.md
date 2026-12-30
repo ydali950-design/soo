@@ -15,7 +15,16 @@
 - [x] CI、部署说明、发布构建并同步 GitHub。
 
 ## Next Step
-本轮optional兼容实现、独立互通、审计和双平台CI已完成，代码已同步GitHub。测试机正式切换仍按docs/TEST_NODE_MIGRATION.md核验实际可信中转来源及既有BT/SSR设备数/在线上报过滤差异，不能静默取消原能力。
+按用户新要求取消PROXY来源IP白名单的必填约束：省略或空列表允许任意来源，有显式列表继续限制；完成回归和审计后同步GitHub。原测试机不改动。
+
+## 新增：PROXY来源白名单可选
+- [x] 读取现有配置、三个入站入口、测试及文档，确认修改范围。
+- [ ] 主任务修改src/config.rs和src/proxy.rs：空trusted_cidrs允许任意来源，保留格式/认证/期限及非空白名单校验。
+- [ ] 独立测试任务仅修改tests/support_server/proxy.rs，验证无白名单直连/v1/v2、required、无效协议及认证失败拒绝。
+  - Task `proxy_source_tests`；分支`codex/20261230-160450/proxy_source_tests`；Worktree `C:\Users\barne\.codex\worktrees\parallel\soo\20261230-160450\proxy_source_tests`，已附加当前聊天。
+  - 基线`cc0c08eab6344347707b103b50646633ccc0c9bf`；禁止其他文件/依赖/共享生成物；先`cargo test --locked --test server --no-run`编译，主任务集成后运行`cargo test --locked --test server proxy_acceptance`；与主任务源码无共享写入。
+- [ ] 主任务修改tests/support_runtime/mod.rs、tests/runtime_mihomo.rs使optional真实互通不配置白名单；同步文档，完整检查、6.3 Astra Ultra复核、CI交付。
+
 
 ## 新增：非强制 PROXY 接收
 - [x] 核对 src/proxy.rs、src/config.rs、src/server.rs、协议抽象和已有测试，确定精确接口。

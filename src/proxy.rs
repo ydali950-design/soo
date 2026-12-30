@@ -57,9 +57,9 @@ pub async fn accept_stream(
             }),
         ));
     }
-    // Once a full signature is present, never reinterpret an untrusted or
-    // malformed header as application traffic.
-    if !trusted(peer.ip(), config) {
+    // Once a full signature is present, source-list rejection or a malformed
+    // header must never be reinterpreted as application traffic.
+    if !source_allowed(peer.ip(), config) {
         return Err(Error::ProxyProtocolUntrusted);
     }
     let source = if prefix == V1_SIGNATURE {
@@ -84,7 +84,7 @@ pub async fn read_source(
     if config.mode == ProxyProtocolMode::Optional {
         return Err(Error::Config);
     }
-    if !trusted(peer.ip(), config) {
+    if !source_allowed(peer.ip(), config) {
         return Err(Error::ProxyProtocolUntrusted);
     }
     match stream.read_u8().await? {
@@ -112,7 +112,7 @@ pub fn datagram_source<'a>(
     {
         return Ok((peer, bytes));
     }
-    if !trusted(peer.ip(), config) {
+    if !source_allowed(peer.ip(), config) {
         return Err(Error::ProxyProtocolUntrusted);
     }
     if bytes.len() < 16 {
@@ -212,11 +212,14 @@ async fn read_v2(stream: &mut TcpStream, consumed: &[u8]) -> Result<Vec<u8>, Err
     Ok(out)
 }
 
-fn trusted(ip: IpAddr, config: &ProxyProtocolConfig) -> bool {
-    config
-        .trusted_cidrs
-        .iter()
-        .any(|cidr| cidr.contains(&ip) || cidr.contains(&crate::users::canonical_ip(ip)))
+fn source_allowed(ip: IpAddr, config: &ProxyProtocolConfig) -> bool {
+    // An omitted/empty list intentionally accepts headers from any source.
+    // Configured lists preserve the previous restriction for all transports.
+    config.trusted_cidrs.is_empty()
+        || config
+            .trusted_cidrs
+            .iter()
+            .any(|cidr| cidr.contains(&ip) || cidr.contains(&crate::users::canonical_ip(ip)))
 }
 
 fn parse_v1(line: &[u8], peer: SocketAddr) -> Option<SocketAddr> {
@@ -331,6 +334,82 @@ mod tests {
             187,
         ]);
         header
+    }
+
+    #[tokio::test]
+    async fn empty_source_list_accepts_tcp_headers_from_any_family() {
+        for mode in [ProxyProtocolMode::Optional, ProxyProtocolMode::Required] {
+            let config = ProxyProtocolConfig {
+                mode,
+                trusted_cidrs: Vec::new(),
+            };
+            for peer in [
+                "203.0.113.8:4567",
+                "[2001:db8::8]:4567",
+                "[::ffff:203.0.113.8]:4567",
+            ] {
+                for mut bytes in [
+                    b"PROXY TCP4 192.0.2.7 198.51.100.1 1234 443\r\n".to_vec(),
+                    v2_ipv4(false),
+                ] {
+                    let (mut client, server, _) = sockets().await;
+                    bytes.extend_from_slice(b"body");
+                    client.write_all(&bytes).await.unwrap();
+                    client.shutdown().await.unwrap();
+                    let (source, mut accepted) =
+                        accept_stream(server, peer.parse().unwrap(), &config)
+                            .await
+                            .unwrap();
+                    assert_eq!(source, "192.0.2.7:1234".parse().unwrap());
+                    let mut body = Vec::new();
+                    accepted.read_to_end(&mut body).await.unwrap();
+                    assert_eq!(body, b"body");
+                }
+            }
+            for bytes in [b"PROXY INVALID\r\n".to_vec(), v2_ipv4(true)] {
+                let (mut client, server, peer) = sockets().await;
+                client.write_all(&bytes).await.unwrap();
+                client.shutdown().await.unwrap();
+                assert!(matches!(
+                    accept_stream(server, peer, &config).await.err().unwrap(),
+                    Error::ProxyProtocol
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn empty_source_list_preserves_udp_header_validation_and_direct_mode() {
+        let peer = "[2001:db8::8]:4567".parse().unwrap();
+        let mut packet = v2_ipv4(true);
+        packet.extend_from_slice(b"body");
+        for mode in [ProxyProtocolMode::Optional, ProxyProtocolMode::Required] {
+            let config = ProxyProtocolConfig {
+                mode,
+                trusted_cidrs: Vec::new(),
+            };
+            assert_eq!(
+                datagram_source(&packet, peer, &config).unwrap(),
+                ("192.0.2.7:1234".parse().unwrap(), b"body".as_slice())
+            );
+            for invalid in [V2_SIGNATURE.to_vec(), v2_ipv4(false), packet[..20].to_vec()] {
+                assert!(matches!(
+                    datagram_source(&invalid, peer, &config),
+                    Err(Error::ProxyProtocol)
+                ));
+            }
+            if mode == ProxyProtocolMode::Optional {
+                assert_eq!(
+                    datagram_source(b"direct", peer, &config).unwrap(),
+                    (peer, b"direct".as_slice())
+                );
+            } else {
+                assert!(matches!(
+                    datagram_source(b"direct", peer, &config),
+                    Err(Error::ProxyProtocol)
+                ));
+            }
+        }
     }
 
     #[tokio::test]

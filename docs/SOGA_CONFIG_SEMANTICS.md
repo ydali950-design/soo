@@ -21,7 +21,7 @@
 
 ## 对 soo 迁移判断的修正
 
-- soo 新增 `optional` 入站 PROXY 模式，对应“接收已开、强制未开”的直连与中转混用行为；不能映射成 `required`。soo 仍要求显式填写实际可信中转网段，不能把任意来源自报的 IP 作为授权身份。实现和验证状态见 [可选 PROXY 模式](PROXY_OPTIONAL_ACCEPTANCE.md)。
+- soo 的 `optional` 入站 PROXY 模式对应“接收已开、强制未开”的直连与中转混用行为，不能映射成 `required`。按用户新要求，`trusted_cidrs` 省略或空列表允许任意来源发送合法头部，非空列表才限制中转IP。头部声明来源用于IP策略但不替代用户凭据认证。实现和验证状态见 [可选 PROXY 模式](PROXY_OPTIONAL_ACCEPTANCE.md)。
 - BT 禁止是实际配置差异，soo 目前尚未实现等价检测。不能因原自定义规则文件为空就认定该能力未开启。
 - SSR 设备数限制与 soo 当前按来源 IP 的限额不同；SSR 重放保护中的 client ID 不等同设备配额实现。
 - 在线 IP 的 30 KB/周期过滤属于已确认的迁移差异，应单独处理，不能再标记为单位未知。
