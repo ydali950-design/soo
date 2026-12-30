@@ -16,7 +16,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -29,6 +28,7 @@ import (
 	"os"
 	"os/signal"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -336,41 +336,58 @@ func summary(samples []sample, nominal time.Duration) map[string]any {
 		"start_lateness_ms": stats(late), "samples": samples}
 }
 
-type controller struct {
-	lines chan error
-	done  chan struct{}
-}
+type controller struct{}
 
-func newController(ctx context.Context) *controller {
-	c := &controller{make(chan error), make(chan struct{})}
-	go func() {
-		defer close(c.done)
-		r := bufio.NewReader(os.Stdin)
-		for {
-			_, err := r.ReadString('\n')
-			select {
-			case c.lines <- err:
-			case <-ctx.Done():
-				return
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
-	return c
-}
+// Inherited blocking stdin pipes may not be registered with Go's netpoller.
+// Read exactly the requested ACK, with bounded select calls: never pre-read a
+// seventh line, and never depend on Close interrupting a goroutine's ReadString.
 func (c *controller) ack(ctx context.Context) error {
-	timer := time.NewTimer(30 * time.Second)
-	defer timer.Stop()
-	select {
-	case err := <-c.lines:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return reason("control_timeout")
+	fd := int(os.Stdin.Fd())
+	until := boundedDeadline(ctx, 30*time.Second)
+	for count := 0; count < 1024; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		remaining := time.Until(until)
+		if remaining <= 0 {
+			return reason("control_timeout")
+		}
+		if remaining > 100*time.Millisecond {
+			remaining = 100 * time.Millisecond
+		}
+		var readable syscall.FdSet
+		if fd < 0 || fd >= len(readable.Bits)*strconv.IntSize {
+			return reason("control_descriptor_invalid")
+		}
+		readable.Bits[fd/strconv.IntSize] |= 1 << uint(fd%strconv.IntSize)
+		timeout := syscall.NsecToTimeval(remaining.Nanoseconds())
+		n, err := syscall.Select(fd+1, &readable, nil, nil, &timeout)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			continue
+		}
+		var b [1]byte
+		n, err = syscall.Read(fd, b[:])
+		if err == syscall.EINTR || err == syscall.EAGAIN {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.EOF
+		}
+		if b[0] == '\n' {
+			return nil
+		}
+		count++
 	}
+	return reason("control_line_too_long")
 }
 func emit(value any) error { return json.NewEncoder(os.Stdout).Encode(value) }
 
@@ -654,17 +671,15 @@ func run() error {
 	signals, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 	ctx, cancel := context.WithTimeout(signals, 2*(*duration+tailLimit)+3*time.Minute)
-	ctl := newController(ctx)
-	inputClosed := make(chan struct{})
-	stopInput := context.AfterFunc(ctx, func() { os.Stdin.Close(); os.Stdout.Close(); close(inputClosed) })
+	ctl := &controller{}
+	outputClosed := make(chan struct{})
+	stopOutput := context.AfterFunc(ctx, func() { os.Stdout.Close(); close(outputClosed) })
 	defer func() {
 		cancel()
-		if !stopInput() {
-			<-inputClosed
-		} else {
-			os.Stdin.Close()
+		if !stopOutput() {
+			<-outputClosed
 		}
-		<-ctl.done
+		os.Stdin.Close()
 	}()
 	for _, direction := range []byte{'U', 'D'} {
 		valid, err := phase(ctx, ctl, *socks, *target, *duration, direction)
