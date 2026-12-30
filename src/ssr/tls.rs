@@ -105,11 +105,17 @@ pub(super) async fn accept(mut io: BoxIo, auth: &Authenticator) -> Result<Record
 }
 
 fn record(kind: u8, payload: &[u8]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(payload.len() + 5);
+    let mut output = Vec::new();
+    queue_record(&mut output, kind, payload);
+    output
+}
+
+fn queue_record(output: &mut Vec<u8>, kind: u8, payload: &[u8]) {
+    debug_assert!(output.is_empty());
+    output.reserve_exact(payload.len() + 5);
     output.extend_from_slice(&[kind, 3, 3]);
     output.extend_from_slice(&(payload.len() as u16).to_be_bytes());
     output.extend_from_slice(payload);
-    output
 }
 
 pub(super) struct RecordStream {
@@ -191,7 +197,7 @@ impl AsyncWrite for RecordStream {
             return Poll::Ready(Ok(0));
         }
         let size = bytes.len().min(16_384);
-        this.output.bytes = record(0x17, &bytes[..size]);
+        queue_record(&mut this.output.bytes, 0x17, &bytes[..size]);
         Poll::Ready(Ok(size))
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -203,5 +209,39 @@ impl AsyncWrite for RecordStream {
         let this = self.get_mut();
         ready!(this.output.drain(&mut this.inner, cx))?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn record_writes_reuse_drained_storage_and_keep_the_body_limit() {
+        let mut stream = RecordStream {
+            inner: Box::new(tokio::io::empty()),
+            header: [0; 5],
+            header_used: 0,
+            payload: Vec::new(),
+            payload_used: 0,
+            position: 0,
+            closed: false,
+            output: Pending::default(),
+        };
+        stream.write_all(&[0; 21]).await.unwrap();
+        assert!(stream.output.bytes.capacity() < 16_384);
+        stream.flush().await.unwrap();
+        let payload = vec![7; 16_385];
+        let mut first = None;
+        for size in [16_385, 1, 8109, 16_384] {
+            let n = stream.write(&payload[..size]).await.unwrap();
+            assert_eq!(n, size.min(16_384));
+            let bytes = &stream.output.bytes;
+            assert_eq!(bytes.len(), n + 5);
+            let current = (bytes.as_ptr(), bytes.capacity());
+            assert_eq!(*first.get_or_insert(current), current);
+            stream.flush().await.unwrap();
+            assert!(stream.output.bytes.is_empty());
+        }
     }
 }

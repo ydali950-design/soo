@@ -16,7 +16,7 @@ use soo::{
     Error,
     model::{Endpoint, Host},
     ssr::{self, Authenticator, Carrier, Identity, ReplayCache},
-    wire::{Channel, Session},
+    wire::{BoxIo, Channel, Session},
 };
 use std::{
     io,
@@ -218,6 +218,7 @@ async fn read_record(client: &mut DuplexStream) -> (u8, Vec<u8>) {
 struct ReadTrace {
     requests: Vec<(usize, usize)>,
     dropped: bool,
+    zero_write_once: bool,
 }
 struct TracedIo {
     inner: DuplexStream,
@@ -247,7 +248,11 @@ impl AsyncWrite for TracedIo {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, bytes)
+        let this = self.get_mut();
+        if std::mem::take(&mut this.trace.lock().unwrap().zero_write_once) {
+            return Poll::Ready(Ok(0));
+        }
+        Pin::new(&mut this.inner).poll_write(cx, bytes)
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_flush(cx)
@@ -709,4 +714,84 @@ async fn buffered_control_ack_resumes_backpressure_before_small_request() {
     assert_eq!((ack.0, ack.1.len()), (0x17, 9));
     read.unwrap();
     assert_eq!(&payload, b"one");
+}
+
+async fn downlink(fixture: &Fixture) -> (BoxIo, DuplexStream, ChaCha20) {
+    let (task, mut client) = start(auth(), fixture, &[1, 127, 0, 0, 1, 0, 80], &[]).await;
+    let (kind, mut ack) = read_record(&mut client).await;
+    assert_eq!((kind, ack.len()), (0x17, 21));
+    let mut cipher = ChaCha20::new_from_slices(&carrier_key(), &ack[..12]).unwrap();
+    cipher.apply_keystream(&mut ack[12..]);
+    assert_eq!(&ack[12..], frame(1, &[], false));
+    let Channel::Tcp(channel) = task.await.unwrap().unwrap().channel else {
+        panic!("TCP expected")
+    };
+    (channel, client, cipher)
+}
+
+#[tokio::test]
+async fn cancelled_partial_flush_preserves_full_and_short_downlink_records() {
+    timeout(Duration::from_secs(5), async {
+        let mut fixture = Fixture::valid(160);
+        fixture.capacity = 7;
+        let (mut channel, mut client, mut cipher) = downlink(&fixture).await;
+        let data: Vec<_> = (0..16_200).map(|n| (n % 251) as u8).collect();
+        assert_eq!(channel.write(&data).await.unwrap(), 8100);
+        let mut wire = vec![0; 7];
+        tokio::select! {
+            result = channel.flush() => panic!("flush completed before the peer drained: {result:?}"),
+            result = client.read_exact(&mut wire) => { result.unwrap(); }
+        }
+        // Drop the in-flight flush, then resume it while the peer reads the rest.
+        tokio::join!(
+            async {
+                channel.flush().await.unwrap();
+                channel.write_all(&data[8100..]).await.unwrap();
+                channel.write_all(b"s").await.unwrap();
+                channel.write_all(&data[..8101]).await.unwrap();
+                channel.shutdown().await.unwrap();
+            },
+            async { client.read_to_end(&mut wire).await.unwrap() }
+        );
+        let mut expected = Vec::new();
+        for (i, part) in [&data[..8100], &data[8100..], b"s", &data[..8100], &data[8100..8101]]
+            .into_iter()
+            .enumerate()
+        {
+            let mut body = frame(i as u32 + 2, part, false);
+            cipher.apply_keystream(&mut body);
+            expected.extend(record(0x17, &body));
+        }
+        assert_eq!(wire.len(), expected.len());
+        assert!(wire == expected);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn downlink_propagates_zero_write_and_peer_loss() {
+    timeout(Duration::from_secs(3), async {
+        let fixture = Fixture::valid(161);
+        let (mut channel, mut client, mut cipher) = downlink(&fixture).await;
+        fixture.trace.lock().unwrap().zero_write_once = true;
+        channel.write_all(b"one").await.unwrap();
+        assert_eq!(
+            channel.flush().await.unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
+        channel.flush().await.unwrap();
+        let (kind, mut body) = read_record(&mut client).await;
+        assert_eq!(kind, 0x17);
+        cipher.apply_keystream(&mut body);
+        assert_eq!(body, frame(2, b"one", false));
+        channel.write_all(b"two").await.unwrap();
+        drop(client);
+        assert_eq!(
+            channel.flush().await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    })
+    .await
+    .unwrap();
 }

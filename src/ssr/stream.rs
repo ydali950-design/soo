@@ -127,14 +127,24 @@ impl AsyncWrite for CipherStream {
             return Poll::Ready(Ok(0));
         }
         let size = bytes.len().min(16_384);
-        let mut output = bytes[..size].to_vec();
-        this.writer
-            .try_apply_keystream(&mut output)
-            .map_err(|_| invalid())?;
-        if let Some(iv) = this.iv.take() {
-            this.output.bytes.extend_from_slice(&iv);
+        let output = &mut this.output.bytes;
+        debug_assert!(output.is_empty());
+        output.reserve_exact(size + this.iv.as_ref().map_or(0, |iv| iv.len()));
+        if let Some(iv) = &this.iv {
+            output.extend_from_slice(iv);
         }
-        this.output.bytes.extend_from_slice(&output);
+        let start = output.len();
+        output.extend_from_slice(&bytes[..size]);
+        if this
+            .writer
+            .try_apply_keystream(&mut output[start..])
+            .is_err()
+        {
+            // Do not expose unprocessed bytes to drain. Keep the IV for the first success.
+            output.clear();
+            return Poll::Ready(Err(invalid()));
+        }
+        this.iv = None;
         Poll::Ready(Ok(size))
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -188,24 +198,27 @@ impl AuthStream {
         self.flush().await?;
         Ok(())
     }
-    fn encode(&mut self, payload: &[u8]) -> io::Result<Vec<u8>> {
+    fn queue_frame(&mut self, payload: &[u8]) -> io::Result<()> {
         let sequence = self.write_sequence;
         self.write_sequence = self.write_sequence.checked_add(1).ok_or_else(invalid)?;
         let key = crypto::chunk_key(&self.key, sequence);
         // A one-byte padding marker is valid and prevents an unbounded overhead
         // increase for large packets. tls1.2_ticket_auth supplies outer framing.
         let length = payload.len() + 9;
-        let mut frame = (length as u16).to_le_bytes().to_vec();
-        frame.extend_from_slice(&crypto::mac(&key, &frame)[..2]);
+        let frame = &mut self.output.bytes;
+        debug_assert!(frame.is_empty());
+        frame.reserve_exact(length);
+        frame.extend_from_slice(&(length as u16).to_le_bytes());
+        frame.extend_from_slice(&crypto::mac(&key, frame)[..2]);
         frame.push(1);
         frame.extend_from_slice(payload);
-        frame.extend_from_slice(&crypto::mac(&key, &frame)[..4]);
-        Ok(frame)
+        frame.extend_from_slice(&crypto::mac(&key, frame)[..4]);
+        Ok(())
     }
     fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.output.drain(&mut self.inner, cx))?;
         if self.ack {
-            self.output.bytes = self.encode(&[])?;
+            self.queue_frame(&[])?;
             self.ack = false;
             ready!(self.output.drain(&mut self.inner, cx))?;
         }
@@ -316,7 +329,7 @@ impl AsyncWrite for AuthStream {
             return Poll::Ready(Ok(0));
         }
         let count = bytes.len().min(8100);
-        this.output.bytes = this.encode(&bytes[..count])?;
+        this.queue_frame(&bytes[..count])?;
         Poll::Ready(Ok(count))
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -328,5 +341,71 @@ impl AsyncWrite for AuthStream {
         let this = self.get_mut();
         ready!(this.drain(cx))?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chacha20::cipher::StreamCipherSeek;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn auth_and_cipher_reuse_drained_storage_for_short_and_full_writes() {
+        let mut auth = AuthStream::new(Box::new(tokio::io::empty()), [0; 20], vec![]);
+        let mut cipher = CipherStream::new(Box::new(tokio::io::empty()), &[0; 32], &[0; 12]);
+        auth.send_ack().await.unwrap();
+        assert!(auth.output.bytes.capacity() < 8109);
+        assert_eq!(cipher.write(&[]).await.unwrap(), 0);
+        assert!(cipher.iv.is_some());
+        cipher.write_all(&[0; 9]).await.unwrap();
+        assert_eq!(cipher.output.bytes.len(), 21);
+        assert!(cipher.output.bytes.capacity() < 8109);
+        cipher.flush().await.unwrap();
+
+        let payload = vec![42; 8101];
+        let mut first = None;
+        for size in [8101, 1, 8100, 32, 8101] {
+            let n = auth.write(&payload[..size]).await.unwrap();
+            assert_eq!(n, size.min(8100));
+            assert_eq!(auth.output.bytes.len(), n + 9);
+            cipher.write_all(&auth.output.bytes).await.unwrap();
+            assert_eq!(cipher.output.bytes.len(), n + 9);
+            let current = (
+                auth.output.bytes.as_ptr(),
+                auth.output.bytes.capacity(),
+                cipher.output.bytes.as_ptr(),
+                cipher.output.bytes.capacity(),
+            );
+            assert_eq!(*first.get_or_insert(current), current);
+            auth.flush().await.unwrap();
+            cipher.flush().await.unwrap();
+            assert!(auth.output.bytes.is_empty() && cipher.output.bytes.is_empty());
+        }
+        auth.write_sequence = u32::MAX;
+        assert!(auth.write(b"end").await.is_err());
+        assert!(auth.output.bytes.is_empty());
+
+        let mut fresh = CipherStream::new(Box::new(tokio::io::empty()), &[0; 32], &[0; 12]);
+        assert_eq!(fresh.write(&vec![42; 16_385]).await.unwrap(), 16_384);
+        assert_eq!(fresh.output.bytes.len(), 16_384 + 12);
+    }
+
+    #[tokio::test]
+    async fn cipher_failure_cannot_queue_plaintext_or_consume_the_first_iv() {
+        let (socket, mut peer) = tokio::io::duplex(64);
+        let mut stream = CipherStream::new(Box::new(socket), &[0; 32], &[0; 12]);
+        let iv = stream.iv;
+        // Exercise the library's exhausted-stream error without a huge transfer.
+        stream.writer.try_seek(u64::from(u32::MAX) * 64).unwrap();
+        assert_eq!(
+            stream.write(b"test").await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(stream.iv, iv);
+        assert!(stream.output.bytes.is_empty());
+        stream.flush().await.unwrap();
+        stream.shutdown().await.unwrap();
+        assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
     }
 }
