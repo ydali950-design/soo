@@ -172,22 +172,15 @@ impl PanelClient {
             return Err(PanelError::Unsupported);
         }
         let server = required_text(node, "server")?;
-        match protocol {
+        let listen_port = match protocol {
             InboundProtocol::Trojan => validate_server(server)?,
             InboundProtocol::Vmess => validate_vmess_server(server)?,
-            InboundProtocol::Ssr
-                if server.is_empty()
-                    || server.chars().any(char::is_whitespace)
-                    || server.contains(';') =>
-            {
-                return Err(PanelError::Response);
-            }
-            InboundProtocol::Ssr => {}
-        }
+            InboundProtocol::Ssr => validate_ssr_server(server)?,
+        };
         Ok(Node {
             id: self.node_id,
             protocol,
-            listen_port: None,
+            listen_port,
             speed_mbps: speed(node)?,
             server: server.to_owned(),
         })
@@ -215,6 +208,7 @@ impl PanelClient {
             });
         }
         let mut carrier = None;
+        let mut listen_port = None;
         if protocol == InboundProtocol::Ssr {
             for row in rows {
                 let row = object(row)?;
@@ -237,6 +231,18 @@ impl PanelClient {
                         if password.is_empty() || password.len() > 1024 {
                             return Err(PanelError::Credential);
                         }
+                        // Only the synthetic carrier account supplies the SSR listener.
+                        // Older explicit-listener configurations may omit this field.
+                        listen_port = row
+                            .get("port")
+                            .map(|value| {
+                                value
+                                    .as_u64()
+                                    .and_then(|value| u16::try_from(value).ok())
+                                    .filter(|value| *value != 0)
+                                    .ok_or(PanelError::Response)
+                            })
+                            .transpose()?;
                         carrier = Some(password.to_owned());
                     }
                     _ => return Err(PanelError::Unsupported),
@@ -337,7 +343,7 @@ impl PanelClient {
             },
         };
         Ok(PanelSnapshot {
-            listen_port: None,
+            listen_port,
             users: UserSnapshot::Active(users),
             authentication,
         })
@@ -421,7 +427,7 @@ fn uuid_bytes(raw: &str) -> Result<[u8; 16], PanelError> {
 
 // Exact shape from this panel's Tools::v2Array and URL::parse_args.
 // This release implements AEAD VMess over plain TCP only.
-fn validate_vmess_server(server: &str) -> Result<(), PanelError> {
+fn validate_vmess_server(server: &str) -> Result<Option<u16>, PanelError> {
     let parts: Vec<_> = server.split(';').collect();
     if !(3..=6).contains(&parts.len())
         || parts[0].is_empty()
@@ -429,9 +435,11 @@ fn validate_vmess_server(server: &str) -> Result<(), PanelError> {
     {
         return Err(PanelError::Response);
     }
-    if parts[1] != "0" && !parts[1].is_empty() {
-        port(parts[1])?;
-    }
+    let mut listen_port = if parts[1] == "0" || parts[1].is_empty() {
+        None
+    } else {
+        Some(port(parts[1])?)
+    };
     if parts[2] != "0"
         || parts.get(3).is_some_and(|v| *v != "tcp")
         || parts.get(4).is_some_and(|v| !v.is_empty())
@@ -448,14 +456,50 @@ fn validate_vmess_server(server: &str) -> Result<(), PanelError> {
             match key {
                 "server" | "relayserver"
                     if !value.is_empty() && !value.chars().any(char::is_whitespace) => {}
-                "inside_port" | "outside_port" => {
+                "inside_port" => listen_port = Some(port(value)?),
+                "outside_port" => {
                     port(value)?;
                 }
                 _ => return Err(PanelError::Unsupported),
             }
         }
     }
-    Ok(())
+    Ok(listen_port)
+}
+
+fn validate_ssr_server(server: &str) -> Result<Option<u16>, PanelError> {
+    let mut parts = server.split(';');
+    let address = parts.next().ok_or(PanelError::Response)?;
+    if address.is_empty() || address.chars().any(char::is_whitespace) {
+        return Err(PanelError::Response);
+    }
+    let mut listen_port = None;
+    if let Some(options) = parts.next() {
+        let mut seen = HashSet::new();
+        for option in options.split('|') {
+            let (key, value) = option.split_once('=').ok_or(PanelError::Response)?;
+            if !seen.insert(key) {
+                return Err(PanelError::Response);
+            }
+            match key {
+                "port" => {
+                    let (carrier, external) = value.split_once('#').ok_or(PanelError::Response)?;
+                    port(carrier)?;
+                    port(external)?;
+                }
+                "soga_port" => listen_port = Some(port(value)?),
+                _ => return Err(PanelError::Unsupported),
+            }
+        }
+        if !seen.contains("port") {
+            return Err(PanelError::Response);
+        }
+    }
+    if parts.next().is_some() {
+        return Err(PanelError::Response);
+    }
+    // Without soga_port, use the carrier account's port from /mod_mu/users.
+    Ok(listen_port)
 }
 
 fn transport_error(error: reqwest::Error) -> PanelError {
@@ -527,12 +571,13 @@ fn port(s: &str) -> Result<u16, PanelError> {
         .ok_or(PanelError::Response)
 }
 
-fn validate_server(server: &str) -> Result<(), PanelError> {
+fn validate_server(server: &str) -> Result<Option<u16>, PanelError> {
     let mut parts = server.split(';');
     let address = parts.next().ok_or(PanelError::Response)?;
     if address.is_empty() || address.chars().any(char::is_whitespace) {
         return Err(PanelError::Response);
     }
+    let mut listen_port = None;
     if let Some(options) = parts.next() {
         let mut seen = HashSet::new();
         for option in options.split('|') {
@@ -544,9 +589,13 @@ fn validate_server(server: &str) -> Result<(), PanelError> {
                 "host" if !value.is_empty() && !value.chars().any(char::is_whitespace) => {}
                 "port" => {
                     let mut ports = value.split('#');
-                    port(ports.next().ok_or(PanelError::Response)?)?;
+                    let direct = port(ports.next().ok_or(PanelError::Response)?)?;
                     if let Some(offset) = ports.next() {
                         port(offset)?;
+                        // The available panel documentation gives conflicting offset
+                        // directions. Preserve explicit listeners without inferring one.
+                    } else {
+                        listen_port = Some(direct);
                     }
                     if ports.next().is_some() {
                         return Err(PanelError::Response);
@@ -559,5 +608,5 @@ fn validate_server(server: &str) -> Result<(), PanelError> {
     if parts.next().is_some() {
         return Err(PanelError::Response);
     }
-    Ok(())
+    Ok(listen_port)
 }

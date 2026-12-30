@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use sha2::{Digest, Sha224};
 use soo::{
-    model::{AliveIp, Traffic, UserSnapshot},
+    model::{AliveIp, Authentication, InboundProtocol, Traffic, UserSnapshot},
     panel::{PanelClient, PanelError},
 };
 use std::{
@@ -124,6 +124,12 @@ fn user() -> Value {
 
 fn node(server: &str) -> Value {
     json!({"ret":1,"data":{"sort":14,"type":"ss-panel-v3-mod_Uim","node_speedlimit":100.0,"server":server}})
+}
+
+fn ssr_carrier() -> Value {
+    json!({"is_multi_user":2,"method":"chacha20-ietf","protocol":"auth_aes128_sha1",
+        "obfs":"tls1.2_ticket_auth","protocol_param":"","obfs_param":"",
+        "passwd":"synthetic-carrier","port":2035})
 }
 
 fn traffic() -> Vec<Traffic> {
@@ -260,6 +266,187 @@ async fn exact_node_and_user_contract_and_brand_headers() {
     assert_eq!(users[0].disconnect_ips.len(), 2);
     assert_eq!(users[0].credential, user()["sha224uuid"].as_str().unwrap());
     assert!(server.requests()[0].target.starts_with("/mod_mu/users?"));
+}
+
+#[tokio::test]
+async fn vmess_listener_uses_internal_port_and_preserves_explicit_listener_compatibility() {
+    for (value, expected) in [
+        ("node.example.invalid;20111;0", Some(20111)),
+        ("node.example.invalid;20111;0;tcp;;", Some(20111)),
+        ("node.example.invalid;0;0;tcp", None),
+        ("node.example.invalid;;0;tcp", None),
+        (
+            "node.example.invalid;20111;0;tcp;;outside_port=443",
+            Some(20111),
+        ),
+        (
+            "node.example.invalid;443;0;tcp;;inside_port=20112|outside_port=8443",
+            Some(20112),
+        ),
+        (
+            "node.example.invalid;443;0;tcp;;outside_port=8443|inside_port=20112",
+            Some(20112),
+        ),
+        (
+            "node.example.invalid;0;0;tcp;;inside_port=20113|server=relay.example.invalid",
+            Some(20113),
+        ),
+    ] {
+        let mut payload = node(value);
+        payload["data"]["sort"] = json!(11);
+        let server = Server::json(payload).await;
+        let result = server.client().node().await.unwrap();
+        assert_eq!(result.protocol, InboundProtocol::Vmess);
+        assert_eq!(result.listen_port, expected, "{value}");
+    }
+    for value in [
+        "node.example.invalid;65536;0;tcp",
+        "node.example.invalid;443;0;tcp;;inside_port=0",
+        "node.example.invalid;443;0;tcp;;inside_port=65536",
+        "node.example.invalid;443;0;tcp;;inside_port=",
+        "node.example.invalid;443;0;tcp;;inside_port= 2035",
+        "node.example.invalid;443;0;tcp;;inside_port=20111|inside_port=20112",
+        "node.example.invalid;443;0;tcp;;outside_port=0",
+        "node.example.invalid;443;0;tcp;;Inside_port=20111",
+        "node.example.invalid;443;0;ws;;inside_port=20111",
+        "node.example.invalid;443;0;tcp;tls;inside_port=20111",
+    ] {
+        let mut payload = node(value);
+        payload["data"]["sort"] = json!(11);
+        let server = Server::json(payload).await;
+        assert!(server.client().node().await.is_err(), "{value}");
+    }
+}
+
+#[tokio::test]
+async fn ssr_listener_override_is_separate_from_carrier_and_external_ports() {
+    for (value, expected) in [
+        ("node.example.invalid", None),
+        ("node.example.invalid;port=12345#23456", None),
+        (
+            "node.example.invalid;port=12345#23456|soga_port=34567",
+            Some(34567),
+        ),
+        (
+            "node.example.invalid;soga_port=34567|port=12345#23456",
+            Some(34567),
+        ),
+    ] {
+        for sort in [0, 10] {
+            let mut payload = node(value);
+            payload["data"]["sort"] = json!(sort);
+            payload["data"]["mu_only"] = json!(1);
+            let server = Server::json(payload).await;
+            let result = server.client().node().await.unwrap();
+            assert_eq!(result.protocol, InboundProtocol::Ssr);
+            assert_eq!(result.listen_port, expected, "{value}");
+        }
+    }
+    for value in [
+        "node.example.invalid;",
+        "node.example.invalid;port=12345",
+        "node.example.invalid;port=12345#23456#34567",
+        "node.example.invalid;port=0#23456",
+        "node.example.invalid;port=12345#65536",
+        "node.example.invalid;port=12345#23456|soga_port=0",
+        "node.example.invalid;port=12345#23456|soga_port=65536",
+        "node.example.invalid;port=12345#23456|soga_port= 2035",
+        "node.example.invalid;port=12345#23456|Soga_port=2035",
+        "node.example.invalid;port=12345#23456|soga_port=2035|soga_port=2036",
+        "node.example.invalid;port=12345#23456|port=12345#23456",
+        "node.example.invalid;soga_port=2035",
+        "node.example.invalid;port=12345#23456;",
+        "node.example.invalid;port=12345#23456|host=other.example.invalid",
+    ] {
+        let mut payload = node(value);
+        payload["data"]["sort"] = json!(0);
+        payload["data"]["mu_only"] = json!(1);
+        let server = Server::json(payload).await;
+        assert!(server.client().node().await.is_err(), "{value}");
+    }
+}
+
+#[tokio::test]
+async fn ssr_snapshot_takes_port_only_from_the_unique_carrier() {
+    let mut ordinary = user();
+    ordinary["passwd"] = json!("synthetic-user");
+    ordinary["port"] = json!(54321);
+    let server = Server::json(json!({"ret":1,"data":[ordinary,ssr_carrier()]})).await;
+    let snapshot = server
+        .client()
+        .users_for(InboundProtocol::Ssr)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.listen_port, Some(2035));
+    let UserSnapshot::Active(users) = snapshot.users else {
+        panic!("active");
+    };
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0].id, 7);
+    assert!(
+        matches!(snapshot.authentication, Authentication::Ssr { users, .. } if users.len() == 1)
+    );
+
+    let mut carrier = ssr_carrier();
+    carrier.as_object_mut().unwrap().remove("port");
+    let server = Server::json(json!({"ret":1,"data":[ordinary,carrier]})).await;
+    assert_eq!(
+        server
+            .client()
+            .users_for(InboundProtocol::Ssr)
+            .await
+            .unwrap()
+            .listen_port,
+        None
+    );
+    for port in [
+        json!(0),
+        json!(65536),
+        json!(-1),
+        json!(2035.5),
+        json!("2035"),
+        json!(null),
+    ] {
+        let mut carrier = ssr_carrier();
+        carrier["port"] = port;
+        let server = Server::json(json!({"ret":1,"data":[ordinary,carrier]})).await;
+        assert!(matches!(
+            server.client().users_for(InboundProtocol::Ssr).await,
+            Err(PanelError::Response)
+        ));
+    }
+    let server = Server::json(json!({"ret":1,"data":[ordinary,ssr_carrier(),ssr_carrier()]})).await;
+    assert!(matches!(
+        server.client().users_for(InboundProtocol::Ssr).await,
+        Err(PanelError::Unsupported)
+    ));
+    for data in [json!(null), json!([])] {
+        let server = Server::json(json!({"ret":1,"data":data})).await;
+        let snapshot = server
+            .client()
+            .users_for(InboundProtocol::Ssr)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.listen_port, None);
+        assert!(matches!(snapshot.authentication, Authentication::Disabled));
+    }
+}
+
+#[tokio::test]
+async fn trojan_listener_uses_only_an_unambiguous_port() {
+    for (value, expected) in [
+        ("node.example.invalid", None),
+        ("node.example.invalid;port=443", Some(443)),
+        (
+            "node.example.invalid;port=443|host=tls.example.invalid",
+            Some(443),
+        ),
+        ("node.example.invalid;port=443#8443", None),
+    ] {
+        let server = Server::json(node(value)).await;
+        let result = server.client().node().await.unwrap();
+        assert_eq!(result.listen_port, expected, "{value}");
+    }
 }
 
 #[tokio::test]
