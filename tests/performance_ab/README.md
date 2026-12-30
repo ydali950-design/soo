@@ -157,3 +157,66 @@ python tests/performance_ab/analyze.py .local/performance-ab/evidence/formal/res
 ```
 
 该命令验证样本数量、成功字节与完整块数、实际耗时吞吐以及延迟 p95；不重新向远端发起负载。
+
+## GitHub 仅编译、Linux 测试机执行
+
+手动触发 `.github/workflows/linux-test-bundle.yml`。工作流签出触发事件的完整 `github.sha`，在 Ubuntu 22.04、Rust 1.96.0 下仅执行构建；**不执行 soo、测试 ELF、`--list` 或性能测试**。本地对此工具的检查也只限 Python AST、YAML 和源码静态核验。该流程不调用已有 `ci.yml`；已有工作流的自动触发行为不由本文件修改。
+
+```sh
+gh workflow run linux-test-bundle.yml --ref 要构建的已推送分支或标签
+```
+
+`build_test_bundle.py` 只在 Linux x86_64 上运行，拒绝非完整源 SHA、非干净 checkout 和已存在的构建目录。主要编译命令为：
+
+```sh
+cargo +1.96.0 test --no-run --release --locked --target x86_64-unknown-linux-gnu --message-format=json
+cargo +1.96.0 build --release --locked --target x86_64-unknown-linux-gnu --message-format=json
+```
+
+没有共享 target/cache；不覆盖 Cargo profile。测试使用 `target/tests`，最后的正常产品构建使用独立的 `target/product`，避免 dev-dependency 特性合并影响性能产物。测试编译生成的普通 soo 也会保留，专门满足 `CARGO_BIN_EXE_soo`；它不是正式性能二进制。完整命令及每项 `CARGO_TARGET_DIR`、显式构建环境、Cargo/Rust/CC 版本、源提交与树、原始 Cargo JSON/stderr、`readelf` 的 ELF/动态依赖记录均进入归档。编译产物从 Cargo `compiler-artifact` 的 `package_id`、`executable`、`profile.test` 和 `target` 精确提取，并与 `cargo metadata --format-version=1` 的测试目标集合核对；CI 不执行程序来发现测试名称。字段含义见 [Cargo JSON messages](https://doc.rust-lang.org/cargo/reference/external-tools.html#json-messages)。
+
+上传的 artifact 名称含完整源 SHA、run ID 和 attempt，里面有 `soo-linux-tests-<SHA>-<run_id>-<attempt>.tar.gz`、相邻 `.sha256` 文件和同版本 `run_test_bundle.py`。包内 `manifest.json` 记录：
+
+| 字段 | 用途 |
+| --- | --- |
+| `source_sha`、`source_tree`、`run_id`、`run_attempt` | 绑定源版本与单次构建 |
+| `root`、`cwd`、`target` | 固定 Linux 解包目录、测试工作目录和架构 |
+| `product`、`test_product`、`tests` | 正常产品路径、测试专用普通 soo，以及实际测试目标 ID、路径和 Cargo artifact 元数据 |
+| `files` | 每个已声明文件的相对路径、SHA256、字节数、权限和 ELF 标记 |
+| `build_metadata`、`elf_metadata` | 构建命令/工具链和静态动态依赖信息 |
+| `doctests`、`runtime_requirements` | 明确未打包项和运行依赖 |
+
+**不是可任意搬动的测试包。** `tests/config_flat.rs` 使用编译期 `env!("CARGO_BIN_EXE_soo")`，且读取相对 `examples/...`。所以 CI 在 `/tmp/soo-linux-tests-<run_id>-<attempt>/source` 编译，target 在同根目录下；测试机必须原样恢复这个绝对根目录，再以 `source` 为 cwd 运行。归档只含 Git 跟踪文件、产品/测试 ELF 和构建证据，不含 `.git`、Cargo 缓存或整套编译工具链。不得用系统软链接或假的 `rustc/git` 填补依赖。
+
+将三个文件上传到已有 Linux 测试机的新受限目录，核对 GitHub 下载产物的 SHA256 后执行；以下 SHA 必须替换为本次实际值，结果目录必须全新且在固定根目录外：
+
+```sh
+python3 /absolute/upload/run_test_bundle.py \
+  /absolute/upload/soo-linux-tests-<SHA>-<run_id>-<attempt>.tar.gz \
+  --sha256 <归档完整SHA256> --source-sha <完整40位源SHA> \
+  --results /absolute/new-test-results --timeout 600 --total-timeout 7200
+```
+
+测试机需要 Python 3.10+、Linux x86_64，以及满足 `metadata/elf.json` 的 GNU 动态加载器/库；默认非 ignored 测试不需要 Rust/gcc。新建固定根目录权限为 0700；同名目录已经存在时默认拒绝，不能覆盖已有状态。运行器在任何测试开始前验证归档 SHA、源 SHA、全部逐文件 SHA/大小/权限、ELF64 x86_64、测试目标身份及 runner 自身来源，拒绝绝对/越界路径、链接、特殊文件、重复及未声明文件。
+
+默认串行运行清单中全部测试 ELF，每个先在测试机执行 `--list --format terse`，再执行 `--test-threads=1 --nocapture`；默认不执行 ignored。实际测试名字、标准输出、标准错误、参数、退出码、超时和清理状态分别保存在编号目录。`status.json` 列出完整选择范围并核对实际 libtest 汇总数量，前面的失败不会被最后成功覆盖；只有该选择范围全部成功且清理无错才退出 0。精确单项或 ignored 选择必须确实执行全部所选测试，不能以零运行或仅 ignored 的退出 0 代替成功。包编译成功不代表任何测试已通过，默认成功也不代表 ignored 或性能验收已通过。
+
+`--timeout` 是单个测试 ELF 的期限（1～7200 秒，默认 600）；`--total-timeout` 是整个执行矩阵的工作期限（1～86400 秒，默认 7200），不含上传和整包校验。列举测试单独最多 30 秒，并受剩余总期限限制。每次测试进程独占新 session/process group；退出、超时和收到 INT/TERM/HUP 均清理该组，TERM 后等待 2 秒，必要时 KILL，再最多等待 5 秒，并检查组内仍存活的进程。外层仍应使用独立 transient unit 的 `KillMode=control-group`、`UMask=0077`、`RuntimeMaxSec`，覆盖强制终止等无法执行 Python 清理的情况，并给退出清理预留时间。不要将现有节点服务加入该 unit。
+
+单项重跑或补充 ignored 时显式使用 `--reuse-root`：它仍会从同一归档逐文件核验已解包目录，拒绝文件改动或额外文件/目录；结果必须换新目录。`--target` 可重复填写 **manifest 中的完整 ID**，例如 `test:config_flat`；`--exact-test` 必须搭配一个 `--target`，且远端列表必须确认该名字存在。
+
+```sh
+# 独立客户端验收的例子；仅当测试资源已准备好时执行。
+SOO_TEST_MIHOMO=/absolute/independent/mihomo \
+python3 /absolute/upload/run_test_bundle.py /absolute/upload/<本次归档>.tar.gz \
+  --sha256 <归档完整SHA256> --source-sha <完整40位源SHA> \
+  --results /absolute/new-vmess-results --reuse-root \
+  --target test:vmess_mihomo --ignored --timeout 600 --total-timeout 900
+```
+
+`--ignored` 必须明确选择 target，且该选择内必须有测试；不会自动运行所有外部依赖验收。仅在此模式下向子进程传递调用者显式设置的 `SOO_TEST_MIHOMO`、`SOO_TEST_REDIS_URL`、`SOO_TEST_REDIS_TIMEOUT_MS`。Redis 必须是独立可清空的验收实例，不能指向现有用户/生产实例。所有 `SOO_*` 子进程 helper 开关和产品凭据均从继承环境移除；测试自行设置的合成值不受影响。临时文件放在该次结果目录的 `tmp/`，持续负载报告放在该次结果目录的 `sustained/`。根目录和失败证据不会自动删除。
+
+当前还必须明确两项边界：
+
+- `tests/support_runtime/mod.rs::metadata()` 会直接调用真实 `rustc -vV` 和 `git rev-parse HEAD`；部分 `runtime_mihomo` ignored 测试会调用它。无 Rust 且没有 Git 元数据的测试机不能直接通过这些项目，不能将其算作已验收。需要独立修改该测试元数据输入方式后重新编译，或明确提供真实依赖；本工具不伪造输出。
+- `cargo test --no-run` 不打包 rustdoc 文档测试。本次检查源码没有文档测试代码块，但这不是将来新提交的保证；将来增加 doctest 时必须另行解决，不能把本包声明为已包含。相关行为见 [cargo test](https://doc.rust-lang.org/cargo/commands/cargo-test.html#documentation-tests)。

@@ -1,0 +1,46 @@
+name: Linux test bundle (compile only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-test-bundle-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  bundle:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: never
+      AWS_LC_SYS_USE_SYSTEM: '0'
+    steps:
+      - name: Checkout exact triggering commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes build-essential ca-certificates binutils
+      - name: Rust 1.96.0
+        run: rustup toolchain install 1.96.0 --profile minimal --target x86_64-unknown-linux-gnu
+      - name: Compile and package without executing tests or soo
+        env:
+          SOO_BUNDLE_SOURCE_SHA: ${{ github.sha }}
+        run: |
+          python3 tests/performance_ab/build_test_bundle.py \
+            --source-sha "$SOO_BUNDLE_SOURCE_SHA" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --output-dir "$RUNNER_TEMP/soo-linux-test-bundle"
+      - name: Upload Linux test bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: soo-linux-tests-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/soo-linux-test-bundle/*
+          if-no-files-found: error
+          retention-days: 14
