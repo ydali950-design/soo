@@ -19,9 +19,9 @@
 
 ## 新增：取消手填端口和内部账本路径
 - [x] 公共模型：Node.listen_port和PanelSnapshot.listen_port为Option<u16>，ServerConfig.port_from_panel默认为false供旧配置兼容。2205bc4全target编译通过。
-- [ ] 独立任务panel_listen：仅src/panel.rs与tests/panel.rs，按已读授权文档解析VMess内部端口、SSR覆盖及承载用户端口；不猜Trojan偏移歧义。
-- [ ] 独立任务auto_state：仅src/config.rs、src/config/flat.rs、tests/config_flat.rs；省略端口启用面板模式，省略listen默认::，账本按原scope自动管理，显式旧路径不改变。
-- [ ] 主任务：daemon/server监听初始化与端口更新、计费/撤权验证、示例及部署文档；6.3 Astra Ultra只读审计。
+- [x] 独立任务panel_listen：仅src/panel.rs与tests/panel.rs，按已读授权文档解析VMess内部端口、SSR覆盖及承载用户端口；不猜Trojan偏移歧义。
+- [x] 独立任务auto_state：仅src/config.rs、src/config/flat.rs、tests/config_flat.rs；省略端口启用面板模式，省略listen默认::，账本按原scope自动管理，显式旧路径不改变。
+- [x] 主任务：daemon/server监听初始化与端口更新、计费/撤权验证、示例及部署文档；6.3 Astra Ultra只读审计。
 - [ ] 完整回归、双平台CI、配置迁移准备与交付。
 - 授权文档明确：VMess inside_port优先内部监听，outside_port不是监听覆盖；SSR soga_port覆盖，否则唯一承载用户port。Trojan文档偏移表述冲突，须补取准确源码证据或明确拒绝自动推断。
 - 并行基准2205bc422455e3675c243b54ac1c5c95021d50f9；两个任务均无实现前置，均禁止写入未分配路径、依赖锁、远程、计划与共享生成物；只提交，由主任务审查集成。
@@ -121,7 +121,7 @@
 
 ## 验收边界
 首版已扩展到已核验的 Trojan + TLS、VMess AEAD TCP 和 SSR 多用户组合。gRPC/XTLS/WebSocket、其他协议组合、ACME、geo 数据和外部代理出站不得标记为已实现。
-本地测试使用合成用户和临时证书，不读取生产凭据。实际节点端口由显式监听配置指定。
+本地测试使用合成用户和临时证书，不读取生产凭据。新.conf默认面板下发监听端口，旧显式监听配置继续兼容。
 
 ## 并行任务（基准 a06f568cb084c826c367448e3407d0108ab50f17）
 - acceptance：分支 codex/20261230-010001/acceptance；独立 worktree；只改 tests/acceptance.rs、tests/server.rs，验证 cargo test --locked --test acceptance --test server。依赖已集成 runtime。

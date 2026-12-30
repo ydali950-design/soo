@@ -142,6 +142,10 @@ impl Process {
                 control.local_addr().unwrap().to_string(),
             )
             .env("SOO_ACCEPTANCE_KEY", "synthetic-acceptance-key")
+            .env(
+                "LOCALAPPDATA",
+                config.parent().unwrap().join("automatic-state"),
+            )
             .env_remove("SOO_DISABLED_REDIS_ACCEPTANCE_URL")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -519,6 +523,26 @@ async fn panel_port_reload_preserves_accounting_and_retries_after_conflict() {
 }
 
 #[tokio::test]
+async fn automatic_port_missing_from_panel_fails_without_random_listener() {
+    let f = Fixture::new(60, None).await;
+    f.panel.state.node_protocol.store(11, Ordering::SeqCst);
+    f.panel.state.listen_port.store(0, Ordering::SeqCst);
+    let mut config = f.config.clone();
+    config.panel.key = Some("synthetic-acceptance-key".into());
+    config.panel.key_env.clear();
+    config.server.protocol = soo::model::InboundProtocol::Vmess;
+    config.server.port_from_panel = true;
+    config.server.listen.set_port(0);
+    let result = timeout(
+        Duration::from_secs(3),
+        daemon::run(config, CancellationToken::new()),
+    )
+    .await
+    .expect("missing port must not start a listener");
+    assert_eq!(result, Err("panel_listen_port_missing".into()));
+}
+
+#[tokio::test]
 async fn port_conflict_does_not_prevent_user_revocation() {
     let mut f = Fixture::new(60, None).await;
     f.use_panel_port();
@@ -544,6 +568,85 @@ async fn port_conflict_does_not_prevent_user_revocation() {
         .await;
     assert_closed(&mut denied).await;
     process.stop().await;
+}
+
+#[tokio::test]
+async fn listener_reload_does_not_cancel_an_inflight_traffic_report() {
+    let mut f = Fixture::new(1, None).await;
+    f.use_panel_port();
+    let text = std::fs::read_to_string(&f.config_path)
+        .unwrap()
+        .replace("request_timeout_secs=1", "request_timeout_secs=5")
+        .replace("stale_secs=4", "stale_secs=12");
+    std::fs::write(&f.config_path, text).unwrap();
+    let process = f.start().await;
+    f.panel
+        .state
+        .hold_traffic_response
+        .store(true, Ordering::SeqCst);
+    transfer(&f).await;
+    f.panel.state.wait_traffic(1).await;
+    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = reserved.local_addr().unwrap();
+    drop(reserved);
+    f.panel
+        .state
+        .listen_port
+        .store(address.port(), Ordering::SeqCst);
+    process.events.wait("listener_reloaded", 1).await;
+    f.config.server.listen = address;
+    transfer(&f).await;
+    f.panel
+        .state
+        .hold_traffic_response
+        .store(false, Ordering::SeqCst);
+    f.panel.state.release.add_permits(1);
+    process.events.wait("traffic_acknowledged", 2).await;
+    process.stop().await;
+    let total = f
+        .panel
+        .state
+        .traffic()
+        .iter()
+        .flat_map(|v| v["data"].as_array().unwrap())
+        .fold((0, 0), |(u, d), v| {
+            (u + v["u"].as_u64().unwrap(), d + v["d"].as_u64().unwrap())
+        });
+    assert_eq!(total, (12, 16));
+    let summary = f.journal().unwrap().summary().unwrap();
+    assert_eq!((summary.pending, summary.quarantined), (0, 0));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn automatic_journal_path_runs_accounts_and_reopens_on_restart() {
+    let mut f = Fixture::new(60, None).await;
+    f.panel
+        .state
+        .listen_port
+        .store(f.config.server.listen.port(), Ordering::SeqCst);
+    f.config_path = f.files.path().join("soo.conf");
+    std::fs::write(&f.config_path, format!(
+        "type=sspanel-uim\napi=webapi\nserver_type=trojan\nnode_id=42\nwebapi_url={}\nsoo_webapi_key_env=SOO_ACCEPTANCE_KEY\nlisten=127.0.0.1\ncert_file=certificate.pem\nkey_file=private-key.pem\nsoo_allow_http_loopback=true\nban_private_ip=false\n",
+        f.panel.url
+    )).unwrap();
+    f.config.state.database = f
+        .files
+        .path()
+        .join("automatic-state/soo")
+        .join(format!("traffic-{}.db", f.config.scope()));
+    assert!(!f.config.state.database.exists());
+    let process = f.start().await;
+    transfer(&f).await;
+    process.stop().await;
+    assert!(f.config.state.database.is_file());
+    let summary = f.journal().unwrap().summary().unwrap();
+    assert_eq!((summary.pending, summary.quarantined), (0, 0));
+    let reports = f.panel.state.traffic();
+    assert_eq!(reports, [json!({"data":[{"user_id":7,"u":6,"d":8}]})]);
+    let restarted = f.start().await;
+    restarted.stop().await;
+    assert_eq!(f.panel.state.traffic(), reports);
 }
 
 #[tokio::test]

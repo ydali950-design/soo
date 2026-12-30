@@ -2,7 +2,7 @@
 
 适用于有 systemd 的 Linux 主机。先在目标架构构建 release 二进制，或下载已通过 CI 的对应架构产物；不要在 Linux 上使用 Windows 二进制。这里提供安装步骤，不会自动执行生产部署。
 
-服务以独立非 root 用户 `soo` 运行，默认端口 `8443`，不需要网络管理或低端口绑定权限。示例仅监听 IPv4；需要 IPv6 时明确修改 `listen`（IP）和`soo_listen_port`（端口） 并验收系统的双栈行为。
+服务以独立非 root 用户 `soo` 运行，端口从面板取得，默认监听全部IPv4/IPv6。以下Trojan部署示例在面板填写`port=8443`。绑定低端口是否需要额外权限以目标系统为准；权限不足会报错，不自动放权或换端口。
 
 ## 首次安装
 
@@ -57,7 +57,7 @@ sudo systemctl status soo --no-pager
 
 `ProtectSystem=strict` 将常规文件系统设为只读，systemd 自动允许服务写入自己的 StateDirectory。`ProtectHome=true` 会阻止读取用户 home 下的证书；因此使用 `/etc/soo/tls`。`UMask=0077` 限制运行时新建文件的权限。
 
-保持 `soo_state_database=/var/lib/soo/trojan-traffic.db`，或同步调整服务允许写入的目录；不要只修改数据库路径后假定仍有写权限。不能让多个 soo 实例共用同一个账本。
+新配置不需要填写`soo_state_database`，程序在`/var/lib/soo`自动为每个面板和节点生成独立流量账本，不需要安装数据库服务。同一面板/节点重复启动会被账本锁拒绝。已有部署继续保留原显式路径；若确需指定其他目录，应同步调整服务写入权限。
 
 ## 更新、停机和诊断
 

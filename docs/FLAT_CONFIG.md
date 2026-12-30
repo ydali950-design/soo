@@ -11,14 +11,24 @@
 - `type=sspanel-uim`、`api=webapi`；仅支持此面板与接口组合。
 - `server_type=v2ray|trojan|ssr`，分别使用现有VMess AEAD TCP、Trojan TLS、SSR多用户实现。`node_id`为单个正整数；多节点使用独立配置和独立进程。
 - `webapi_url`、`webapi_key`；密钥也可改用soo扩展项`soo_webapi_key_env`指定环境变量名，两者不能同时配置。未写两者时使用`SOO_PANEL_KEY`，`check`不读取环境密钥或请求面板。
-- `listen`只接收一个IP地址，省略为`::`。端口必须显式填写`soo_listen_port`，范围1..65535；当前不从面板自动推导端口，不支持`all`或多地址。
-- `soo_state_database`必须指定独立账本路径；`soo_routes`可指定现有格式的本地路由文件。相对路径按配置文件目录解析。
+- `listen`只接收一个IP地址，省略为`::`，TCP/SSR UDP主动启用IPv4/IPv6双栈。端口默认从面板取得；`soo_listen_port`仅为旧部署兼容覆盖项，显式填写时范围1..65535，空值和0无效。不支持`all`或多地址列表。
+- `soo_state_database`无需填写：Linux默认`/var/lib/soo/traffic-<scope>.db`，Windows默认`%LOCALAPPDATA%\soo\traffic-<scope>.db`。这是内嵌流量账本，不需要外部数据库服务。scope沿用面板根地址（去除末尾斜线）与节点ID的SHA-256；改端口、密钥或配置文件位置不会新建不同账本。已有显式路径继续使用，升级时不要删除；相对路径仍以配置文件目录解析。Windows自动路径要求LOCALAPPDATA为绝对路径。
+- `soo_routes`可指定现有格式的本地路由文件，相对路径按配置文件目录解析。
 - `cert_file`、`key_file`映射TLS文件；Trojan必须填写。
 - `check_interval`、`submit_interval`单位秒，范围1..120；分别默认60。`soo_request_timeout_secs`默认10，`soo_stale_secs`默认180，沿用现有约束。
 - `proxy_protocol`、`udp_proxy_protocol`、`force_proxy_protocol`均默认false；前两者分别开TCP/SSR原生UDP接收，force仅使已开启方向强制要求头部。来源名单不必填；可选soo扩展项`soo_proxy_trusted_cidrs`为逗号分隔CIDR，空值不限制来源。
 - `tcp_timeout`、`udp_timeout`使用分钟，分别默认120、2；TCP为0时不因空闲关闭，UDP必须大于0，上限均10080分钟。旧TOML的`idle_timeout_secs`仍为秒，未指定独立UDP时限时保留旧共享行为。
 - `ban_private_ip`映射目标内网阻止，soo缺省true；需要改变时明确填写。`ssr_cid_limit=true`尚未实现；SSR配置必须明确填写`ssr_cid_limit=false`，沿用当前按IP计数。
 - `soo_max_connections`、`soo_handshake_timeout_secs`、`soo_connect_timeout_secs`、`soo_max_udp_targets`、`soo_max_udp_sockets`分别映射原server同名无前缀字段，默认值与范围不变。`soo_allow_http_loopback`仅用于隔离测试。
+
+## 面板端口与更新
+
+- VMess：节点`server`的端口段，存在`inside_port`时覆盖；`outside_port`仅为客户端外部端口，不作为监听端口。
+- SSR：节点`soga_port`优先，否则从唯一`is_multi_user=2`承载用户的`port`取得；普通用户端口不参与监听。节点带参数时按已核验的`port=承载端口#外部端口|soga_port=监听端口`格式解析。
+- Trojan：使用节点`server`里的单值`port`。现有资料对`port=a#b`方向不一致，自动模式明确拒绝推断，旧部署保留显式`soo_listen_port`。
+- 自动模式冷启动缺少有效端口时返回`panel_listen_port_missing`，不会随机绑定端口。`check`只验证本地配置，不查询面板或创建账本。
+- 面板改端口后按同步周期更新：先绑定新TCP及所需UDP，成功后结束旧会话并释放旧监听，再启用新监听。计量器、账本和上报任务保持同一份，不重复上报。端口占用/权限不足时记录`listener_reload_failed`，保留旧监听，下次成功同步再次尝试；授权撤销和快照过期独立执行。
+- SSR在运行中收到禁用或空用户快照时，即使承载端口不再下发，仍立即撤权。主配置中的显式监听端口不随面板变化。
 
 ## Redis
 

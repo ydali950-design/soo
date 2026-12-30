@@ -354,12 +354,11 @@ impl Fixture {
                 &format!("soo_listen_port={}\n", self.config.server.listen.port()),
                 "",
             )
-            .replace("listen=127.0.0.1\n", "")
             .replace("check_interval=60\n", "check_interval=1\n");
         std::fs::write(&self.config_path, text).unwrap();
         let resolved = Config::load(&self.config_path).unwrap();
         assert!(resolved.server.port_from_panel);
-        assert_eq!(resolved.server.listen, "[::]:0".parse().unwrap());
+        assert_eq!(resolved.server.listen, "127.0.0.1:0".parse().unwrap());
     }
     pub fn change_panel_port(&self, port: u16) {
         self.panel.state.listen_port.store(port, Ordering::SeqCst);

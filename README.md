@@ -67,15 +67,14 @@ server_type=v2ray
 node_id=1
 webapi_url=https://panel.example.invalid/
 soo_webapi_key_env=SOO_PANEL_KEY
-listen=0.0.0.0
-soo_listen_port=20111
-soo_state_database=/var/lib/soo/traffic.db
 proxy_protocol=true
 udp_proxy_protocol=false
 force_proxy_protocol=false
 ```
 
 可以删除 `soo_webapi_key_env` 改填 `webapi_key`，二者不能混写。填写密钥后的配置仅保存在受限的服务器文件中，不提交仓库。`check` 不联网、不读取环境密钥；启动才实际认证面板。
+
+无需配置监听端口或数据库：端口从面板节点取得，监听地址默认全部IPv4/IPv6，内部流量账本自动按面板和节点隔离保存，不需要安装数据库服务。已有部署明确填写的账本路径继续沿用，不要在升级时删除该配置。自动模式下，面板改端口会在同步后切换并断开旧连接；新端口占用则保留旧监听、继续同步授权并重试。
 
 ```sh
 soo check --config /etc/soo/soo.conf
@@ -118,7 +117,7 @@ soo check --config /etc/soo/config.toml
 
 面板明确切换节点协议或下发不支持的协议组合时立即撤销旧授权；不会继续沿用旧协议到 TTL。
 
-每次同步周期还会读取指定路由文件及证书文件。内容未变不替换对象，因此不会重置路由轮询；新内容解析失败时保留旧配置。证书与私钥应配套替换。**主配置文件不会自动重载**，修改面板地址、监听端口、超时、密钥等需重启服务。
+每次同步周期还会读取指定路由文件及证书文件。内容未变不替换对象，因此不会重置路由轮询；新内容解析失败时保留旧配置。证书与私钥应配套替换。**主配置文件不会自动重载**，修改本地面板地址、显式监听设置、超时、密钥等需重启服务。默认自动端口模式的面板端口变更会随同步生效。
 
 ### 路由规则
 

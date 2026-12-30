@@ -100,11 +100,7 @@ impl Revisions {
     }
 }
 pub fn scope(config: &Config) -> String {
-    hex::encode(Sha256::digest(format!(
-        "{}\n{}",
-        config.panel.base_url.trim_end_matches('/'),
-        config.panel.node_id
-    )))
+    config.scope()
 }
 pub fn check(config: &Config) -> Result<(), String> {
     config.validate().map_err(|e| e.to_string())?;
