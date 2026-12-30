@@ -17,7 +17,10 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU16, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -103,6 +106,7 @@ impl Case {
 
 struct PanelState {
     case: Case,
+    listen_port: AtomicU16,
     traffic: Mutex<Vec<Value>>,
 }
 pub struct Panel {
@@ -119,14 +123,27 @@ async fn node(
     Query(query): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     authorize(&query);
-    Json(state.case.node())
+    let mut response = state.case.node();
+    let port = state.listen_port.load(Ordering::SeqCst);
+    response["data"]["server"] = json!(match state.case {
+        Case::VmessAes | Case::VmessChacha => format!("localhost;{port};0;tcp"),
+        Case::Ssr => "localhost".to_string(),
+        Case::Trojan => format!("localhost;port={port}"),
+    });
+    Json(response)
 }
 async fn users(
     State(state): State<Arc<PanelState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     authorize(&query);
-    Json(state.case.users())
+    let mut response = state.case.users();
+    for row in response["data"].as_array_mut().unwrap() {
+        if row["is_multi_user"] == 2 {
+            row["port"] = json!(state.listen_port.load(Ordering::SeqCst));
+        }
+    }
+    Json(response)
 }
 async fn ack(Query(query): Query<HashMap<String, String>>) -> Json<Value> {
     authorize(&query);
@@ -157,6 +174,7 @@ impl Panel {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let state = Arc::new(PanelState {
             case,
+            listen_port: AtomicU16::new(443),
             traffic: Mutex::new(Vec::new()),
         });
         let app = Router::new()
@@ -199,6 +217,31 @@ pub struct Process {
     events: Arc<Events>,
 }
 impl Process {
+    pub async fn wait_event(&self, event: &str, count: usize) {
+        timeout(Duration::from_secs(15), async {
+            loop {
+                let notified = self.events.changed.notified();
+                let seen = self
+                    .events
+                    .lines
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|line| {
+                        serde_json::from_str::<Value>(line)
+                            .ok()
+                            .is_some_and(|v| v["fields"]["event"] == event)
+                    })
+                    .count();
+                if seen >= count {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing event {event}"));
+    }
     async fn start(config: &Path, log_path: Option<&Path>, redis_url: Option<&str>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut log = log_path.map(|path| {
@@ -299,6 +342,28 @@ pub struct Fixture {
     pub panel: Panel,
 }
 impl Fixture {
+    pub fn use_panel_port(&mut self) {
+        self.use_flat_config(false, false, false);
+        self.panel
+            .state
+            .listen_port
+            .store(self.config.server.listen.port(), Ordering::SeqCst);
+        let text = std::fs::read_to_string(&self.config_path).unwrap();
+        let text = text
+            .replace(
+                &format!("soo_listen_port={}\n", self.config.server.listen.port()),
+                "",
+            )
+            .replace("listen=127.0.0.1\n", "")
+            .replace("check_interval=60\n", "check_interval=1\n");
+        std::fs::write(&self.config_path, text).unwrap();
+        let resolved = Config::load(&self.config_path).unwrap();
+        assert!(resolved.server.port_from_panel);
+        assert_eq!(resolved.server.listen, "[::]:0".parse().unwrap());
+    }
+    pub fn change_panel_port(&self, port: u16) {
+        self.panel.state.listen_port.store(port, Ordering::SeqCst);
+    }
     pub async fn new(case: Case, binary: &Path) -> Self {
         Self::with_proxy(case, binary, ProxyProtocolMode::Disabled, 120).await
     }

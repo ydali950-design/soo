@@ -11,7 +11,11 @@ use std::{
 use support_runtime::{
     Case, Fixture, ProxyDatagramRelay, ProxyStreamRelay, performance, sustained_load, udp_echo,
 };
-use tokio::{io::AsyncReadExt, net::TcpStream, time::timeout};
+use tokio::{
+    io::AsyncReadExt,
+    net::{TcpListener, TcpStream, UdpSocket},
+    time::timeout,
+};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{filter::Targets, prelude::*};
 
@@ -434,4 +438,74 @@ async fn independent_runtime_flat_config_separates_tcp_and_udp_proxy_switches() 
         std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     }
     println!("runtime_flat_config_acceptance {report}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires independent SOO_TEST_MIHOMO; live panel listen-port reload and billing"]
+async fn independent_runtime_panel_port_reload_preserves_tcp_udp_billing() {
+    let binary = std::env::var_os("SOO_TEST_MIHOMO").expect("SOO_TEST_MIHOMO is required");
+    for case in [Case::VmessAes, Case::Ssr, Case::Trojan] {
+        let mut fixture = Fixture::new(case, Path::new(&binary)).await;
+        fixture.use_panel_port();
+        let original = fixture.address();
+        let process = fixture.start().await;
+        let mut first = fixture.peer().await;
+        timeout(Duration::from_secs(30), performance(first.address, 1))
+            .await
+            .unwrap();
+        let first_udp = timeout(Duration::from_secs(20), udp_echo(first.address))
+            .await
+            .unwrap();
+        let tcp_reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let new_address = tcp_reservation.local_addr().unwrap();
+        let udp_reservation = UdpSocket::bind(new_address).await.unwrap();
+        drop(tcp_reservation);
+        fixture.change_panel_port(new_address.port());
+        if matches!(case, Case::Ssr) {
+            process.wait_event("listener_reload_failed", 1).await;
+            // A UDP conflict must not leave a TCP listener at the new port.
+            let partial = TcpListener::bind(new_address).await.unwrap();
+            drop(partial);
+            timeout(Duration::from_secs(30), performance(first.address, 1))
+                .await
+                .unwrap();
+        }
+        drop(udp_reservation);
+        process.wait_event("listener_reloaded", 1).await;
+        let released_tcp = TcpListener::bind(original).await.unwrap();
+        let released_udp = UdpSocket::bind(original).await.unwrap();
+        first.stop().await;
+        let mut second = fixture.peer_via_port(new_address.port()).await;
+        timeout(Duration::from_secs(30), performance(second.address, 1))
+            .await
+            .unwrap();
+        let second_udp = timeout(Duration::from_secs(20), udp_echo(second.address))
+            .await
+            .unwrap();
+        second.stop().await;
+        process.stop().await;
+        fixture.assert_empty_journal();
+        let connections = if matches!(case, Case::Ssr) { 3 } else { 2 };
+        let expected =
+            connections * support_runtime::BYTES_PER_CONNECTION as u64 + first_udp + second_udp;
+        assert_eq!(
+            fixture.panel.totals(),
+            (expected, expected),
+            "{}",
+            case.name()
+        );
+        let reports = fixture.panel.traffic();
+        let restarted = fixture.start().await;
+        restarted.stop().await;
+        assert_eq!(
+            fixture.panel.traffic(),
+            reports,
+            "replayed traffic after port reload"
+        );
+        drop((released_tcp, released_udp));
+        println!(
+            "panel_port_reload {}",
+            json!({"protocol":case.name(),"expected_bytes_each_direction":expected,"actual":fixture.panel.totals(),"restart_replayed_traffic":false})
+        );
+    }
 }

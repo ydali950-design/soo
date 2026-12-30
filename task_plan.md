@@ -18,12 +18,16 @@
 用户进一步要求端口站点下发、listen按soga缺省、无需手填数据库。先实现面板端口解析和自动账本路径，再更新迁移配置。原服务继续运行；本轮已确认配置/服务哈希未变，Redis连接仍超时。
 
 ## 新增：取消手填端口和内部账本路径
-- [ ] 公共模型：Node.listen_port和PanelSnapshot.listen_port为Option<u16>，ServerConfig.port_from_panel默认为false供旧配置兼容。
+- [x] 公共模型：Node.listen_port和PanelSnapshot.listen_port为Option<u16>，ServerConfig.port_from_panel默认为false供旧配置兼容。2205bc4全target编译通过。
 - [ ] 独立任务panel_listen：仅src/panel.rs与tests/panel.rs，按已读授权文档解析VMess内部端口、SSR覆盖及承载用户端口；不猜Trojan偏移歧义。
 - [ ] 独立任务auto_state：仅src/config.rs、src/config/flat.rs、tests/config_flat.rs；省略端口启用面板模式，省略listen默认::，账本按原scope自动管理，显式旧路径不改变。
 - [ ] 主任务：daemon/server监听初始化与端口更新、计费/撤权验证、示例及部署文档；6.3 Astra Ultra只读审计。
 - [ ] 完整回归、双平台CI、配置迁移准备与交付。
 - 授权文档明确：VMess inside_port优先内部监听，outside_port不是监听覆盖；SSR soga_port覆盖，否则唯一承载用户port。Trojan文档偏移表述冲突，须补取准确源码证据或明确拒绝自动推断。
+- 并行基准2205bc422455e3675c243b54ac1c5c95021d50f9；两个任务均无实现前置，均禁止写入未分配路径、依赖锁、远程、计划与共享生成物；只提交，由主任务审查集成。
+- panel_listen：分支codex/20261230-173953/panel_listen；Worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261230-173953/panel_listen；验证cargo test --locked --test panel及fmt。
+- auto_state：分支codex/20261230-173953/auto_state；Worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261230-173953/auto_state；验证cargo test --locked --test config_flat及cargo test --locked --lib config::和fmt。
+- 主任务拥有Cargo依赖、daemon/server监听管理、运行层测试、文档；6.3 Astra Ultra只读设计与代码审计。两个Worktree均已附加当前聊天。
 
 ## 新增：迁移前配置整理
 - [ ] 刷新实际配置、服务状态、旧备份及监听证据；只返回脱敏摘要。

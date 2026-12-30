@@ -109,13 +109,91 @@ pub async fn serve(
     state: Arc<ServerState>,
     shutdown: CancellationToken,
 ) -> Result<(), Error> {
-    let limit = Arc::new(Semaphore::new(config.max_connections));
-    let udp_budget = Arc::new(Semaphore::new(config.max_udp_sockets));
     let datagrams = if config.protocol == InboundProtocol::Ssr {
-        Some(Arc::new(UdpSocket::bind(listener.local_addr()?).await?))
+        Some(bind_datagrams(listener.local_addr()?)?)
     } else {
         None
     };
+    serve_bound(
+        Listeners {
+            listener,
+            datagrams,
+        },
+        config,
+        state,
+        shutdown,
+    )
+    .await
+}
+
+pub(crate) struct Listeners {
+    listener: TcpListener,
+    datagrams: Option<UdpSocket>,
+}
+
+fn inbound_socket(address: SocketAddr, datagram: bool) -> Result<socket2::Socket, Error> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(address),
+        if datagram {
+            socket2::Type::DGRAM
+        } else {
+            socket2::Type::STREAM
+        },
+        Some(if datagram {
+            socket2::Protocol::UDP
+        } else {
+            socket2::Protocol::TCP
+        }),
+    )?;
+    if address.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED) {
+        socket.set_only_v6(false)?;
+    }
+    #[cfg(unix)]
+    if !datagram {
+        socket.set_reuse_address(true)?;
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    Ok(socket)
+}
+
+fn bind_datagrams(address: SocketAddr) -> Result<UdpSocket, Error> {
+    UdpSocket::from_std(inbound_socket(address, true)?.into()).map_err(Into::into)
+}
+
+impl Listeners {
+    pub(crate) fn bind(address: SocketAddr, protocol: InboundProtocol) -> Result<Self, Error> {
+        let socket = inbound_socket(address, false)?;
+        // Keep both sockets owned together: a UDP conflict drops the TCP bind too.
+        let datagrams = if protocol == InboundProtocol::Ssr {
+            Some(bind_datagrams(
+                socket.local_addr()?.as_socket().ok_or(Error::Io)?,
+            )?)
+        } else {
+            None
+        };
+        socket.listen(1024)?;
+        let listener = TcpListener::from_std(socket.into())?;
+        Ok(Self {
+            listener,
+            datagrams,
+        })
+    }
+}
+
+pub(crate) async fn serve_bound(
+    listeners: Listeners,
+    config: ServerConfig,
+    state: Arc<ServerState>,
+    shutdown: CancellationToken,
+) -> Result<(), Error> {
+    let Listeners {
+        listener,
+        datagrams,
+    } = listeners;
+    let limit = Arc::new(Semaphore::new(config.max_connections));
+    let udp_budget = Arc::new(Semaphore::new(config.max_udp_sockets));
+    let datagrams = datagrams.map(Arc::new);
     let datagram_stop = CancellationToken::new();
     let datagram_task = async {
         if let Some(socket) = datagrams {

@@ -20,7 +20,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering},
     },
     time::Duration,
 };
@@ -197,6 +197,7 @@ impl Process {
 struct PanelState {
     keys: Mutex<Vec<String>>,
     node_protocol: AtomicU8,
+    listen_port: AtomicU16,
     // 0 = authorized, 1 = disabled node, 2 = failed refresh, 3 = empty user list.
     users: AtomicU8,
     unknown_traffic_response: AtomicBool,
@@ -210,6 +211,7 @@ impl Default for PanelState {
         Self {
             keys: Mutex::new(Vec::new()),
             node_protocol: AtomicU8::new(14),
+            listen_port: AtomicU16::new(443),
             users: AtomicU8::new(0),
             unknown_traffic_response: AtomicBool::new(false),
             hold_traffic_response: AtomicBool::new(false),
@@ -272,10 +274,11 @@ async fn node(
         .unwrap()
         .push(query.get("key").unwrap().clone());
     let sort = state.node_protocol.load(Ordering::SeqCst);
+    let port = state.listen_port.load(Ordering::SeqCst);
     let server = if sort == 11 {
-        "localhost;443;0;tcp;;"
+        format!("localhost;{port};0;tcp;;")
     } else {
-        "localhost;port=443"
+        format!("localhost;port={port}")
     };
     Json(
         json!({"ret":1,"data":{"sort":sort,"type":"ss-panel-v3-mod_Uim","node_speedlimit":0,"server":server}}),
@@ -325,6 +328,25 @@ struct Fixture {
     panel: Panel,
 }
 impl Fixture {
+    fn use_panel_port(&mut self) {
+        self.panel
+            .state
+            .listen_port
+            .store(self.config.server.listen.port(), Ordering::SeqCst);
+        let text = std::fs::read_to_string(&self.config_path).unwrap();
+        let text = text.replace(
+            &format!("listen='{}'", self.config.server.listen),
+            "listen='127.0.0.1:0'\nport_from_panel=true",
+        );
+        std::fs::write(&self.config_path, text).unwrap();
+        assert!(
+            Config::load(&self.config_path)
+                .unwrap()
+                .server
+                .port_from_panel
+        );
+        // Keep the actual panel endpoint for clients; never probe the zero placeholder.
+    }
     async fn new(report_secs: u64, routes: Option<&str>) -> Self {
         let files = tempfile::tempdir().unwrap();
         let panel = Panel::new().await;
@@ -456,6 +478,72 @@ async fn transfer(f: &Fixture) {
         .unwrap()
         .unwrap();
     assert_eq!(bytes, b"download");
+}
+
+#[tokio::test]
+async fn panel_port_reload_preserves_accounting_and_retries_after_conflict() {
+    let mut f = Fixture::new(60, None).await;
+    f.use_panel_port();
+    let original = f.config.server.listen;
+    let process = f.start().await;
+    transfer(&f).await;
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let next = occupied.local_addr().unwrap();
+    f.panel
+        .state
+        .listen_port
+        .store(next.port(), Ordering::SeqCst);
+    process.events.wait("listener_reload_failed", 1).await;
+    transfer(&f).await;
+    assert!(matches!(f.journal(), Err(JournalError::Locked)));
+    drop(occupied);
+    process.events.wait("listener_reloaded", 1).await;
+    let old_reservation = TcpListener::bind(original).await.unwrap();
+    f.config.server.listen = next;
+    transfer(&f).await;
+    drop(old_reservation);
+    f.panel
+        .state
+        .listen_port
+        .store(original.port(), Ordering::SeqCst);
+    process.events.wait("listener_reloaded", 2).await;
+    f.config.server.listen = original;
+    transfer(&f).await;
+    process.stop().await;
+    let reports = f.panel.state.traffic();
+    assert_eq!(reports, [json!({"data":[{"user_id":7,"u":24,"d":32}]})]);
+    assert_eq!(f.journal().unwrap().summary().unwrap().pending, 0);
+    let restarted = f.start().await;
+    restarted.stop().await;
+    assert_eq!(f.panel.state.traffic(), reports);
+}
+
+#[tokio::test]
+async fn port_conflict_does_not_prevent_user_revocation() {
+    let mut f = Fixture::new(60, None).await;
+    f.use_panel_port();
+    let process = f.start().await;
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = f
+        .connect(endpoint(upstream_listener.local_addr().unwrap()))
+        .await;
+    let (_upstream, _) = timeout(Duration::from_secs(2), upstream_listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    f.panel
+        .state
+        .listen_port
+        .store(occupied.local_addr().unwrap().port(), Ordering::SeqCst);
+    f.panel.state.users.store(1, Ordering::SeqCst);
+    process.events.wait("listener_reload_failed", 1).await;
+    assert_closed(&mut client).await;
+    let mut denied = f
+        .connect(endpoint(upstream_listener.local_addr().unwrap()))
+        .await;
+    assert_closed(&mut denied).await;
+    process.stop().await;
 }
 
 #[tokio::test]

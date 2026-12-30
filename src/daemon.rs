@@ -1,8 +1,9 @@
 use crate::{
     Error,
-    config::Config,
+    config::{Config, ServerConfig},
     inbound::{Inbound, ReplayCaches},
     journal::Journal,
+    model::{Node, PanelSnapshot, UserSnapshot},
     panel::{PanelClient, PanelError},
     routing::RouteTable,
     server::{self, ServerState},
@@ -15,7 +16,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::TcpListener,
+    sync::watch,
     time::{Instant, MissedTickBehavior},
 };
 use tokio_util::sync::CancellationToken;
@@ -186,6 +187,10 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<(), Stri
     };
     let (node, snapshot) =
         tokio::select! {biased;_=shutdown.cancelled()=>return Ok(()),result=initial=>result?};
+    let mut server_config = config.server.clone();
+    if server_config.port_from_panel {
+        server_config.listen.set_port(panel_port(&node, &snapshot)?);
+    }
     let replays = ReplayCaches::default();
     let inbound = Arc::new(Inbound::build(&snapshot, &replays).map_err(|e| e.to_string())?);
     users
@@ -233,15 +238,16 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<(), Stri
         distributed,
     });
     let revisions = Revisions::load(&config, &state).map_err(|e| e.to_string())?;
-    let listener = TcpListener::bind(config.server.listen)
-        .await
+    let listeners = server::Listeners::bind(server_config.listen, server_config.protocol)
         .map_err(|_| "listener_bind_failed".to_string())?;
     let stop = CancellationToken::new();
     let _stop_guard = stop.clone().drop_guard();
-    let mut server_task = tokio::spawn(server::serve(
-        listener,
-        config.server.clone(),
+    let (listen_updates, listen_receiver) = watch::channel(server_config.listen.port());
+    let mut server_task = tokio::spawn(listener_loop(
+        listeners,
+        server_config,
         state.clone(),
+        listen_receiver,
         stop.clone(),
     ));
     let last_sync = Arc::new(Mutex::new(Some(Instant::now())));
@@ -263,8 +269,8 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<(), Stri
     let (result, server_finished) = {
         tokio::select! { biased;
             _=shutdown.cancelled()=>(Ok(()),false),
-            result=&mut server_task=>(result.map_err(|_|"listener_task_failed".to_string()).and_then(|v|v.map_err(|e|e.to_string())),true),
-            result=sync_loop(&config,&panel,&state,&last_sync,revisions)=>(result,false),
+            result=&mut server_task=>(result.map_err(|_|"listener_task_failed".to_string()).and_then(|v|v),true),
+            result=sync_loop(&config,&panel,&state,&last_sync,revisions,&listen_updates)=>(result,false),
             result=report_loop(&config,&panel,&state,&mut journal,started)=>(result,false),
             _=&mut stale_task=>(Err("stale_monitor_stopped".into()),false),
             _=alive_loop(&panel,&state)=>(Err("alive_monitor_stopped".into()),false),
@@ -295,12 +301,72 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<(), Stri
     tracing::info!(event = "stopped", node_id = config.panel.node_id);
     result.and(final_flush)
 }
+
+fn panel_port(node: &Node, snapshot: &PanelSnapshot) -> Result<u16, String> {
+    node.listen_port
+        .or(snapshot.listen_port)
+        .filter(|port| *port != 0)
+        .ok_or_else(|| "panel_listen_port_missing".to_string())
+}
+
+async fn listener_loop(
+    mut listeners: server::Listeners,
+    mut config: ServerConfig,
+    state: Arc<ServerState>,
+    mut updates: watch::Receiver<u16>,
+    shutdown: CancellationToken,
+) -> Result<(), String> {
+    loop {
+        let generation_stop = shutdown.child_token();
+        let serving = server::serve_bound(
+            listeners,
+            config.clone(),
+            state.clone(),
+            generation_stop.clone(),
+        );
+        tokio::pin!(serving);
+        let (next, port) = loop {
+            tokio::select! { biased;
+                _=shutdown.cancelled()=>{
+                    generation_stop.cancel();
+                    return serving.await.map_err(|e|e.to_string());
+                },
+                result=&mut serving=>return result.map_err(|e|e.to_string()),
+                changed=updates.changed()=>{
+                    if changed.is_err() {
+                        generation_stop.cancel();
+                        let _ = serving.await;
+                        return Err("listener_updates_stopped".into());
+                    }
+                    let port = *updates.borrow_and_update();
+                    if port == config.listen.port() { continue; }
+                    let mut address = config.listen;
+                    address.set_port(port);
+                    match server::Listeners::bind(address, config.protocol) {
+                        Ok(next)=>break (next, port),
+                        Err(_)=>tracing::warn!(event="listener_reload_failed",reason="listener_bind_failed"),
+                    }
+                }
+            }
+        };
+        generation_stop.cancel();
+        serving.await.map_err(|e| e.to_string())?;
+        if shutdown.is_cancelled() {
+            return Ok(());
+        }
+        listeners = next;
+        config.listen.set_port(port);
+        tracing::info!(event = "listener_reloaded");
+    }
+}
+
 async fn sync_loop(
     config: &Config,
     panel: &PanelClient,
     state: &ServerState,
     last_sync: &Mutex<Option<Instant>>,
     mut revisions: Revisions,
+    listen_updates: &watch::Sender<u16>,
 ) -> Result<(), String> {
     let mut timer = tokio::time::interval(Duration::from_secs(config.panel.sync_secs));
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -322,6 +388,28 @@ async fn sync_loop(
                 .await
                 .map_err(|e| sync_panel_error(e, state, last_sync))?;
             let inbound = Inbound::build(&snapshot, &state.replays).map_err(|e| e.to_string())?;
+            let next_port = if config.server.port_from_panel {
+                // Disabled/empty snapshots must still revoke users even when an
+                // SSR carrier record (and thus its port) is no longer present.
+                match panel_port(&node, &snapshot) {
+                    Ok(port) => Some(port),
+                    Err(_)
+                        if match &snapshot.users {
+                            UserSnapshot::Disabled => true,
+                            UserSnapshot::Active(users) => users.is_empty(),
+                        } =>
+                    {
+                        None
+                    }
+                    Err(reason) => {
+                        state.users.revoke_all();
+                        *last_sync.lock().unwrap() = None;
+                        return Err(reason);
+                    }
+                }
+            } else {
+                None
+            };
             let mut synced = last_sync.lock().unwrap();
             state
                 .users
@@ -329,6 +417,10 @@ async fn sync_loop(
                 .map_err(|e| e.to_string())?;
             *state.inbound.write().unwrap() = Arc::new(inbound);
             *synced = Some(Instant::now());
+            if let Some(port) = next_port {
+                // Publish every successful refresh so a failed bind is retried.
+                let _ = listen_updates.send(port);
+            }
             Ok::<(), String>(())
         };
         match update.await {

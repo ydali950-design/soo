@@ -5,6 +5,47 @@ use std::{
 };
 
 #[tokio::test]
+async fn wildcard_listener_accepts_ipv4_and_ipv6_for_tcp_and_ssr_udp() {
+    let sockets = Listeners::bind("[::]:0".parse().unwrap(), InboundProtocol::Ssr).unwrap();
+    let port = sockets.listener.local_addr().unwrap().port();
+    let datagrams = sockets.datagrams.as_ref().unwrap();
+    for ip in ["127.0.0.1", "::1"] {
+        let target = SocketAddr::new(ip.parse().unwrap(), port);
+        let _tcp = TcpStream::connect(target).await.unwrap();
+        timeout(Duration::from_secs(2), sockets.listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let udp = UdpSocket::bind(SocketAddr::new(ip.parse().unwrap(), 0))
+            .await
+            .unwrap();
+        udp.send_to(b"dual-stack", target).await.unwrap();
+        let mut payload = [0; 16];
+        let (size, source) = timeout(Duration::from_secs(2), datagrams.recv_from(&mut payload))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&payload[..size], b"dual-stack");
+        datagrams.send_to(&payload[..size], source).await.unwrap();
+        let (size, _) = timeout(Duration::from_secs(2), udp.recv_from(&mut payload))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&payload[..size], b"dual-stack");
+    }
+}
+
+#[tokio::test]
+async fn ssr_udp_bind_conflict_releases_partial_tcp_bind() {
+    let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = occupied.local_addr().unwrap();
+    assert!(Listeners::bind(address, InboundProtocol::Ssr).is_err());
+    let tcp = TcpListener::bind(address).await.unwrap();
+    drop((tcp, occupied));
+    assert!(Listeners::bind(address, InboundProtocol::Ssr).is_ok());
+}
+
+#[tokio::test]
 async fn udp_target_reaping_honors_the_selected_idle_timeout_and_releases_capacity() {
     let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let address = socket.local_addr().unwrap();
