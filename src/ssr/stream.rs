@@ -103,15 +103,16 @@ impl AsyncRead for CipherStream {
         if out.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        let mut temporary = [0; 16_384];
-        let limit = out.remaining().min(temporary.len());
-        let mut buffer = ReadBuf::new(&mut temporary[..limit]);
+        // The inner read writes directly into the caller's spare space. Keep its
+        // cursor separate until the newly read bytes have been processed.
+        let limit = out.remaining().min(16_384);
+        let mut buffer = ReadBuf::new(out.initialize_unfilled_to(limit));
         ready!(Pin::new(&mut this.inner).poll_read(cx, &mut buffer))?;
         let size = buffer.filled().len();
         this.reader
-            .try_apply_keystream(&mut temporary[..size])
+            .try_apply_keystream(buffer.filled_mut())
             .map_err(|_| invalid())?;
-        out.put_slice(&temporary[..size]);
+        out.advance(size);
         Poll::Ready(Ok(()))
     }
 }
@@ -348,7 +349,96 @@ impl AsyncWrite for AuthStream {
 mod tests {
     use super::*;
     use chacha20::cipher::StreamCipherSeek;
+    use std::{future::poll_fn, mem::MaybeUninit};
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn cipher_read_preserves_prefix_across_pending_short_reads_and_eof() {
+        let (mut peer, socket) = tokio::io::duplex(16_385);
+        let mut stream = CipherStream::new(Box::new(socket), &[3; 32], &[4; 12]);
+        let plain: Vec<_> = (0..16_388).map(|i| (i % 251) as u8).collect();
+        let mut wire = plain.clone();
+        ChaCha20::new((&[3; 32]).into(), (&[4; 12]).into()).apply_keystream(&mut wire);
+        let mut storage = vec![MaybeUninit::uninit(); 4 + plain.len() + 1];
+        let mut out = ReadBuf::uninit(&mut storage);
+        out.put_slice(b"head");
+        poll_fn(|cx| {
+            assert!(Pin::new(&mut stream).poll_read(cx, &mut out).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(out.filled(), b"head");
+        assert_eq!(out.initialized().len(), 4 + 16_384);
+        assert_eq!(stream.reader.current_pos::<u64>(), 0);
+
+        peer.write_all(&wire[..3]).await.unwrap();
+        poll_fn(|cx| Pin::new(&mut stream).poll_read(cx, &mut out))
+            .await
+            .unwrap();
+        assert_eq!(&out.filled()[4..], &plain[..3]);
+        peer.write_all(&wire[3..]).await.unwrap();
+        drop(peer);
+        // The remaining 16,385 bytes require two reads, followed by a real EOF
+        // with one spare byte still available in the parent's buffer.
+        for received in [3 + 16_384, plain.len(), plain.len()] {
+            poll_fn(|cx| Pin::new(&mut stream).poll_read(cx, &mut out))
+                .await
+                .unwrap();
+            assert_eq!(&out.filled()[..4], b"head");
+            assert_eq!(&out.filled()[4..], &plain[..received]);
+            assert_eq!(stream.reader.current_pos::<usize>(), received);
+        }
+    }
+
+    #[test]
+    fn cipher_read_uses_caller_storage_without_advancing_on_errors() {
+        struct Probe {
+            destination: usize,
+            fail_read: bool,
+        }
+        impl AsyncRead for Probe {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                out: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                assert_eq!(out.remaining(), 4);
+                assert_eq!(out.initialized().as_ptr() as usize, self.destination);
+                if self.fail_read {
+                    return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+                }
+                out.put_slice(b"data");
+                Poll::Ready(Ok(()))
+            }
+        }
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        for (fail_read, position, kind) in [
+            (true, 0, io::ErrorKind::ConnectionReset),
+            (false, u64::from(u32::MAX) * 64, io::ErrorKind::InvalidData),
+        ] {
+            let mut storage = [0; 8];
+            let probe = Probe {
+                destination: storage[4..].as_ptr() as usize,
+                fail_read,
+            };
+            let socket = tokio::io::join(probe, tokio::io::sink());
+            let mut stream = CipherStream::new(Box::new(socket), &[3; 32], &[4; 12]);
+            stream.reader.try_seek(position).unwrap();
+            let mut full = ReadBuf::new(&mut []);
+            assert!(matches!(
+                Pin::new(&mut stream).poll_read(&mut cx, &mut full),
+                Poll::Ready(Ok(()))
+            ));
+            let mut out = ReadBuf::new(&mut storage);
+            out.put_slice(b"head");
+            let Poll::Ready(Err(error)) = Pin::new(&mut stream).poll_read(&mut cx, &mut out) else {
+                panic!("expected read error")
+            };
+            assert_eq!(error.kind(), kind);
+            assert_eq!(out.filled(), b"head");
+            assert_eq!(stream.reader.current_pos::<u64>(), position);
+        }
+    }
 
     #[tokio::test]
     async fn auth_and_cipher_reuse_drained_storage_for_short_and_full_writes() {
