@@ -1,5 +1,8 @@
 # 进度
 
+- UDP大包、最终账户扣量及公网IPv6专项已完成实测：双端包元数据、独立公网Linux协议探测、Windows独立Mihomo与中继、Mac物理接口tcpdump及现有Mihomo交叉取证。账户两完整窗口精确复算通过，第二窗追加只读账本逐批核对。IPv6两协议TCP和常规UDP通过，原生8192跨路径差异明确保留，不改核心缓冲区或全局MTU掩盖。
+- 最终测试机7个观察/采样/抓包helper与恢复guard均退出，IPv6四项开关、地址路由和nft恢复，IPv4路由及两个soo实例状态不变、队列空。Mac两个临时目录和测试进程、限时抓包已清理，原程序不变。本地28个本轮输入/配置/日志/缓存已按明确文件路径删除；现场证据保留于忽略目录。产品源码、二进制及生产站点计费代码未改，验收报告与既有迁移文档同步更新。
+
 - SSR追加授权已完成：精确实例安装、服务身份check、systemd verify、原服务基线、首轮soo切换、实际soga回滚及再激活均通过。最终原生UDP两个1200字节、直连/TCP PROXY v1 UNKNOWN/v2 LOCAL通过；每向TCP196608+UDP2400=199008与账本sending、面板ACK一致，额外0/0在线维持批次无重复计量，读取错误0、积压0、4轮同步、0自动重启。复用首次SSR账本inode，VMess持续同一进程/配置。6.3 Astra Ultra只读审计完成，独立复核客户端合同。两个实现8192字节原生UDP均超时，不认定具体丢包位置。远端helper/临时凭据和本地22个自建临时配置、日志、缓存已清理，结果和回滚方法保留。详见docs/SSR_LIVE_ACCEPTANCE.md；产品源码与Linux程序未变。
 
 - VMess现场验收完成，最终soo活跃并启用，原VMess soga停止禁用但原程序/配置/备份保留，SSR进程及启用状态/hash不变。实际回滚后公网TCP与标准UDP通过，再切回soo复用同账本。最终3组直连/v1 UNKNOWN/v2 LOCAL均通过，每向TCP196608+UDP28176=224784字节；只读账本采到同批sending224784/224784且匹配面板ACK，无漏读，最终无pending/sending/quarantined。4轮panel_sync_ok、0自动重启；Redis现网不可用自动降级，代理仍可用。账户聚合用量有额外增量，最终扣费未独立验证；无公网IPv6。临时echo/采样进程经pidfd身份校验清理，临时客户端凭据/日志/缓存已定向清除。详见docs/VMESS_LIVE_ACCEPTANCE.md。
