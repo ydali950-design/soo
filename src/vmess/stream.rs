@@ -206,6 +206,16 @@ impl<R: AsyncRead + Unpin> Reader<R> {
                 return Poll::Ready(Err(invalid()));
             }
             self.padding = padding;
+            // Only TCP retains plaintext. Once drained, reuse its allocation;
+            // fill overwrites the whole frame before authentication and delivery.
+            if !self.plain.is_empty() && self.plain_pos == self.plain.len() {
+                self.body = std::mem::take(&mut self.plain);
+                self.plain_pos = 0;
+                if size > self.body.capacity() {
+                    let capacity = (self.body.capacity() * 2).clamp(size, MAX_WIRE);
+                    self.body.reserve_exact(capacity - self.body.len());
+                }
+            }
             self.body.resize(size, 0);
             self.body_pos = 0;
         }
@@ -513,6 +523,104 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_reads_reuse_only_drained_frames_across_sizes() {
+        for cipher in [Cipher::Aes, Cipher::ChaCha] {
+            for (mask, padding) in [(false, false), (true, false), (true, true)] {
+                let direction =
+                    || Direction::new(cipher, &[3; 16], &[4; 16], mask, padding).unwrap();
+                let mut encoder = direction();
+                let (mut peer, raw) = tokio::io::duplex(MAX_WIRE + 2);
+                let mut reader = Reader::new(raw, direction());
+                let mut wire = vec![];
+                let mut previous = None;
+                for (index, size) in [1, 12000, TCP_CHUNK, 1, 257, TCP_CHUNK]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let payload = vec![index as u8; size];
+                    encoder.encode(&payload, None, &mut wire).unwrap();
+                    peer.write_all(&wire).await.unwrap();
+                    let mut received = vec![0; size];
+                    reader.read_exact(&mut received[..1]).await.unwrap();
+                    reader.read_exact(&mut received[1..]).await.unwrap();
+                    assert_eq!(received, payload);
+                    let current = (reader.plain.as_ptr(), reader.plain.capacity());
+                    assert!(current.1 <= MAX_WIRE);
+                    if let Some((ptr, capacity)) = previous {
+                        if wire.len() - 2 <= capacity {
+                            assert_eq!(current, (ptr, capacity));
+                        }
+                    } else {
+                        assert!(current.1 < TCP_CHUNK);
+                    }
+                    previous = Some(current);
+                }
+                encoder.encode(&[], None, &mut wire).unwrap();
+                peer.write_all(&wire).await.unwrap();
+                drop(peer);
+                assert_eq!(reader.read(&mut [0]).await.unwrap(), 0);
+                assert_eq!(reader.read(&mut [0]).await.unwrap(), 0);
+                assert_eq!(reader.crypto.counter, encoder.counter);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_reused_frame_resumes_or_latches_failure_after_cancellation() {
+        let direction = || Direction::new(Cipher::ChaCha, &[3; 16], &[4; 16], true, true).unwrap();
+        for (error, expected_counter) in [
+            (None, 2),
+            (Some(io::ErrorKind::UnexpectedEof), 1),
+            (Some(io::ErrorKind::InvalidData), 2),
+        ] {
+            let mut encoder = direction();
+            let (mut peer, raw) = tokio::io::duplex(1024);
+            let mut reader = Reader::new(raw, direction());
+            let mut wire = vec![];
+            encoder.encode(&[42; 128], None, &mut wire).unwrap();
+            peer.write_all(&wire).await.unwrap();
+            let mut first = [0; 128];
+            reader.read_exact(&mut first).await.unwrap();
+            assert_eq!(first, [42; 128]);
+            let allocation = reader.plain.as_ptr();
+
+            encoder.encode(b"next", None, &mut wire).unwrap();
+            if error == Some(io::ErrorKind::InvalidData) {
+                wire[2] ^= 1;
+            }
+            let mut output = [0x55; 4];
+            for fragment in [&wire[..1], &wire[1..5]] {
+                peer.write_all(fragment).await.unwrap();
+                poll_fn(|cx| {
+                    let mut buf = ReadBuf::new(&mut output);
+                    assert!(Pin::new(&mut reader).poll_read(cx, &mut buf).is_pending());
+                    assert!(buf.filled().is_empty());
+                    Poll::Ready(())
+                })
+                .await;
+                assert_eq!(reader.crypto.counter, 1);
+                assert_eq!(output, [0x55; 4]);
+            }
+            assert_eq!(reader.body.as_ptr(), allocation);
+            assert_eq!(reader.body_pos, 3);
+            if error != Some(io::ErrorKind::UnexpectedEof) {
+                peer.write_all(&wire[5..]).await.unwrap();
+            }
+            drop(peer);
+            if let Some(kind) = error {
+                assert_eq!(reader.read(&mut output).await.unwrap_err().kind(), kind);
+                assert!(reader.failed);
+                assert!(reader.read(&mut output).await.is_err());
+                assert_eq!(output, [0x55; 4]);
+            } else {
+                reader.read_exact(&mut output).await.unwrap();
+                assert_eq!(&output, b"next");
+            }
+            assert_eq!(reader.crypto.counter, expected_counter);
         }
     }
 

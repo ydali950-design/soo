@@ -154,10 +154,12 @@ async fn independent_vectors_tcp_udp_plain_masked_padded() {
                 assert_eq!(data, b"wire-vectornext", "{}", case.name);
             }
             Channel::Udp { mut reader, .. } => {
-                assert_eq!(reader.read_packet().await.unwrap().unwrap(), b"wire-vector");
-                assert_eq!(reader.read_packet().await.unwrap().unwrap(), b"next");
+                let first = reader.read_packet().await.unwrap().unwrap();
+                let second = reader.read_packet().await.unwrap().unwrap();
                 assert!(reader.read_packet().await.unwrap().is_none());
                 assert!(reader.read_packet().await.unwrap().is_none());
+                assert_eq!(first, b"wire-vector");
+                assert_eq!(second, b"next");
             }
         }
     }
