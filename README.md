@@ -159,3 +159,5 @@ Linux 对应命令为 `SOO_TEST_MIHOMO=/absolute/path/to/mihomo cargo +1.96.0 te
 日志以固定错误类别、操作事件和必要的节点/批次标识为主，不输出完整面板 URL、密钥和响应正文。面板自身仍需对访问日志中的 `key` 查询参数脱敏；上游反向代理的日志不受 soo 控制。
 
 新增协议的正式运行层、逐字节计费及性能证据见 [协议验收记录](docs/PROTOCOL_ACCEPTANCE.md)。运行 `cargo test --release --locked --test runtime_mihomo -- --ignored --test-threads=1 --nocapture` 验证三协议四种组合；独立客户端由 `SOO_TEST_MIHOMO` 指定。Linux CI 另执行真实隔离 Redis 的协调器和运行会话故障测试。
+
+与 soga 的同机 VMess / SSR 三轮实测见 [Linux A/B 性能报告](docs/PERFORMANCE_AB_ACCEPTANCE.md)：本次单核回环测试中，soo 常驻内存更低，吞吐更低、单位流量 CPU 时间更高。完整条件、逐轮 CSV、延迟、失败率及适用边界均在报告中；复测方法见 [压测夹具](tests/performance_ab/README.md)。
