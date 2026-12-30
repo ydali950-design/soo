@@ -4,6 +4,8 @@
 
 ## 已完成
 
+- 自动配置版本产品提交`f10c20682044971679753f9f00e4c5f4746f4ec8`双平台CI全部成功。最新Linux程序已追加暂存、校验SHA-256并实际执行version/check；两份原配置对应的审阅草稿为0600，省略监听地址/端口/账本路径，均通过本地配置检查。草稿明确标注`review-only`和`migration_ready=false`，差异清单仍阻止激活；暂存前后原服务、配置、二进制和备份保持一致。详见[自动配置验收](AUTOMATIC_CONFIG_ACCEPTANCE.md)。
+
 - 重新读取实际配置、面板协议、systemd 状态和监听，没有沿用旧截图直接停服。
 - 在测试机 root 专属目录备份原程序、两个实例配置和 systemd 模板，记录哈希及原服务状态，保留回滚步骤。
 - 已核对 VMess TCP/AEAD 与 SSR 多用户的具体组合；本地独立客户端互通和实际 HTTP 计量验证见 [协议验收](PROTOCOL_ACCEPTANCE.md)。

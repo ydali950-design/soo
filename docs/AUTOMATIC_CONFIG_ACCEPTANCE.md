@@ -37,3 +37,14 @@ cargo test --locked --test runtime_mihomo independent_runtime_panel_port_reload_
 独立客户端命令需要`SOO_TEST_MIHOMO`。测试代理均仅监听回环，默认全接口双栈另用无代理转发能力的socket测试覆盖。上述不是公开网络性能或生产面板计费验收。测试机原soga仍在运行，未切换。
 
 产品提交`f10c20682044971679753f9f00e4c5f4746f4ec8`的[CI #52725476979](https://github.com/ydali950-design/soo/actions/runs/52725476979)全部成功：Windows 192项、Linux 190项默认测试，Linux额外24项真实Redis测试，双平台fmt、Clippy与release构建通过。CI之后仅补强验收断言与文档；主任务16项acceptance、fmt与Clippy再次通过，产品源码及Cargo依赖没有变化。
+
+Linux正式产物已在授权测试机的独立暂存目录执行版本和VMess/SSR配置检查；两份由原配置生成的审阅草稿也通过check，均省略三个内部设置。草稿权限0600，不替换原配置、不启动服务，BT等既存差异单独列出，仍标记不可激活。原配置、程序、备份哈希及服务状态前后相同。
+
+## 并行任务交付
+
+| 任务与分支 | 子任务提交 | 主仓集成 | 验证与清理 |
+| --- | --- | --- | --- |
+| panel_listen / codex/20261230-173953/panel_listen | 1ddacb95df0152ec8be1471f895fcd0c205627c2、280329d62d63ca4bfa2e190044f2a9bb2377e0ec | 2529f9f、e88eaa3 | 19项panel、fmt、Clippy通过；提交全部集成，干净Worktree已非强制移除 |
+| auto_state / codex/20261230-173953/auto_state | 05cef4dab0c10f9e98677bea6840adbc489b79d5 | 8ef0c69 | 8项config_flat、18项config单测通过；提交全部集成，干净Worktree已非强制移除 |
+
+主任务负责监听管理、集成、正式daemon和独立客户端验证及暂存；6.3 Astra Ultra只读交叉审计。两个实施分支保留，无未集成的实施Worktree。

@@ -15,14 +15,14 @@
 - [x] CI、部署说明、发布构建并同步 GitHub。
 
 ## Next Step
-端口默认站点下发、双栈监听和自动账本已实现，本地回归与独立客户端验收通过。当前完成双平台构建并暂存迁移审阅配置；原服务继续运行。BT禁止、SSR设备数、在线IP门槛和旧tunnel字段差异仍未确认可变更。
+端口默认站点下发、双栈监听和自动账本已实现，本地回归、独立客户端验收和双平台CI通过。交付包及两份审阅配置已暂存测试机并通过check，原服务继续运行。后续切换仍需处理BT禁止、SSR设备数、在线IP门槛和旧tunnel字段差异；不以配置check成功认定可以正式替换。
 
 ## 新增：取消手填端口和内部账本路径
 - [x] 公共模型：Node.listen_port和PanelSnapshot.listen_port为Option<u16>，ServerConfig.port_from_panel默认为false供旧配置兼容。2205bc4全target编译通过。
 - [x] 独立任务panel_listen：仅src/panel.rs与tests/panel.rs，按已读授权文档解析VMess内部端口、SSR覆盖及承载用户端口；不猜Trojan偏移歧义。
 - [x] 独立任务auto_state：仅src/config.rs、src/config/flat.rs、tests/config_flat.rs；省略端口启用面板模式，省略listen默认::，账本按原scope自动管理，显式旧路径不改变。
 - [x] 主任务：daemon/server监听初始化与端口更新、计费/撤权验证、示例及部署文档；6.3 Astra Ultra只读审计。
-- [ ] 完整回归、双平台CI、配置迁移准备与交付。
+- [x] 完整回归、双平台CI、配置迁移准备与交付；配置标注review-only/migration_ready=false，未激活。
 - 授权文档明确：VMess inside_port优先内部监听，outside_port不是监听覆盖；SSR soga_port覆盖，否则唯一承载用户port。Trojan文档偏移表述冲突，须补取准确源码证据或明确拒绝自动推断。
 - 并行基准2205bc422455e3675c243b54ac1c5c95021d50f9；两个任务均无实现前置，均禁止写入未分配路径、依赖锁、远程、计划与共享生成物；只提交，由主任务审查集成。
 - panel_listen：分支codex/20261230-173953/panel_listen；Worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261230-173953/panel_listen；验证cargo test --locked --test panel及fmt。
@@ -31,9 +31,9 @@
 
 ## 新增：迁移前配置整理
 - [x] 刷新实际配置、服务状态、旧备份及监听证据；只返回脱敏摘要。
-- [ ] 从实际字段生成独立、受限权限的配置和逐项迁移清单，完整保留原配置。
-- [ ] 新Linux产物哈希/版本/check验证，复核原服务和配置未改变。
-- [ ] 6.3 Astra Ultra只读交叉核验，交付配置位置及剩余行为选择。
+- [x] 从实际字段生成独立、受限权限的审阅配置和逐项迁移清单，完整保留原配置。
+- [x] 新Linux产物哈希/版本/check验证，复核原服务和配置未改变。
+- [x] 6.3 Astra Ultra只读交叉核验，交付配置位置及剩余行为选择；未解决差异不视为切换授权。
 - 主任务负责远程操作和文档；审计只读、不接触密钥。沿用karpathy-guidelines、planning-with-files、grilling，既有授权覆盖测试机读取和整理；不会因未知字段猜值。
 
 ## 新增：soga配置格式对齐

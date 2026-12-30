@@ -1,5 +1,9 @@
 # 进度
 
+- 两平台交付归档已生成在相邻soo-artifacts目录；Linux binary SHA dc720902edfef963da68f7e1400e1e0bf92996f1a13a019ff0b073cf77634d84，Windows binary SHA 3efcdd01455278cd0dbd4043b08ab11d49e85ea6b7b8c58d495234e52bac121d。Windows归档程序版本及VMess/SSR示例check通过。
+- 新Linux归档已暂存既有root专属备份目录的独立子目录；两份实际配置生成在review-only目录，权限0600，默认面板端口/自动账本，均configuration_valid。MIGRATION-BLOCKERS列明BT/在线门槛/SSR设备数/旧tunnel/DNS缓存差异，migration_ready=false。只运行version/check，没有启动/停止服务；前后配置、程序、备份hash与服务状态一致。脱敏结果保存在忽略目录.local/automatic-config-results/staging-result.json。
+- 两实施Worktree核对干净、git cherry确认全部集成后非强制清理，保留原分支。主仓当前仅本任务文档补充，产品src与Cargo依赖仍与成功CI提交f10c206一致。
+
 - CI #52725476979在f10c206全部成功：Windows192项、Linux190项默认回归，Linux额外24项真实Redis测试，双平台fmt/Clippy/release成功。已下载精确提交产物，准备校验归档与测试机独立暂存。最后补强的16项acceptance本地再次通过，产品源码未变。
 
 - 产品提交f10c206已推送GitHub，CI #52725476979。Windows本地191项默认回归通过，随后新增缺失面板端口冷启动失败用例单独通过；最终16项acceptance含在途上报精确批次、自动账本双次进程锁再次通过，fmt、Clippy、release构建均通过。独立Mihomo三协议动态端口实传13.04秒通过。CI产品源码及依赖与当前一致；最后仅补强测试断言和文档。
