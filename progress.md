@@ -1,5 +1,7 @@
 # 进度
 
+- SSR追加授权已完成：精确实例安装、服务身份check、systemd verify、原服务基线、首轮soo切换、实际soga回滚及再激活均通过。最终原生UDP两个1200字节、直连/TCP PROXY v1 UNKNOWN/v2 LOCAL通过；每向TCP196608+UDP2400=199008与账本sending、面板ACK一致，额外0/0在线维持批次无重复计量，读取错误0、积压0、4轮同步、0自动重启。复用首次SSR账本inode，VMess持续同一进程/配置。6.3 Astra Ultra只读审计完成，独立复核客户端合同。两个实现8192字节原生UDP均超时，不认定具体丢包位置。远端helper/临时凭据和本地22个自建临时配置、日志、缓存已清理，结果和回滚方法保留。详见docs/SSR_LIVE_ACCEPTANCE.md；产品源码与Linux程序未变。
+
 - VMess现场验收完成，最终soo活跃并启用，原VMess soga停止禁用但原程序/配置/备份保留，SSR进程及启用状态/hash不变。实际回滚后公网TCP与标准UDP通过，再切回soo复用同账本。最终3组直连/v1 UNKNOWN/v2 LOCAL均通过，每向TCP196608+UDP28176=224784字节；只读账本采到同批sending224784/224784且匹配面板ACK，无漏读，最终无pending/sending/quarantined。4轮panel_sync_ok、0自动重启；Redis现网不可用自动降级，代理仍可用。账户聚合用量有额外增量，最终扣费未独立验证；无公网IPv6。临时echo/采样进程经pidfd身份校验清理，临时客户端凭据/日志/缓存已定向清除。详见docs/VMESS_LIVE_ACCEPTANCE.md。
 
 - VMess切换准备已现场完成：非root服务身份check、systemd verify通过；精确单实例服务避免模板误作用SSR。原soga两实例保持原状态，受限凭据仅保存在忽略目录/服务器。6.3 Astra Ultra审计修正umask目录权限、恢复链被附属检查中断、切换互斥和执行进程寿命问题。

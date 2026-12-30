@@ -1,5 +1,7 @@
 # 核验事实
 
+- 2026-12-30 SSR实机追加验收：采用面板唯一is_multi_user=2承载密码，普通用户id:passwd认证并计费；不依赖VMess的uuid字段。独立scope，与VMess共享只读程序和服务账号，双socket分别验证归属；原SSR真实回滚后再切回soo。最终每向199008原始字节及独立0/0在线维持批次均匹配面板ACK，未重复计量。标准原生UDP通过；8192字节原生UDP在两实现均超时，不足以定位丢失环节。VMess本轮持续同PID/配置，当前两协议均运行soo。最终账户扣费、公网IPv6、长期容量未独立验收，功能差异保留。
+
 - 2026-12-30 VMess实机：用户已接受已列差异并完成单实例切换，SSR未动。soo在相同公网链路完整返回8192字节UDP，旧soga两次基线只返4096字节而远端echo收发完整。最终三组实传每向224784字节与节点账本sending批次及面板ACK精确匹配；账号聚合u/d含其他增量，不能归因最终净扣费。服务器无公网IPv6；Redis仍不可用，跨节点配额处于本机降级边界。新服务长期行为和SSR迁移不在本次通过结论内。
 
 - 2026-12-30 10:53 UTC 实时只读核验与当前源码一致：两个旧实例均启用 forbidden_bit_torrent=true、submit_alive_ip_min_traffic=30、tunnel_proxy_protocol=true；SSR 实例另启用 ssr_cid_limit=true。soo 平铺解析器拒绝未支持字段和 ssr_cid_limit=true；审阅配置 check 成功不代表上述行为已经兼容。原服务仍运行，未切换。现场路径和配置正文只留忽略目录，不写入仓库。
