@@ -1,5 +1,9 @@
 # 进度
 
+- 新任务：用户要求核验 soga 配置和文档。按 karpathy-guidelines、planning-with-files、grilling 先取证；主任务只读复查测试机，独立只读子任务核对官方语义。无服务切换或配置变更。
+- 已完成：两配置哈希与备份一致、进程确实引用这些文件、环境无应用配置项、服务状态不变。proxy_protocol=true但force_proxy_protocol缺省false；BT配置true，SSR设备计数true，在线门槛每上报周期30KB。当前官方模板与授权文档交叉复核，迁移表已纠正。
+- 当前手册在线请求返回403，使用此前授权快照并明确时效。远程复查第一次因systemctl未返回空EnvironmentFiles属性而KeyError，改为记录实际返回属性；本地临时调试命令引号错误已改为独立脚本。未改产品代码或节点设置。
+
 - 用户已确认方案 A，并命名新仓库和软件为 soo。
 - 已准备新工程和公共模型。原研究目录保留，不搬动现有文件。
 - GitHub 私有仓库 https://github.com/ydali950-design/soo 已创建，基线已推送。

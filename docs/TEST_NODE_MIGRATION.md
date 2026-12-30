@@ -15,13 +15,15 @@
 
 | 原配置或现场事实 | soo 对照及待确认内容 |
 | --- | --- |
-| `proxy_protocol=true`、`tunnel_proxy_protocol=true` | soo 支持显式 `required` 和 `disabled`；现场配置未提供可信中转 CIDR，也没有确认是否混用直连与中转。需要实际中转源 IP/CIDR 和接入方式，不能默认信任所有地址。 |
+| `proxy_protocol=true`，未配置 `force_proxy_protocol` | 文档默认 force=false，接收不等于强制中转。soo 当前仅 `required`/`disabled`，不能直接映射为 required；需要补非强制接收的兼容行为并核验可信来源，或核实实际只用直连。旧 `tunnel_proxy_protocol` 不能作为隧道在用的证据。 |
 | `forbidden_bit_torrent=true` | soo 当前未实现等价 BT 流量识别/禁止，不能静默取消。需要保留该能力后切换，或用户明确允许仅测试机暂不限制 BT。 |
-| `submit_alive_ip_min_traffic=30` | soo 上报已准入活跃 IP，原门槛的单位和统计窗口尚未核验，不能宣称完全等价。 |
-| `ssr_cid_limit=true` | soo 已做来源 IP、连接数和撤权控制；与 soga 此项的精确语义尚未核验。 |
+| `submit_alive_ip_min_traffic=30` | 已确认每上报周期用户流量不足 30 KB 时不上报其在线 IP；soo 目前没有该过滤，属于明确差异。 |
+| `ssr_cid_limit=true` | 已确认 SSR 协议单端口按设备数限制，关闭才改为 IP 数；soo 的来源 IP、连接数和撤权控制不能替代该设备计数。 |
 | 原服务为 IPv4/IPv6 监听 | 最终监听配置须通过测试机实际双栈请求验证，不能只依据 `bindv6only=0` 宣称通过。 |
 
 ## 后续切换顺序
+
+完整默认值、现场配置与证据边界见 [配置语义核验](SOGA_CONFIG_SEMANTICS.md)。
 
 1. 核对新 Linux 交付产物哈希、版本和实际配置；为每个实例准备独立账本与受限凭据文件。
 2. 一次只切换一个实例：先停止该原实例、确认端口释放，再启动对应 soo；原配置与二进制保持可回滚。
