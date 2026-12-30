@@ -1,0 +1,94 @@
+name: Linux profiling build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: profile-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  profile:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      AWS_LC_SYS_USE_SYSTEM: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '1'
+      CARGO_PROFILE_RELEASE_STRIP: none
+      RUSTFLAGS: '-C force-frame-pointers=yes'
+      SOO_PROFILE_OUTPUT: ${{ runner.temp }}/soo-profile
+    steps:
+      - name: Checkout exact revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes build-essential ca-certificates
+      - name: Rust 1.96.0
+        run: rustup toolchain install 1.96.0 --profile minimal --target x86_64-unknown-linux-gnu
+      - name: Separate profiling cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: profile-rust-1.96.0-x86_64-unknown-linux-gnu-debug1-frame-pointers
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build optimized diagnostic binary
+        run: cargo +1.96.0 build --release --locked --target x86_64-unknown-linux-gnu
+      - name: Verify and record build identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          mkdir -p "$SOO_PROFILE_OUTPUT"
+          cp target/x86_64-unknown-linux-gnu/release/soo "$SOO_PROFILE_OUTPUT/soo"
+          readelf --wide --sections "$SOO_PROFILE_OUTPUT/soo" > "$SOO_PROFILE_OUTPUT/elf-sections.txt"
+          "$SOO_PROFILE_OUTPUT/soo" --version > "$SOO_PROFILE_OUTPUT/version.txt"
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import subprocess
+
+          output = pathlib.Path(os.environ['SOO_PROFILE_OUTPUT'])
+          sections = (output / 'elf-sections.txt').read_text()
+          for required in ('.symtab', '.debug_info', '.eh_frame'):
+              if required not in sections:
+                  raise SystemExit('missing_debug_or_unwind_section: ' + required)
+          def sha256(path):
+              return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+          metadata = {
+              'purpose': 'diagnostic profiling only; not a release or an A/B performance result',
+              'git_sha': os.environ['GITHUB_SHA'],
+              'run_id': os.environ['GITHUB_RUN_ID'],
+              'run_attempt': os.environ['GITHUB_RUN_ATTEMPT'],
+              'target': 'x86_64-unknown-linux-gnu',
+              'build_command': ['cargo', '+1.96.0', 'build', '--release', '--locked', '--target', 'x86_64-unknown-linux-gnu'],
+              'rustc': subprocess.check_output(['rustc', '+1.96.0', '-vV'], text=True),
+              'cargo': subprocess.check_output(['cargo', '+1.96.0', '-V'], text=True).strip(),
+              'environment': {key: os.environ[key] for key in ('AWS_LC_SYS_USE_SYSTEM', 'CARGO_PROFILE_RELEASE_DEBUG', 'CARGO_PROFILE_RELEASE_STRIP', 'RUSTFLAGS')},
+              'cargo_toml_sha256': sha256('Cargo.toml'),
+              'cargo_lock_sha256': sha256('Cargo.lock'),
+              'binary_sha256': sha256(output / 'soo'),
+              'binary_bytes': (output / 'soo').stat().st_size,
+          }
+          (output / 'build-identity.json').write_text(json.dumps(metadata, indent=2) + '\n')
+          (output / 'Cargo.toml').write_bytes(pathlib.Path('Cargo.toml').read_bytes())
+          (output / 'Cargo.lock').write_bytes(pathlib.Path('Cargo.lock').read_bytes())
+          files = sorted(path for path in output.iterdir() if path.is_file())
+          (output / 'SHA256SUMS').write_text(''.join(f'{sha256(path)}  {path.name}\n' for path in files))
+          PY
+      - name: Upload diagnostic binary and identity
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: soo-profile-linux-x86_64-gnu-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/soo-profile/
+          if-no-files-found: error
+          retention-days: 14
