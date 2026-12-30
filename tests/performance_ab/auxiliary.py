@@ -191,19 +191,19 @@ class Session:
         return HEADER.pack(kind, size) + body, body
 
     def exchange(self, kind=b"P", size=32):
-        now = time.monotonic()
-        idle_gap = now - self.last_command
+        message, body = self.frame(kind, size)
+        sent = time.monotonic()
+        idle_gap = sent - self.last_command
         if idle_gap >= 12:
             raise RuntimeError("session_keepalive_gap")
-        message, body = self.frame(kind, size)
-        self.last_command = now
+        self.last_command = sent
         self.sock.sendall(message)
         expected = body if kind == b"P" else b"A" + body[:16]
         if exact(self.sock, len(expected)) != expected:
             raise ValueError("response_identity_or_payload")
         return {"connection": self.identity, "sequence": self.sequence,
                 "kind": kind.decode(), "payload_bytes": size,
-                "sent_monotonic": now, "ack_monotonic": time.monotonic(),
+                "sent_monotonic": sent, "ack_monotonic": time.monotonic(),
                 "idle_gap_seconds": idle_gap}
 
     def probe(self, planned, upload=False):
@@ -217,10 +217,11 @@ class Session:
         if upload:
             frame, uploaded = self.frame(b"U", 16 * 1024)
             message += frame
-        self.last_command = started
         # The combined experiment deliberately puts P32 and U16KiB in one write.
-        self.sock.sendall(message)
         sent = time.monotonic()
+        self.last_command = sent
+        self.sock.sendall(message)
+        send_complete = time.monotonic()
         if exact(self.sock, 32) != echoed:
             raise ValueError("probe_echo")
         echo_time = time.monotonic()
@@ -229,11 +230,13 @@ class Session:
         return {"connection": self.identity, "ping_sequence": ping_sequence,
                 "upload_sequence": self.sequence if upload else None,
                 "mode": "P32+U16KiB" if upload else "P32",
-                "planned_monotonic": planned, "sent_monotonic": started,
-                "send_complete_monotonic": sent, "echo_monotonic": echo_time,
+                "planned_monotonic": planned, "operation_start_monotonic": started,
+                "sent_monotonic": sent, "send_complete_monotonic": send_complete,
+                "echo_monotonic": echo_time,
                 "upload_ack_monotonic": time.monotonic() if upload else None,
-                "late_ms": (started - planned) * 1000,
-                "echo_latency_ms": (echo_time - started) * 1000,
+                "late_ms": (sent - planned) * 1000,
+                "echo_latency_ms": (echo_time - sent) * 1000,
+                "operation_latency_ms": (echo_time - started) * 1000,
                 "scheduled_echo_latency_ms": (echo_time - planned) * 1000}
 
 
@@ -416,11 +419,15 @@ def rate_sessions(base, directory, limited_socks, unlimited_socks, target, *,
             raise RuntimeError("unlimited_probe_failed")
         target_count(target, 2)
         business = capacity_blocks * 65536
+        capacity_start = capacity[0]["sent_monotonic"]
         capacity_end = capacity[-1]["ack_monotonic"]
         boundary = origin + probe_count * interval
-        unlimited_capacity = [row for row in control if row["sent_monotonic"] <= capacity_end]
+        unlimited_capacity = [row for row in control
+                              if capacity_start <= row["sent_monotonic"] <= capacity_end]
         unlimited_solo = [row for row in control if origin <= row["sent_monotonic"] < boundary]
         unlimited_combined = [row for row in control if row["sent_monotonic"] >= boundary]
+        isolation = {"capacity": bool(unlimited_capacity), "P32": bool(unlimited_solo),
+                     "P32_U16KiB": bool(unlimited_combined)}
         # U has a 5-byte request header and a 17-byte sequenced ACK per block.
         return {"mode": "ratelimit", "valid": True, "capacity": capacity,
                 "capacity_seconds": capacity_seconds, "capacity_business_bytes": business,
@@ -436,6 +443,8 @@ def rate_sessions(base, directory, limited_socks, unlimited_socks, target, *,
                 "unlimited_during_capacity": latency_summary(unlimited_capacity),
                 "unlimited_during_P32": latency_summary(unlimited_solo),
                 "unlimited_during_P32_U16KiB": latency_summary(unlimited_combined),
+                "parallel_isolation_evidence": isolation,
+                "missing_parallel_evidence_phases": [name for name, present in isolation.items() if not present],
                 "note": "valid means complete verified data, not a latency/performance verdict; inspect capacity ratio."}
     except BaseException as error:
         errors.append({"phase": "limited_or_setup", "error": type(error).__name__ + ":" + str(error)})
