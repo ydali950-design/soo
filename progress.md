@@ -1,5 +1,7 @@
 # 进度
 
+- 测试机替换就绪复核：2026-12-30 10:53 UTC 通过既有 SSH 只读通道检查，两个原服务均 active/running，状态及配置、程序、原备份哈希匹配；最新 Linux 暂存二进制/归档哈希匹配，两份审阅配置再次 check 成功。未启停或替换服务。独立只读审计确认 BT 禁止、30 KB 在线 IP 上报门槛、SSR 设备计数未实现，旧 tunnel 字段语义未核实；systemd 权限、外网实际客户端和实际面板计费仍待切换验收。不能把基础代理隔离验收称为等价迁移完成。脱敏现场记录在忽略目录 .local/automatic-config-results/readiness-result.json。
+
 - 用户收窄交付范围：仅 Linux 程序包，Windows 暂不需要。CI 移除 Windows matrix 和专用依赖步骤，AGENTS.md、README.md、task_plan.md 同步。独立只读核对确认没有其他 Git 跟踪的 Windows 自动打包入口。
 - 本轮仅调整交付配置和文档：YAML 解析及结构对比确认 Linux 全部步骤保持一致，git diff --check 通过；既有 Linux 归档 SHA-256 为 b8c5cbf08f906536bd24508b46b5aeb76770a340e8a71f8c16289ca045cc68f9，与交付记录相符。未重新构建程序或运行设备测试，产品源码和已验收 Linux 二进制未变。
 
