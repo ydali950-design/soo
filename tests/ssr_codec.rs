@@ -19,11 +19,14 @@ use soo::{
     wire::{Channel, Session},
 };
 use std::{
-    sync::Arc,
+    io,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf},
     task::JoinHandle,
     time::timeout,
 };
@@ -211,6 +214,54 @@ async fn read_record(client: &mut DuplexStream) -> (u8, Vec<u8>) {
     (header[0], body)
 }
 
+#[derive(Default)]
+struct ReadTrace {
+    requests: Vec<(usize, usize)>,
+    dropped: bool,
+}
+struct TracedIo {
+    inner: DuplexStream,
+    trace: Arc<Mutex<ReadTrace>>,
+}
+impl AsyncRead for TracedIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let requested = out.remaining();
+        let before = out.filled().len();
+        let result = Pin::new(&mut this.inner).poll_read(cx, out);
+        this.trace
+            .lock()
+            .unwrap()
+            .requests
+            .push((requested, out.filled().len() - before));
+        result
+    }
+}
+impl AsyncWrite for TracedIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, bytes)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+impl Drop for TracedIo {
+    fn drop(&mut self) {
+        self.trace.lock().unwrap().dropped = true;
+    }
+}
+
 struct Fixture {
     timestamp: u32,
     connection: u32,
@@ -219,6 +270,9 @@ struct Fixture {
     padding_bad: bool,
     finish_bad: bool,
     hello_nonce: u32,
+    coalesced: bool,
+    capacity: usize,
+    trace: Arc<Mutex<ReadTrace>>,
 }
 impl Fixture {
     fn valid(n: u32) -> Self {
@@ -233,6 +287,9 @@ impl Fixture {
             padding_bad: false,
             finish_bad: false,
             hello_nonce: n,
+            coalesced: false,
+            capacity: 65536,
+            trace: Arc::default(),
         }
     }
 }
@@ -243,7 +300,11 @@ async fn start(
     initial: &[u8],
     followup: &[u8],
 ) -> (JoinHandle<Result<Session, Error>>, DuplexStream) {
-    let (server, mut client) = tokio::io::duplex(65536);
+    let (server, mut client) = tokio::io::duplex(fixture.capacity);
+    let server = TracedIo {
+        inner: server,
+        trace: fixture.trace.clone(),
+    };
     let task = tokio::spawn(async move { ssr::accept(Box::new(server), &auth).await });
     let mut key = carrier_key().to_vec();
     key.extend_from_slice(&[9; 32]);
@@ -288,8 +349,8 @@ async fn start(
         let n = finished.len();
         finished[n - 1] ^= 1;
     }
-    client.write_all(&finished).await.unwrap();
     if fixture.finish_bad {
+        client.write_all(&finished).await.unwrap();
         return (task, client);
     }
     let iv = [5; 12];
@@ -321,11 +382,20 @@ async fn start(
     cipher.apply_keystream(&mut plaintext);
     let mut encrypted = iv.to_vec();
     encrypted.extend_from_slice(&plaintext);
-    // Every IV/header can be fragmented across application records and bytes.
-    for slice in encrypted.chunks(3) {
-        for byte in record(0x17, slice) {
-            if client.write_u8(byte).await.is_err() {
-                return (task, client);
+    if fixture.coalesced {
+        // One write joins the authenticated Finished and several application records.
+        for slice in encrypted.chunks(17) {
+            finished.extend_from_slice(&record(0x17, slice));
+        }
+        let _ = client.write_all(&finished).await;
+    } else {
+        client.write_all(&finished).await.unwrap();
+        // Every IV/header can be fragmented across application records and bytes.
+        for slice in encrypted.chunks(3) {
+            for byte in record(0x17, slice) {
+                if client.write_u8(byte).await.is_err() {
+                    return (task, client);
+                }
             }
         }
     }
@@ -475,7 +545,13 @@ async fn cancelled_reads_keep_partial_record_and_auth_frame_state() {
             .await
             .is_err()
     );
-    client.write_all(&record[3..]).await.unwrap();
+    client.write_all(&record[3..7]).await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(10), channel.read_u8())
+            .await
+            .is_err()
+    );
+    client.write_all(&record[7..]).await.unwrap();
     let mut bytes = [0; 3];
     channel.read_exact(&mut bytes).await.unwrap();
     assert_eq!(&bytes, b"one");
@@ -494,4 +570,143 @@ async fn cancelled_reads_keep_partial_record_and_auth_frame_state() {
 
 fn record_bytes(payload: &[u8]) -> Vec<u8> {
     record(0x17, payload)
+}
+
+#[tokio::test]
+async fn coalesced_finished_and_records_retain_small_payload_and_release_session() {
+    let mut fixture = Fixture::valid(130);
+    fixture.coalesced = true;
+    let initial = [&[1, 127, 0, 0, 1, 0, 80][..], b"one"].concat();
+    let (task, mut client) = start(auth(), &fixture, &initial, &frame(1, b"two", false)).await;
+    let session = timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Channel::Tcp(mut channel) = session.channel else {
+        panic!("TCP expected")
+    };
+    let before = fixture.trace.lock().unwrap().requests.len();
+    let mut payload = [0; 6];
+    timeout(Duration::from_secs(3), channel.read_exact(&mut payload))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&payload, b"onetwo");
+    // Followup records were already prefetched while accepting the inner user header.
+    assert_eq!(fixture.trace.lock().unwrap().requests.len(), before);
+    {
+        let trace = fixture.trace.lock().unwrap();
+        let at = trace
+            .requests
+            .iter()
+            .position(|&(requested, _)| requested == 16 * 1024)
+            .unwrap();
+        // Fixture ClientHello is 84 bytes and Finished is 43 bytes, read without prefetch.
+        assert_eq!(
+            trace.requests[..at]
+                .iter()
+                .map(|(_, read)| read)
+                .sum::<usize>(),
+            127
+        );
+        assert_eq!(
+            trace.requests[at..]
+                .iter()
+                .filter(|(_, read)| *read > 0)
+                .count(),
+            1
+        );
+        assert!(!trace.dropped);
+    }
+    client.shutdown().await.unwrap();
+    assert_eq!(channel.read(&mut [0; 1]).await.unwrap(), 0);
+    channel.write_all(b"reply after peer EOF").await.unwrap();
+    channel.shutdown().await.unwrap();
+    let (kind, ack) = read_record(&mut client).await;
+    assert_eq!(kind, 0x17);
+    let mut cipher = ChaCha20::new_from_slices(&carrier_key(), &ack[..12]).unwrap();
+    let mut ack = ack[12..].to_vec();
+    cipher.apply_keystream(&mut ack);
+    assert_eq!(ack, frame(1, b"", false));
+    let (kind, mut reply) = read_record(&mut client).await;
+    assert_eq!(kind, 0x17);
+    cipher.apply_keystream(&mut reply);
+    assert_eq!(reply, frame(2, b"reply after peer EOF", false));
+    assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+    drop(channel);
+    assert!(fixture.trace.lock().unwrap().dropped);
+}
+
+#[tokio::test]
+async fn prefetch_is_absent_on_outer_failure_and_released_on_inner_failure() {
+    for outer_failure in [true, false] {
+        let mut fixture = Fixture::valid(140);
+        fixture.coalesced = true;
+        fixture.finish_bad = outer_failure;
+        fixture.inner_mac_bad = !outer_failure;
+        let (task, _client) = start(auth(), &fixture, &[1, 127, 0, 0, 1, 0, 80], &[]).await;
+        assert!(
+            timeout(Duration::from_secs(3), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        let trace = fixture.trace.lock().unwrap();
+        assert_eq!(
+            trace
+                .requests
+                .iter()
+                .any(|&(requested, _)| requested == 16 * 1024),
+            !outer_failure
+        );
+        assert!(trace.dropped);
+    }
+}
+
+#[tokio::test]
+async fn buffered_control_ack_resumes_backpressure_before_small_request() {
+    let mut fixture = Fixture::valid(150);
+    fixture.capacity = 7;
+    let initial = [1, 127, 0, 0, 1, 0, 80];
+    let (task, mut client) = timeout(
+        Duration::from_secs(3),
+        start(auth(), &fixture, &initial, &[]),
+    )
+    .await
+    .unwrap();
+    // The authentication ACK exceeds the raw capacity and must be drained before accept completes.
+    let (kind, ack) = timeout(Duration::from_secs(3), read_record(&mut client))
+        .await
+        .unwrap();
+    assert_eq!((kind, ack.len()), (0x17, 21));
+    let session = timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Channel::Tcp(mut channel) = session.channel else {
+        panic!("TCP expected")
+    };
+    let mut cipher = ChaCha20::new((&carrier_key()).into(), (&[5; 12]).into());
+    cipher.seek((35 + initial.len()) as u64);
+    let mut frames = [frame(1, b"", false), frame(2, b"one", false)].concat();
+    cipher.apply_keystream(&mut frames);
+    let encoded = record(0x17, &frames);
+    let (sent, pending) = tokio::join!(
+        client.write_all(&encoded),
+        timeout(Duration::from_millis(10), channel.read_u8())
+    );
+    sent.unwrap();
+    assert!(pending.is_err());
+    let mut payload = [0; 3];
+    let (ack, read) = timeout(Duration::from_secs(3), async {
+        tokio::join!(read_record(&mut client), channel.read_exact(&mut payload))
+    })
+    .await
+    .unwrap();
+    assert_eq!((ack.0, ack.1.len()), (0x17, 9));
+    read.unwrap();
+    assert_eq!(&payload, b"one");
 }

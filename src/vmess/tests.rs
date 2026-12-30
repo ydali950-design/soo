@@ -1,6 +1,12 @@
 use super::*;
-use std::{sync::Arc, time::Duration};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::{
+    io,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 include!("vectors.rs");
 const TIME: u64 = 1_700_000_000;
 const UUID: [u8; 16] = [
@@ -20,6 +26,103 @@ async fn fixture(case: &Case) -> Result<wire::Session, Error> {
     bytes.extend(hex(case.close));
     client.write_all(&bytes).await.unwrap();
     accept_clock(Box::new(server), &auth(Arc::default()), || Ok(TIME)).await
+}
+
+#[derive(Default)]
+struct ReadTrace {
+    requests: Vec<usize>,
+    bytes: usize,
+    dropped: bool,
+}
+struct TracedIo {
+    inner: DuplexStream,
+    trace: Arc<Mutex<ReadTrace>>,
+}
+impl AsyncRead for TracedIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let requested = out.remaining();
+        let before = out.filled().len();
+        let result = Pin::new(&mut this.inner).poll_read(cx, out);
+        let mut trace = this.trace.lock().unwrap();
+        trace.requests.push(requested);
+        trace.bytes += out.filled().len() - before;
+        result
+    }
+}
+impl AsyncWrite for TracedIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, bytes)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+impl Drop for TracedIo {
+    fn drop(&mut self) {
+        self.trace.lock().unwrap().dropped = true;
+    }
+}
+
+#[tokio::test]
+async fn tcp_prefetch_starts_after_auth_and_retains_coalesced_frames() {
+    for name in ["aes_tcp_padded", "chacha_tcp_padded", "aes_udp_padded"] {
+        let case = CASES.iter().find(|c| c.name == name).unwrap();
+        let (mut client, server) = tokio::io::duplex(65536);
+        let header = hex(case.header);
+        let bytes = [
+            header.clone(),
+            hex(case.body),
+            hex(case.next),
+            hex(case.close),
+        ]
+        .concat();
+        client.write_all(&bytes).await.unwrap();
+        let trace = Arc::new(Mutex::new(ReadTrace::default()));
+        let server = TracedIo {
+            inner: server,
+            trace: trace.clone(),
+        };
+        let session = accept_clock(Box::new(server), &auth(Arc::default()), || Ok(TIME))
+            .await
+            .unwrap();
+        assert_eq!(trace.lock().unwrap().bytes, header.len());
+        assert!(!trace.lock().unwrap().requests.contains(&(16 * 1024)));
+        match session.channel {
+            Channel::Tcp(mut stream) => {
+                let before = trace.lock().unwrap().requests.len();
+                let mut first = [0; 11];
+                stream.read_exact(&mut first).await.unwrap();
+                assert_eq!(&first, b"wire-vector");
+                assert_eq!(trace.lock().unwrap().bytes, bytes.len());
+                let mut rest = Vec::new();
+                stream.read_to_end(&mut rest).await.unwrap();
+                assert_eq!(rest, b"next");
+                assert_eq!(&trace.lock().unwrap().requests[before..], &[16 * 1024]);
+                assert!(!trace.lock().unwrap().dropped);
+                drop(stream);
+            }
+            Channel::Udp { mut reader, writer } => {
+                assert_eq!(reader.read_packet().await.unwrap().unwrap(), b"wire-vector");
+                assert_eq!(reader.read_packet().await.unwrap().unwrap(), b"next");
+                assert!(reader.read_packet().await.unwrap().is_none());
+                assert!(!trace.lock().unwrap().requests.contains(&(16 * 1024)));
+                drop((reader, writer));
+            }
+        }
+        assert!(trace.lock().unwrap().dropped);
+    }
 }
 #[tokio::test]
 async fn independent_vectors_tcp_udp_plain_masked_padded() {

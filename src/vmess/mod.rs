@@ -21,7 +21,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, BufReader};
 
 const WINDOW: u64 = 120;
 // version/fixed fields 38 + port 2 + type 1 + name length 1 + name 255 +
@@ -218,12 +218,15 @@ async fn accept_clock(
     )?;
     let prefix = crypto::response(header.response_auth, &response_key, &response_iv)?;
     let (read, write) = tokio::io::split(io);
-    let reader = stream::Reader::new(read, incoming);
     let writer = stream::Writer::new(write, outgoing, prefix);
     let channel = match header.transport {
-        Transport::Tcp => Channel::Tcp(Box::new(stream::Stream { reader, writer })),
+        Transport::Tcp => {
+            // Allocate 16 KiB only after authentication; retain prefetch for the session.
+            let reader = stream::Reader::new(BufReader::with_capacity(16 * 1024, read), incoming);
+            Channel::Tcp(Box::new(stream::Stream { reader, writer }))
+        }
         Transport::Udp => Channel::Udp {
-            reader: Box::new(reader),
+            reader: Box::new(stream::Reader::new(read, incoming)),
             writer: Box::new(writer),
         },
     };

@@ -13,7 +13,7 @@ use std::{
     pin::Pin,
     task::{Context, Poll, ready},
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 
 pub(super) async fn accept(mut io: BoxIo, auth: &Authenticator) -> Result<RecordStream, Error> {
     let mut header = [0; 5];
@@ -91,7 +91,9 @@ pub(super) async fn accept(mut io: BoxIo, auth: &Authenticator) -> Result<Record
         return Err(Error::Auth);
     }
     Ok(RecordStream {
-        inner: io,
+        // Keep the 16 KiB prefetch buffer through inner user authentication and relay.
+        // It is allocated only after the outer handshake has authenticated.
+        inner: Box::new(BufReader::with_capacity(16 * 1024, io)),
         header: [0; 5],
         header_used: 0,
         payload: Vec::new(),
