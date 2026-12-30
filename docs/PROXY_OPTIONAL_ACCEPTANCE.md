@@ -33,7 +33,11 @@ mode = "optional"
 
 ## 验证状态
 
-### 本轮：来源白名单可选
+### 本轮：整份key=value配置
+
+TCP/UDP独立开关、Redis独立开关、旧TOML兼容及实际代理计费的最新结果见[平铺配置验收](FLAT_CONFIG_ACCEPTANCE.md)。下方来源白名单和初版optional结果保留为历史记录。
+
+### 来源白名单可选
 
 用户明确要求不必来自可信中转IP；省略或空名单允许任意来源，显式非空名单仍限制。产品及完整测试提交为 `a9cd1fb7d4ae9e24c4cae188c6d95a6f47c10b5f`。
 

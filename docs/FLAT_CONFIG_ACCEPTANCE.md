@@ -18,6 +18,27 @@
 - TCP无限空闲与UDP有限期限、UDP over TCP独立时限通过真实服务测试。旧TOML示例继续通过。
 - Redis实际实例测试由Linux CI执行；本机默认测试中的忽略项不能计入已执行数量。
 
+## 双平台CI与产物
+
+[CI #52717811002](https://github.com/ydali950-design/soo/actions/runs/52717811002) 在`2fa0d918c1a83335ab42631df12e5a99d1e5cacf`全部成功。Linux x86_64 GNU、Windows x86_64 MSVC各177项默认测试、fmt、Clippy和release构建通过；Linux额外18项真实Redis协调器测试和6项正式服务Redis测试通过，分别29.93秒和29.13秒，覆盖混合开关、名额隔离、限速、续租、释放和故障恢复。
+
+两平台产物已下载；后续Markdown交付记录不改变已验证源码、依赖、测试或工作流。Windows本机release的`--version`、VMess和SSR新示例配置检查均成功。压缩包包含二进制、示例、部署说明、第三方许可及标明源码/文档提交的MANIFEST，并附SHA-256文件。
+
+## 独立客户端实传
+
+使用独立Mihomo `soo-interop-ca6e5aa`，SHA-256为`11f9840f88395b187a1a42c44d5c5417402787677843ddc9fa18e430671362a3`。全部通过正式daemon加载`.conf`，随后进行真实套接字传输及模拟面板HTTP上报。
+
+| 场景 | 结果 | 每方向上报字节 |
+| --- | --- | ---: |
+| VMess AES-128-GCM，TCP直连/v1/v2混用及UDP | 通过 | 25,169,550 |
+| VMess ChaCha20-Poly1305，同上 | 通过 | 25,169,550 |
+| SSR，多TCP路径及同一UDP套接字直连/带头交替 | 通过 | 25,168,308 |
+| Trojan TLS，多TCP路径及UDP | 通过 | 25,169,550 |
+| SSR仅TCP开启且force=true；UDP直连 | 通过 | 8,389,850 |
+| SSR仅UDP开启且force=true；TCP直连 | 通过 | 8,389,850 |
+
+混用测试9.49秒通过，分向测试3.95秒通过。所有实际HTTP上报与业务载荷逐字节一致，停机账本pending/quarantined均为0。最后一组84字节PROXY头未计费。混用报告生成时HEAD为66c6161，包含随后提交到2fa0d91的接入和测试改动；分向报告在2fa0d91生成，期间源码无修改。
+
 ## 重现命令
 
 ```powershell
