@@ -18,13 +18,21 @@
 - [x] CI、部署说明、发布构建并同步 GitHub。
 
 ## Next Step
-性能口径已确认：同速服务端CPU秒/GiB≤soga的50%，同时吞吐实测提升；继续按原吞吐2倍目标优化。下一步核验可用Linux隔离资源并重建同场基线，再采集最终源码热点，以Rust实施独立因素优化及三轮验收。现有单核共机基准继续作回归，服务端与负载隔离环境尚未落实；不再等待指标确认，不假定存在额外资源。原2c3c064包及证据保留，不能作为新目标达标交付。详见docs/PERFORMANCE_2X_TARGET.md。
+用户指定全部运行测试在现有Linux测试机完成；按1vCPU单核同机拓扑推进，不再等待新增资源。诊断构建52830943233成功，二进制身份已校验并上传独立测试目录；主任务采集当前源码CPU/系统调用证据。6.3 Astra Ultra实现VMess接收缓冲复用，另一实现任务处理SSR发送缓冲，第三任务准备仅编译的Linux测试包。主任务串行审查集成，在测试机执行功能/互通及满载、等速三轮测量；不把此拓扑结论扩展为独占服务端极限。
+
+## 进行中：Rust缓冲复用单因素试验
+- 主仓基线3eab906d06c006b5f1a5bb1fcc47d76032b8e901，开始时干净；主任务独占计划、共享接口、依赖和远程操作。
+- vmess_receive_buffer：6.3 Astra Ultra实现；worktree `C:/Users/barne/.codex/worktrees/parallel/soo/20261231-041323/vmess_receive_buffer`，分支`codex/20261231-041323/vmess_receive_buffer`；仅src/vmess/stream.rs、src/vmess/tests.rs、tests/vmess_codec.rs。验证fmt、库内vmess测试、vmess_codec及相关Clippy。无其他实现前置依赖。
+- ssr_send_buffers：worktree `C:/Users/barne/.codex/worktrees/parallel/soo/20261231-041323/ssr_send_buffers`，分支`codex/20261231-041323/ssr_send_buffers`；仅src/ssr/stream.rs、src/ssr/tls.rs、tests/ssr_codec.rs。验证fmt、库内ssr测试、ssr_codec及相关Clippy。无其他实现前置依赖。
+- 两个worktree已附加当前聊天；子任务仅实现、测试、提交，禁止远程/推送/合并/清理。是否保留由主任务依据功能验证和相邻性能实测决定。
+- linux_test_bundle：worktree `C:/Users/barne/.codex/worktrees/parallel/soo/20261231-041323/linux_test_bundle`，分支`codex/20261231-041323/linux_test_bundle`；仅新增.github/workflows/linux-test-bundle.yml、tests/performance_ab/build_test_bundle.py、tests/performance_ab/run_test_bundle.py及既有tests/performance_ab/README.md。编译Linux测试ELF和release并打包，运行测试全部交主任务在测试机执行。无产品改动，不共享前两任务写入。
+- 用户新约束生效后，两个实现任务均在本机依赖编译阶段停止基线命令，尚未执行功能用例；后续本机仅fmt/Clippy/--no-run。
 
 ## 新增：相对soga的2倍目标
 - [x] 从最终满载CSV逐方向计算2倍门槛和当前差距；6.3 Astra Ultra独立复算通过。
 - [x] 写入项目要求、测量边界、性能口径建议及分阶段实施顺序；保留此前验收结果。
 - [x] 用户确认同速CPU消耗减半、吞吐必须提升，并允许Rust重构；原吞吐2倍目标继续保留。
-- [ ] 落实服务端与负载资源隔离的Linux环境。
+- [x] 用户确定使用现有测试机完成全部运行测试，资源隔离不再作为本轮前置；记录单核测量边界。
 - [ ] 重测soga与soo基线，分别采集最终源码的CPU、分配/复制、系统调用和调度证据。
 - [ ] 按热点实施独立因素修改，完成正确性回归和6.3 Astra Ultra交叉审计。
 - [ ] VMess/SSR上传、下载分别完成至少三轮交替测试，逐项判定目标；交付Linux包及完整证据。
