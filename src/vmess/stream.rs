@@ -99,24 +99,44 @@ impl Direction {
                 0
             }
     }
-    fn encode(&mut self, payload: &[u8], prefix: Option<Vec<u8>>) -> io::Result<Vec<u8>> {
+    fn encode(
+        &mut self,
+        payload: &[u8],
+        prefix: Option<&[u8]>,
+        out: &mut Vec<u8>,
+    ) -> io::Result<()> {
         if payload.len() > self.max_payload() {
             return Err(invalid());
         }
+        let prefix = prefix.unwrap_or_default();
+        let padding_limit = if self.mask.as_ref().is_some_and(|m| m.padding) {
+            63
+        } else {
+            0
+        };
+        let capacity = prefix
+            .len()
+            .checked_add(2 + payload.len() + TAG + padding_limit)
+            .ok_or_else(invalid)?;
         let nonce = self.nonce()?;
         let (padding, mask) = self.lengths();
-        let mut encrypted = payload.to_vec();
-        self.key
-            .seal_in_place_append_tag(nonce, Aad::empty(), &mut encrypted)
-            .map_err(|_| invalid())?;
-        let mut out = prefix.unwrap_or_default();
-        let length = u16::try_from(encrypted.len() + padding).map_err(|_| invalid())? ^ mask;
+        let length = u16::try_from(payload.len() + TAG + padding).map_err(|_| invalid())? ^ mask;
+        out.clear();
+        // Retain one frame's capacity, sized for this payload rather than a full frame.
+        out.reserve_exact(capacity);
+        out.extend_from_slice(prefix);
         out.extend_from_slice(&length.to_be_bytes());
-        out.extend_from_slice(&encrypted);
+        let payload_start = out.len();
+        out.extend_from_slice(payload);
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(nonce, Aad::empty(), &mut out[payload_start..])
+            .map_err(|_| invalid())?;
+        out.extend_from_slice(tag.as_ref());
         let start = out.len();
         out.resize(start + padding, 0);
         rand::rng().fill_bytes(&mut out[start..]);
-        Ok(out)
+        Ok(())
     }
     fn decode(&mut self, mut bytes: Vec<u8>, padding: usize) -> io::Result<Vec<u8>> {
         let len = bytes.len().checked_sub(padding).ok_or_else(invalid)?;
@@ -289,9 +309,12 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
         }
     }
     fn queue(&mut self, payload: &[u8]) -> io::Result<()> {
-        match self.crypto.encode(payload, self.prefix.take()) {
-            Ok(frame) => {
-                self.pending = frame;
+        match self
+            .crypto
+            .encode(payload, self.prefix.as_deref(), &mut self.pending)
+        {
+            Ok(()) => {
+                self.prefix = None;
                 self.position = 0;
                 Ok(())
             }
@@ -422,6 +445,164 @@ impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for Stream<R, W> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    mod independent_output {
+        use super::*;
+        use crate::{model::Transport, vmess::crypto};
+        include!("vectors.rs");
+
+        #[test]
+        fn encoded_frames_match_independent_vectors_after_rejected_input() {
+            let uuid = hex::decode("00112233445546778899aabbccddeeff")
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let command = crypto::command_key(&uuid);
+            for case in CASES.iter().filter(|case| !case.name.starts_with("none_")) {
+                let wire = hex::decode(case.header).unwrap();
+                let key = crypto::kdf(
+                    &command,
+                    &[b"VMess Header AEAD Key", &wire[..16], &wire[34..42]],
+                );
+                let nonce = crypto::kdf(
+                    &command,
+                    &[b"VMess Header AEAD Nonce", &wire[..16], &wire[34..42]],
+                );
+                let mut clear = wire[42..].to_vec();
+                crypto::open(&key[..16], &nonce[..12], &wire[..16], &mut clear).unwrap();
+                let header = crate::vmess::Header::parse(&clear).unwrap();
+                assert_eq!(header.transport == Transport::Udp, case.udp);
+                let target = match &header.destination.host {
+                    crate::model::Host::Name(name) => format!("{name}:{}", header.destination.port),
+                    crate::model::Host::Ip(ip) => {
+                        std::net::SocketAddr::new(*ip, header.destination.port).to_string()
+                    }
+                };
+                assert_eq!(target, case.target);
+                let mut encoder = Direction::new(
+                    header.cipher,
+                    &header.key,
+                    &header.iv,
+                    header.mask,
+                    header.padding,
+                )
+                .unwrap();
+                let mut output = vec![123; 7];
+                assert!(
+                    encoder
+                        .encode(&vec![0; encoder.max_payload() + 1], None, &mut output)
+                        .is_err()
+                );
+                assert_eq!(encoder.counter, 0);
+                assert_eq!(output, vec![123; 7]);
+                for (payload, expected) in [
+                    (&b"wire-vector"[..], case.body),
+                    (&b"next"[..], case.next),
+                    (&b""[..], case.close),
+                ] {
+                    encoder.encode(payload, None, &mut output).unwrap();
+                    let expected = hex::decode(expected).unwrap();
+                    assert_eq!(output.len(), expected.len(), "{}", case.name);
+                    // Padding is random; length, ciphertext and tag must match exactly.
+                    let authenticated_end = 2 + payload.len() + TAG;
+                    assert_eq!(
+                        output[..authenticated_end],
+                        expected[..authenticated_end],
+                        "{}",
+                        case.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_flush_reuses_one_buffer_and_sends_prefix_once() {
+        for cipher in [Cipher::Aes, Cipher::ChaCha] {
+            for (mask, padding) in [(false, false), (true, false), (true, true)] {
+                let direction =
+                    || Direction::new(cipher, &[3; 16], &[4; 16], mask, padding).unwrap();
+                let (raw_write, raw_read) = tokio::io::duplex(65536);
+                let prefix = vec![7; 38];
+                let mut writer = Writer::new(raw_write, direction(), prefix.clone());
+                let mut reader = Reader::new(raw_read, direction());
+                let mut allocation = None;
+                for (index, size) in [TCP_CHUNK, 1, 257, TCP_CHUNK, 31, TCP_CHUNK]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let payload = vec![index as u8; size];
+                    writer.write_all(&payload).await.unwrap();
+                    let current = (writer.pending.as_ptr(), writer.pending.capacity());
+                    if let Some(first) = allocation {
+                        assert_eq!(current, first);
+                    } else {
+                        allocation = Some(current);
+                    }
+                    writer.flush().await.unwrap();
+                    assert!(writer.pending.is_empty());
+                    assert_eq!(
+                        (writer.pending.as_ptr(), writer.pending.capacity()),
+                        current
+                    );
+                    if index == 0 {
+                        let mut received = vec![0; prefix.len()];
+                        reader.raw.read_exact(&mut received).await.unwrap();
+                        assert_eq!(received, prefix);
+                    }
+                    assert_eq!(
+                        PacketReader::read_packet(&mut reader).await.unwrap(),
+                        Some(payload)
+                    );
+                }
+                AsyncWriteExt::shutdown(&mut writer).await.unwrap();
+                assert!(
+                    PacketReader::read_packet(&mut reader)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(
+                    (writer.pending.as_ptr(), writer.pending.capacity()),
+                    allocation.unwrap()
+                );
+                let (raw, _peer) = tokio::io::duplex(128);
+                let mut small = Writer::new(raw, direction(), vec![]);
+                small.write_all(b"one").await.unwrap();
+                assert!(small.pending.capacity() < TCP_CHUNK);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_flush_then_transport_failure_keeps_writer_closed() {
+        for cipher in [Cipher::Aes, Cipher::ChaCha] {
+            for padding in [false, true] {
+                let (raw, peer) = tokio::io::duplex(17);
+                let mut writer = Writer::new(
+                    raw,
+                    Direction::new(cipher, &[3; 16], &[4; 16], true, padding).unwrap(),
+                    vec![],
+                );
+                writer.write_all(&[42; 384]).await.unwrap();
+                poll_fn(|cx| {
+                    assert!(Pin::new(&mut writer).poll_flush(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                assert!(writer.position > 0 && writer.position < writer.pending.len());
+                let pending = writer.pending.clone();
+                drop(peer);
+                assert!(writer.flush().await.is_err());
+                assert!(writer.failed);
+                assert!(writer.write_all(b"retry").await.is_err());
+                assert!(writer.flush().await.is_err());
+                assert!(AsyncWriteExt::shutdown(&mut writer).await.is_err());
+                assert_eq!(writer.crypto.counter, 1);
+                assert_eq!(writer.pending, pending);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn tcp_frame_boundaries_and_small_followup_preserve_payloads() {
