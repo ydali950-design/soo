@@ -106,6 +106,7 @@ impl Fixture {
         let stop = CancellationToken::new();
         let mut config = ServerConfig {
             listen: address,
+            port_from_panel: false,
             protocol: Default::default(),
             certificate: cert,
             private_key: key,

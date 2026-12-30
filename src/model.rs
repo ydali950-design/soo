@@ -52,6 +52,7 @@ pub struct User {
 pub struct Node {
     pub id: u64,
     pub protocol: InboundProtocol,
+    pub listen_port: Option<u16>,
     pub speed_mbps: f64,
     pub server: String,
 }
@@ -79,6 +80,7 @@ pub enum Authentication {
 pub struct PanelSnapshot {
     pub users: UserSnapshot,
     pub authentication: Authentication,
+    pub listen_port: Option<u16>,
 }
 
 pub enum UserSnapshot {

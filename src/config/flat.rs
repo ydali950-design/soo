@@ -284,6 +284,7 @@ pub(super) fn parse(text: &str) -> Result<Config, Error> {
         },
         server: ServerConfig {
             listen: SocketAddr::new(listen, port),
+            port_from_panel: false,
             protocol,
             certificate,
             private_key,

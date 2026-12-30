@@ -15,7 +15,22 @@
 - [x] CI、部署说明、发布构建并同步 GitHub。
 
 ## Next Step
-用户选择A的整份key=value配置已实现并完成验证，保留TOML。产品/测试提交2fa0d91及双平台CI #52717811002通过；新格式说明和交付证据见docs/FLAT_CONFIG.md、docs/FLAT_CONFIG_ACCEPTANCE.md。测试机切换仍受原迁移表中的功能差异约束，本轮未切换。
+用户进一步要求端口站点下发、listen按soga缺省、无需手填数据库。先实现面板端口解析和自动账本路径，再更新迁移配置。原服务继续运行；本轮已确认配置/服务哈希未变，Redis连接仍超时。
+
+## 新增：取消手填端口和内部账本路径
+- [ ] 公共模型：Node.listen_port和PanelSnapshot.listen_port为Option<u16>，ServerConfig.port_from_panel默认为false供旧配置兼容。
+- [ ] 独立任务panel_listen：仅src/panel.rs与tests/panel.rs，按已读授权文档解析VMess内部端口、SSR覆盖及承载用户端口；不猜Trojan偏移歧义。
+- [ ] 独立任务auto_state：仅src/config.rs、src/config/flat.rs、tests/config_flat.rs；省略端口启用面板模式，省略listen默认::，账本按原scope自动管理，显式旧路径不改变。
+- [ ] 主任务：daemon/server监听初始化与端口更新、计费/撤权验证、示例及部署文档；6.3 Astra Ultra只读审计。
+- [ ] 完整回归、双平台CI、配置迁移准备与交付。
+- 授权文档明确：VMess inside_port优先内部监听，outside_port不是监听覆盖；SSR soga_port覆盖，否则唯一承载用户port。Trojan文档偏移表述冲突，须补取准确源码证据或明确拒绝自动推断。
+
+## 新增：迁移前配置整理
+- [ ] 刷新实际配置、服务状态、旧备份及监听证据；只返回脱敏摘要。
+- [ ] 从实际字段生成独立、受限权限的配置和逐项迁移清单，完整保留原配置。
+- [ ] 新Linux产物哈希/版本/check验证，复核原服务和配置未改变。
+- [ ] 6.3 Astra Ultra只读交叉核验，交付配置位置及剩余行为选择。
+- 主任务负责远程操作和文档；审计只读、不接触密钥。沿用karpathy-guidelines、planning-with-files、grilling，既有授权覆盖测试机读取和整理；不会因未知字段猜值。
 
 ## 新增：soga配置格式对齐
 - [x] 读取配置加载器、现有示例、本地授权soga配置文档及现场语义记录。

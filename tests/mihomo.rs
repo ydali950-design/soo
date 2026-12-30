@@ -60,6 +60,7 @@ async fn independent_client_tcp_and_udp_with_pinned_test_certificate() {
     });
     let config = ServerConfig {
         listen: address,
+        port_from_panel: false,
         protocol: Default::default(),
         certificate: cert_path,
         private_key: key_path,

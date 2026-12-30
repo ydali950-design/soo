@@ -42,6 +42,8 @@ pub struct PanelConfig {
 pub struct ServerConfig {
     pub listen: SocketAddr,
     #[serde(default)]
+    pub port_from_panel: bool,
+    #[serde(default)]
     pub protocol: InboundProtocol,
     #[serde(default)]
     pub certificate: PathBuf,

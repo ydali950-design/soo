@@ -187,6 +187,7 @@ impl PanelClient {
         Ok(Node {
             id: self.node_id,
             protocol,
+            listen_port: None,
             speed_mbps: speed(node)?,
             server: server.to_owned(),
         })
@@ -200,6 +201,7 @@ impl PanelClient {
         let value = self.request(Method::GET, "/mod_mu/users", None).await?;
         if value.is_null() {
             return Ok(PanelSnapshot {
+                listen_port: None,
                 users: UserSnapshot::Disabled,
                 authentication: Authentication::Disabled,
             });
@@ -207,6 +209,7 @@ impl PanelClient {
         let rows = value.as_array().ok_or(PanelError::Response)?;
         if rows.is_empty() {
             return Ok(PanelSnapshot {
+                listen_port: None,
                 users: UserSnapshot::Active(Vec::new()),
                 authentication: Authentication::Disabled,
             });
@@ -334,6 +337,7 @@ impl PanelClient {
             },
         };
         Ok(PanelSnapshot {
+            listen_port: None,
             users: UserSnapshot::Active(users),
             authentication,
         })
