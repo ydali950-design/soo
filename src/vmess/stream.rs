@@ -20,7 +20,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 const TAG: usize = 16;
 const MAX_WIRE: usize = 1 << 14;
-const TCP_CHUNK: usize = 8192;
+// Retain space for the authentication tag and maximum supported padding.
+const TCP_CHUNK: usize = 16200;
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "protocol_invalid")
 }
@@ -420,7 +421,131 @@ impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for Stream<R, W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn tcp_frame_boundaries_and_small_followup_preserve_payloads() {
+        let cases: &[(usize, &[usize])] = &[
+            (1, &[1]),
+            (16200, &[16200]),
+            (16201, &[16200, 1]),
+            (16384, &[16200, 184]),
+            (32400, &[16200, 16200]),
+        ];
+        for cipher in [Cipher::Aes, Cipher::ChaCha] {
+            for (mask, padding) in [(false, false), (true, false), (true, true)] {
+                for &(size, lengths) in cases {
+                    let direction =
+                        || Direction::new(cipher, &[3; 16], &[4; 16], mask, padding).unwrap();
+                    let (raw_write, raw_read) = tokio::io::duplex(65536);
+                    let mut writer = Writer::new(raw_write, direction(), vec![]);
+                    let mut reader = Reader::new(raw_read, direction());
+                    let payload: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+                    writer.write_all(&payload).await.unwrap();
+                    writer.flush().await.unwrap();
+                    let mut received = Vec::new();
+                    for &length in lengths {
+                        let frame = PacketReader::read_packet(&mut reader)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(frame.len(), length);
+                        received.extend(frame);
+                    }
+                    assert_eq!(received, payload);
+                    // A small write must be available after flush without a full frame or EOF.
+                    writer.write_all(b"next").await.unwrap();
+                    writer.flush().await.unwrap();
+                    assert_eq!(
+                        PacketReader::read_packet(&mut reader)
+                            .await
+                            .unwrap()
+                            .unwrap(),
+                        b"next"
+                    );
+                    AsyncWriteExt::shutdown(&mut writer).await.unwrap();
+                    assert!(
+                        PacketReader::read_packet(&mut reader)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn large_tcp_frames_resume_partial_flush_and_preserve_half_close() {
+        for cipher in [Cipher::Aes, Cipher::ChaCha] {
+            for padding in [false, true] {
+                let direction =
+                    || Direction::new(cipher, &[3; 16], &[4; 16], true, padding).unwrap();
+                // This capacity forces a short raw write followed by Pending inside one frame.
+                let (raw_write, raw_read) = tokio::io::duplex(17);
+                let mut writer = Writer::new(raw_write, direction(), vec![]);
+                let mut reader = Reader::new(raw_read, direction());
+                let payload: Vec<_> = (0..32400).map(|i| (i % 251) as u8).collect();
+                let accepted = writer.write(&payload).await.unwrap();
+                assert_eq!(accepted, 16200);
+                poll_fn(|cx| {
+                    assert!(Pin::new(&mut writer).poll_flush(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                assert!(writer.position > 0 && writer.position < writer.pending.len());
+                let send = async {
+                    writer.write_all(&payload[accepted..]).await.unwrap();
+                    AsyncWriteExt::shutdown(&mut writer).await.unwrap();
+                    let mut reply = [0; 10];
+                    writer.raw.read_exact(&mut reply).await.unwrap();
+                    assert_eq!(&reply, b"still-open");
+                };
+                let receive = async {
+                    let mut received = Vec::new();
+                    reader.read_to_end(&mut received).await.unwrap();
+                    assert_eq!(received, payload);
+                    // Closing the request write half must still permit the peer to reply.
+                    reader.raw.write_all(b"still-open").await.unwrap();
+                    reader.raw.shutdown().await.unwrap();
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::join!(send, receive);
+                })
+                .await
+                .expect("large frames must finish after backpressure is released");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn large_tcp_writes_stop_at_the_existing_frame_counter_limit() {
+        for cipher in [Cipher::Aes, Cipher::ChaCha] {
+            for padding in [false, true] {
+                let direction = || {
+                    let mut state =
+                        Direction::new(cipher, &[3; 16], &[4; 16], true, padding).unwrap();
+                    state.counter = 65534;
+                    state
+                };
+                let (raw_write, raw_read) = tokio::io::duplex(65536);
+                let mut writer = Writer::new(raw_write, direction(), vec![]);
+                let mut reader = Reader::new(raw_read, direction());
+                let payload = vec![42; 32400];
+                writer.write_all(&payload).await.unwrap();
+                writer.flush().await.unwrap();
+                let mut received = vec![0; payload.len()];
+                reader.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, payload);
+                assert_eq!(writer.crypto.counter, 65536);
+                assert_eq!(reader.crypto.counter, 65536);
+                assert!(writer.write_all(b"one more frame").await.is_err());
+                assert!(writer.write_all(b"retry").await.is_err());
+                assert_eq!(writer.crypto.counter, 65536);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn large_udp_packets_and_rejected_writes_preserve_framing() {
         for cipher in [Cipher::Aes, Cipher::ChaCha] {
