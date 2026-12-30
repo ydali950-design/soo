@@ -134,7 +134,13 @@ impl Process {
     async fn start_mode(config: &Path, abort: bool) -> Self {
         let control = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "daemon_process_helper", "--nocapture"])
+            .args([
+                "--exact",
+                "daemon_process_helper",
+                "--nocapture",
+                "--format=terse",
+                "--test-threads=1",
+            ])
             .env("SOO_ACCEPTANCE_CONFIG", config)
             .env("SOO_ACCEPTANCE_ABORT", if abort { "1" } else { "0" })
             .env(

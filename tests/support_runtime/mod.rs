@@ -255,7 +255,13 @@ impl Process {
             Stdio::from(file.try_clone().unwrap())
         });
         let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "runtime_daemon_process_helper", "--nocapture"])
+            .args([
+                "--exact",
+                "runtime_daemon_process_helper",
+                "--nocapture",
+                "--format=terse",
+                "--test-threads=1",
+            ])
             .env("SOO_RUNTIME_CONFIG", config)
             .env(
                 "SOO_RUNTIME_CONTROL",
