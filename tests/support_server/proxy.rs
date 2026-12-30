@@ -71,19 +71,14 @@ async fn rejected_header(f: &Fixture, header: &[u8]) {
     assert!(f.state.meter.take(&[]).is_empty());
 }
 
-#[tokio::test]
-async fn optional_direct_and_both_proxy_versions_share_listener_and_bill_only_payload() {
-    let f = Fixture::with_network_limits(
-        false,
-        10,
-        8,
-        16,
-        None,
-        proxy_config(ProxyProtocolMode::Optional, "127.0.0.1/32"),
-    )
-    .await;
+async fn assert_sources_and_payload(
+    config: ProxyProtocolConfig,
+    versions: &[u8],
+    expected_sources: &[&str],
+) {
+    let f = Fixture::with_network_limits(false, 10, 8, 16, None, config).await;
     let mut sessions = Vec::new();
-    for version in [0, 1, 2] {
+    for &version in versions {
         let mut client = connect_header(&f, &header(version, 6 + version)).await;
         let mut upstream = open_upstream(&f, &mut client).await;
         client.write_all(b"payload").await.unwrap();
@@ -113,9 +108,9 @@ async fn optional_direct_and_both_proxy_versions_share_listener_and_bill_only_pa
             row.ip
         })
         .collect::<std::collections::BTreeSet<_>>();
-    let expected = ["127.0.0.1", "192.0.2.7", "192.0.2.8"]
+    let expected = expected_sources
+        .iter()
         .map(|ip| ip.parse::<std::net::IpAddr>().unwrap())
-        .into_iter()
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(actual, expected);
     let state = f.state.clone();
@@ -123,8 +118,135 @@ async fn optional_direct_and_both_proxy_versions_share_listener_and_bill_only_pa
     let traffic = state.meter.take(&[]);
     assert_eq!(traffic.len(), 1);
     assert_eq!(traffic[0].user_id, 7);
-    assert_eq!((traffic[0].u, traffic[0].d), (21, 24));
+    assert_eq!(
+        (traffic[0].u, traffic[0].d),
+        (7 * versions.len() as u64, 8 * versions.len() as u64)
+    );
     drop(sessions);
+}
+
+#[tokio::test]
+async fn optional_direct_and_both_proxy_versions_share_listener_and_bill_only_payload() {
+    assert_sources_and_payload(
+        proxy_config(ProxyProtocolMode::Optional, "127.0.0.1/32"),
+        &[0, 1, 2],
+        &["127.0.0.1", "192.0.2.7", "192.0.2.8"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn empty_source_allowlist_accepts_proxy_versions_and_preserves_mode_and_billing() {
+    for (mode, versions, expected) in [
+        (
+            ProxyProtocolMode::Optional,
+            &[0, 1, 2][..],
+            &["127.0.0.1", "192.0.2.7", "192.0.2.8"][..],
+        ),
+        (
+            ProxyProtocolMode::Required,
+            &[1, 2][..],
+            &["192.0.2.7", "192.0.2.8"][..],
+        ),
+    ] {
+        assert_sources_and_payload(
+            ProxyProtocolConfig {
+                mode,
+                trusted_cidrs: vec![],
+            },
+            versions,
+            expected,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn empty_source_allowlist_keeps_required_proxy_header_mandatory() {
+    let f = Fixture::with_network_limits(
+        false,
+        10,
+        8,
+        16,
+        None,
+        ProxyProtocolConfig {
+            mode: ProxyProtocolMode::Required,
+            trusted_cidrs: vec![],
+        },
+    )
+    .await;
+    rejected_header(&f, &[]).await;
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn empty_source_allowlist_still_rejects_malformed_complete_headers() {
+    for mode in [ProxyProtocolMode::Optional, ProxyProtocolMode::Required] {
+        let f = Fixture::with_network_limits(
+            false,
+            10,
+            8,
+            16,
+            None,
+            ProxyProtocolConfig {
+                mode,
+                trusted_cidrs: vec![],
+            },
+        )
+        .await;
+        rejected_header(&f, b"PROXY TCP4 invalid 198.51.100.1 1234 443\r\n").await;
+        let mut wrong_transport = header(2, 7);
+        wrong_transport[13] = 0x12;
+        rejected_header(&f, &wrong_transport).await;
+        let mut oversized = header(2, 7);
+        oversized[14..16].copy_from_slice(&4096_u16.to_be_bytes());
+        rejected_header(&f, &oversized).await;
+        f.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn empty_source_allowlist_and_valid_proxy_headers_do_not_bypass_user_authentication() {
+    for (mode, versions) in [
+        (ProxyProtocolMode::Optional, &[0, 1, 2][..]),
+        (ProxyProtocolMode::Required, &[1, 2][..]),
+    ] {
+        let f = Fixture::with_network_limits(
+            false,
+            10,
+            8,
+            16,
+            None,
+            ProxyProtocolConfig {
+                mode,
+                trusted_cidrs: vec![],
+            },
+        )
+        .await;
+        let invalid_credential = "f".repeat(56);
+        assert_ne!(invalid_credential, f.credential);
+        for &version in versions {
+            let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = connect_header(&f, &header(version, 7)).await;
+            request(
+                &mut client,
+                &invalid_credential,
+                1,
+                backend.local_addr().unwrap(),
+            )
+            .await;
+            closed(&mut client).await;
+            assert!(
+                timeout(Duration::from_millis(100), backend.accept())
+                    .await
+                    .is_err(),
+                "unauthenticated PROXY connection reached upstream"
+            );
+            assert!(f.state.users.alive().is_empty());
+            assert!(f.state.meter.take(&[]).is_empty());
+        }
+        f.finish().await;
+    }
 }
 
 #[tokio::test]
