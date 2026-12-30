@@ -15,19 +15,20 @@
 - [x] CI、部署说明、发布构建并同步 GitHub。
 
 ## Next Step
-实现用户批准的直连/PROXY 混用：新增 optional 模式，保留可信来源校验与统一握手期限；完成真实 TCP/UDP、源地址与计费验证后同步 GitHub。
+本轮optional兼容实现、独立互通、审计和双平台CI已完成，代码已同步GitHub。测试机正式切换仍按docs/TEST_NODE_MIGRATION.md核验实际可信中转来源及既有BT/SSR设备数/在线上报过滤差异，不能静默取消原能力。
 
 ## 新增：非强制 PROXY 接收
 - [x] 核对 src/proxy.rs、src/config.rs、src/server.rs、协议抽象和已有测试，确定精确接口。
-- [ ] 新增 optional 模式及有界签名探测；非 PROXY 数据完整回放，可信中转解析，非法/不可信完整头部拒绝；required/disabled 行为保持兼容。
-- [ ] 同端口直连与 PROXY v1/v2 TCP、SSR UDP 混用，源 IP 授权、计费、分片、期限与非法头部验收。
-- [ ] 6.3 Astra Ultra 审计，完整 fmt/clippy/test/release、CI、文档及 GitHub 同步。
+- [x] 新增 optional 模式及有界签名探测；非 PROXY 数据完整回放，可信中转解析，非法/不可信完整头部拒绝；required/disabled 行为保持兼容。
+- [x] 同端口直连与 PROXY v1/v2 TCP、SSR UDP 混用，TCP源 IP 授权、计费、分片、期限与非法头部验收；UDP来源解析与回包验证，不冒充逐包服务授权已验收。
+- [x] 6.3 Astra Ultra 审计，完整 fmt/clippy/test/release、CI、文档及 GitHub 同步。
 - 主任务负责 src/config.rs、src/server.rs、tests/runtime_mihomo.rs、tests/support_runtime/、文档与最终集成。
 - proxy_optional：仅 src/proxy.rs，实现 accept_stream(TcpStream, SocketAddr, &ProxyProtocolConfig) -> Result<(SocketAddr, BoxIo), Error> 与 datagram_source optional 行为及模块单测；不改依赖和公共配置。
   - 分支 `codex/20261230-150923/proxy_optional`，Worktree `C:\Users\barne\.codex\worktrees\parallel\soo\20261230-150923\proxy_optional`。
   - 基线 `d4c2eaea3c954753d485a8284f939fd73b1ddb25`；验证 `cargo test --locked --lib proxy::`；仅合同依赖，无实现前置。
   - 测试任务分支 `codex/20261230-150923/proxy_runtime_tests`，Worktree `C:\Users\barne\.codex\worktrees\parallel\soo\20261230-150923\proxy_runtime_tests`，同基线；仅 `tests/support_server/proxy.rs`，先 `cargo test --locked --test server --no-run`，集成解析器后完整运行。
-  - 两个 Worktree 已附加当前聊天；6.3 Astra Ultra 只读设计审计通过，最终代码待复核。主任务独立验证四协议直连/v1/v2并存与SSR逐包混用。
+  - 两个 Worktree 已附加当前聊天；解析器 `ffdeee0c6b5a54332a04efed93299d9b820b78f4` 集成为 `9f89c1b`，服务测试 `c03a61510e883c3e92b323b9696d1e5319be7653` 集成为 `6684f65`。
+  - 6.3 Astra Ultra 设计与最终代码审计未发现高/中阻断；按初审补齐测试任务清理。主任务模块12项、PROXY服务9项、全量默认144项、fmt/Clippy/release均通过；独立四协议混用及required UDP回归通过。CI #52702037741双平台全部成功，Linux额外20项真实Redis回归通过；两个Worktree干净且补丁全部集成后已非强制清理，保留分支。
 - proxy_runtime_tests：仅 tests/support_server/proxy.rs，按新 Optional 枚举编写独立真实服务回归；产品行为验证等待主任务集成。
 - 两子任务基于本轮配置契约提交创建独立 worktree；只提交，不合并、推送或操作远程机器。
 

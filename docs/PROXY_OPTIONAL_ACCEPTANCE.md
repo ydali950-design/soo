@@ -24,7 +24,25 @@ trusted_cidrs = ["192.0.2.10/32"]
 
 ## 验证状态
 
-实现与集成测试进行中；最终结果待记录。6.3 Astra Ultra 已完成设计复核，最终代码审计待执行。
+产品和测试基准为 `6684f65c1f73b4b204f4b86ff8f470a6e24106f9`。6.3 Astra Ultra 完成设计、初审和最终代码复核，最终未发现高/中风险阻断；模型只读审计，测试由主任务执行。真实回归发现的零容量读取等待已修复并补用例；初审指出的测试任务清理与异常观察已修复。
+
+- Windows 本机 `cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` 均通过，默认测试 **144 项**。其中解析器 12 项，PROXY 正式服务 9 项。
+- `cargo build --release --locked` 通过；实际二进制 `soo --version`、VMess/SSR示例及临时 `optional` 配置检查通过。旧 `required` SSR UDP独立客户端回归2.25秒通过：三包回显、每向1242字节，84字节头不入账。
+- TCP 真实服务验证同端口直连/v1/v2、真实/声明来源在线列表、来源封禁、IP 额度共用、未受信来源只能直连、非法完整头拒绝、分片和统一握手期限。拒绝链路不创建上游、不产生业务计费。
+- 独立 Mihomo `soo-interop-ca6e5aa` 的 release 混用验收 **11.01 秒通过**，通过真实 `daemon::run`、套接字和模拟 SSPanel HTTP 上报；同协议三个 TCP 客户端并发，每条双向各校验 8 MiB。结果如下。
+
+| 协议 | 同端口直连/v1/v2 TCP | UDP | 每向实际上报字节 |
+| --- | --- | --- | ---: |
+| VMess AES-128-GCM | 通过 | 三种TCP接入路径均通过 | 25,169,550 |
+| VMess ChaCha20-Poly1305 | 通过 | 三种TCP接入路径均通过 | 25,169,550 |
+| SSR 多用户 | 通过 | 直连与同一中转套接字direct/v2/direct交替通过 | 25,168,308 |
+| Trojan TLS | 通过 | 三种TCP接入路径均通过 | 25,169,550 |
+
+四组合实际 POST 上下行累计均与业务载荷逐字节一致，停机账本 `pending=0`、`quarantined=0`。SSR 三个交替数据包均回到真实对端，28 字节 PROXY 头未入账。UDP声明来源交替触发服务权限拒绝尚未单独做运行层负向验收；UDP解析来源已由模块测试覆盖，不将TCP授权测试扩大宣称为UDP实测。
+
+[GitHub CI #52702037741](https://github.com/ydali950-design/soo/actions/runs/52702037741) 成功完成：Linux x86_64 GNU、Windows x86_64 MSVC 各144项默认测试、fmt、Clippy、release构建全部通过；Linux另执行16项真实Redis协调器和4项正式服务回归，均通过。两平台二进制、示例和许可证已上传CI。后续Markdown记录不改变这一产品/测试提交。
+
+两个独立实施 Worktree 的提交已集成并完成本地验证，检查工作区干净和 `git cherry` 无未集成补丁后非强制清理，保留原分支与提交。详细任务映射见 [审计记录](AUDIT.md#非强制-proxy-接收)。
 
 独立客户端验收命令：
 

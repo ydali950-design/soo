@@ -1,5 +1,18 @@
 # soo 0.1.0 实现与审计记录
 
+## 非强制 PROXY 接收
+
+用户要求兼容“允许直连，同时接收 PROXY”。产品及测试提交 `6684f65c1f73b4b204f4b86ff8f470a6e24106f9` 新增显式 `optional`，保留 `disabled` 默认和 `required` 行为。6.3 Astra Ultra 的设计、初审和最终代码复核完成；最终未发现高、中风险阻断。真实测试修正零容量读等待，初审建议的测试任务取消和异常观察已落实。
+
+主任务执行144项默认测试、格式、Clippy和release构建均通过；独立Mihomo四协议直连/v1/v2混用、SSR逐包direct/v2/direct及实际HTTP计费通过。完整边界、配置、命令见 [可选 PROXY 模式验收](PROXY_OPTIONAL_ACCEPTANCE.md)。
+
+| 子任务 | 分支 | 原提交 | 主仓集成 |
+| --- | --- | --- | --- |
+| proxy_optional | codex/20261230-150923/proxy_optional | ffdeee0c6b5a54332a04efed93299d9b820b78f4 | 9f89c1b |
+| proxy_runtime_tests | codex/20261230-150923/proxy_runtime_tests | c03a61510e883c3e92b323b9696d1e5319be7653 | 6684f65 |
+
+两个实施 Worktree 已在完整本地验证通过、状态干净且 `git cherry` 确认补丁全部集成后非强制清理；分支与原提交保留，无遗留实施 Worktree。
+
 ## Redis 可用性策略更新
 
 用户要求 Redis 失效不影响代理。本轮修改为持续本机限制、Redis 故障降级、已有会话后台恢复；以下旧故障测试结论仅为历史。6.3 Astra Ultra 已完成三轮代码审计并确认前两轮阻断已修正，第三轮未发现新增高、中风险问题。实际执行结果与剩余边界见 [Redis 降级验收](REDIS_FALLBACK_ACCEPTANCE.md)。
