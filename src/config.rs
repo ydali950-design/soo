@@ -83,6 +83,7 @@ fn redis_timeout() -> u64 {
 pub enum ProxyProtocolMode {
     #[default]
     Disabled,
+    Optional,
     Required,
 }
 #[derive(Clone, Deserialize, PartialEq, Eq, Debug)]

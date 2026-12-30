@@ -15,7 +15,17 @@
 - [x] CI、部署说明、发布构建并同步 GitHub。
 
 ## Next Step
-已核对 soga 现场与文档并修正迁移判断；下一步按 docs/SOGA_CONFIG_SEMANTICS.md 明确非强制 PROXY、BT、SSR 设备计数及在线上报过滤的兼容方案，再切换测试机。
+实现用户批准的直连/PROXY 混用：新增 optional 模式，保留可信来源校验与统一握手期限；完成真实 TCP/UDP、源地址与计费验证后同步 GitHub。
+
+## 新增：非强制 PROXY 接收
+- [x] 核对 src/proxy.rs、src/config.rs、src/server.rs、协议抽象和已有测试，确定精确接口。
+- [ ] 新增 optional 模式及有界签名探测；非 PROXY 数据完整回放，可信中转解析，非法/不可信完整头部拒绝；required/disabled 行为保持兼容。
+- [ ] 同端口直连与 PROXY v1/v2 TCP、SSR UDP 混用，源 IP 授权、计费、分片、期限与非法头部验收。
+- [ ] 6.3 Astra Ultra 审计，完整 fmt/clippy/test/release、CI、文档及 GitHub 同步。
+- 主任务负责 src/config.rs、src/server.rs、tests/runtime_mihomo.rs、tests/support_runtime/、文档与最终集成。
+- proxy_optional：仅 src/proxy.rs，实现 accept_stream(TcpStream, SocketAddr, &ProxyProtocolConfig) -> Result<(SocketAddr, BoxIo), Error> 与 datagram_source optional 行为及模块单测；不改依赖和公共配置。
+- proxy_runtime_tests：仅 tests/support_server/proxy.rs，按新 Optional 枚举编写独立真实服务回归；产品行为验证等待主任务集成。
+- 两子任务基于本轮配置契约提交创建独立 worktree；只提交，不合并、推送或操作远程机器。
 
 ## 新增：soga 配置语义核验
 - [x] 核对官方文档的默认值、接收/发送方向及直连兼容行为；旧 tunnel 字段未由当前文档确认，明确保留边界。
