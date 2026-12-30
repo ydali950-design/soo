@@ -11,14 +11,17 @@ use crate::{
 use rustls::ServerConfig as TlsConfig;
 use std::{
     collections::HashMap,
+    future::poll_fn,
     io::BufReader,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
+    pin::Pin,
     sync::{Arc, Mutex, RwLock},
+    task::Poll,
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
     task::{JoinHandle, JoinSet},
@@ -619,6 +622,36 @@ async fn wait_rate(lease: &Lease, bytes: usize, activity: &Activity) -> Result<(
     }
     Ok(())
 }
+// Some(Ok(())) is EOF; Some(Err(_)) retains the original read error until the
+// caller has forwarded the already-read prefix. None means the batch can continue.
+async fn read_upload_batch<R: AsyncRead + Unpin>(
+    r: &mut R,
+    buf: &mut [u8],
+) -> (usize, Option<std::io::Result<()>>) {
+    poll_fn(|cx| {
+        let mut used = 0;
+        for _ in 0..4 {
+            let mut next = ReadBuf::new(&mut buf[used..]);
+            match Pin::new(&mut *r).poll_read(cx, &mut next) {
+                Poll::Ready(Ok(())) => {
+                    let n = next.filled().len();
+                    if n == 0 {
+                        return Poll::Ready((used, Some(Ok(()))));
+                    }
+                    used += n;
+                    if used == buf.len() {
+                        break;
+                    }
+                }
+                Poll::Ready(Err(error)) => return Poll::Ready((used, Some(Err(error)))),
+                Poll::Pending if used == 0 => return Poll::Pending,
+                Poll::Pending => break,
+            }
+        }
+        Poll::Ready((used, None))
+    })
+    .await
+}
 async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     r: &mut R,
     w: &mut W,
@@ -632,13 +665,27 @@ async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     // at most 63 padding bytes. write_counted still confirms each flush.
     let mut buf = vec![0; 16_200];
     loop {
-        let n = r.read(&mut buf).await?;
-        if n == 0 {
+        let (n, end) = if upload {
+            read_upload_batch(r, &mut buf).await
+        } else {
+            (r.read(&mut buf).await?, None)
+        };
+        if n != 0 {
+            activity.touch();
+            write_counted(w, &buf[..n], upload, lease, meter, activity).await?;
+        }
+        let finished = n == 0 || end.is_some();
+        if let Some(end) = end {
+            end?;
+        }
+        if finished {
             w.shutdown().await?;
             return Ok(());
         }
-        activity.touch();
-        write_counted(w, &buf[..n], upload, lease, meter, activity).await?;
+        if upload {
+            // Bounded reads must also cooperate when both streams stay ready.
+            tokio::task::coop::consume_budget().await;
+        }
     }
 }
 struct UdpTarget {
