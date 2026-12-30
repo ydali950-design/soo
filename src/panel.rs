@@ -563,7 +563,7 @@ fn list(s: &str) -> Result<Vec<&str>, PanelError> {
 
 fn port(s: &str) -> Result<u16, PanelError> {
     if !decimal(s) {
-        return Err(PanelError::Unsupported);
+        return Err(PanelError::Response);
     }
     s.parse::<u16>()
         .ok()

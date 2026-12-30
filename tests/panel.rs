@@ -367,6 +367,48 @@ async fn ssr_listener_override_is_separate_from_carrier_and_external_ports() {
 }
 
 #[tokio::test]
+async fn malformed_listener_ports_are_response_errors_not_protocol_changes() {
+    for (sort, value) in [
+        (0, "node.example.invalid;port=12345#23456#34567"),
+        (0, "node.example.invalid;port=12345#23456|soga_port= 2035"),
+        (0, "node.example.invalid;port=12345#23456|soga_port=0"),
+        (0, "node.example.invalid;port=12345#23456|soga_port=65536"),
+        (11, "node.example.invalid;abc;0;tcp"),
+        (11, "node.example.invalid;443;0;tcp;;inside_port= 2035"),
+        (11, "node.example.invalid;443;0;tcp;;outside_port=abc"),
+        (14, "node.example.invalid;port=abc"),
+        (14, "node.example.invalid;port=443# 8443"),
+        (14, "node.example.invalid;port=65536"),
+    ] {
+        let mut payload = node(value);
+        payload["data"]["sort"] = json!(sort);
+        payload["data"]["mu_only"] = json!(1);
+        let server = Server::json(payload).await;
+        assert_eq!(
+            server.client().node().await.err(),
+            Some(PanelError::Response),
+            "{value}"
+        );
+    }
+    for (sort, value) in [
+        (0, "node.example.invalid;port=12345#23456|unknown=2035"),
+        (11, "node.example.invalid;443;0;ws"),
+        (11, "node.example.invalid;443;0;tcp;;unknown=2035"),
+        (14, "node.example.invalid;port=443|unknown=2035"),
+    ] {
+        let mut payload = node(value);
+        payload["data"]["sort"] = json!(sort);
+        payload["data"]["mu_only"] = json!(1);
+        let server = Server::json(payload).await;
+        assert_eq!(
+            server.client().node().await.err(),
+            Some(PanelError::Unsupported),
+            "{value}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn ssr_snapshot_takes_port_only_from_the_unique_carrier() {
     let mut ordinary = user();
     ordinary["passwd"] = json!("synthetic-user");
