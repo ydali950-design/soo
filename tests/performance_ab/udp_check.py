@@ -240,6 +240,10 @@ def main():
     except (Exception, Interrupted) as error:
         result.update(error_type=type(error).__name__, error=str(error))
     finally:
+        # The work deadline has ended; repeated stop signals must not skip children.
+        # runner.stop retains its per-child 15s TERM + 5s KILL wait bounds.
+        for name in previous_handlers:
+            signal.signal(name, signal.SIG_IGN)
         signal.alarm(0)
         if runner is not None:
             for child in reversed(getattr(runner, "CHILDREN", [])):
