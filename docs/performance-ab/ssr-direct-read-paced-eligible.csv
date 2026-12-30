@@ -1,0 +1,3 @@
+protocol,direction,eligible_pairs,left_group,right_group,eligible_left_cpu_median,eligible_right_cpu_median,eligible_cpu_difference_percent,three_pair_median_cpu_half_met
+ssr,U,3,before,after,3.6053333333333337,3.4915555555555557,-3.15581854043393,False
+ssr,D,3,before,after,3.0222222222222217,2.9724444444444442,-1.6470588235294015,False

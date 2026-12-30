@@ -1,0 +1,5 @@
+protocol,direction,eligible_pairs,left_group,right_group,eligible_left_cpu_median,eligible_right_cpu_median,eligible_cpu_difference_percent,three_pair_median_cpu_half_met
+vmess,U,3,soga,soo,1.984,1.8559999999999999,-6.451612903225811,False
+vmess,D,3,soga,soo,1.6142222222222222,1.6853333333333333,4.405286343612325,False
+ssr,U,0,soga,soo,,,,False
+ssr,D,3,soga,soo,2.9368888888888893,3.0577777777777775,4.116222760290533,False

@@ -160,4 +160,4 @@ Linux 对应命令为 `SOO_TEST_MIHOMO=/absolute/path/to/mihomo cargo +1.96.0 te
 
 新增协议的正式运行层、逐字节计费及性能证据见 [协议验收记录](docs/PROTOCOL_ACCEPTANCE.md)。运行 `cargo test --release --locked --test runtime_mihomo -- --ignored --test-threads=1 --nocapture` 验证三协议四种组合；独立客户端由 `SOO_TEST_MIHOMO` 指定。Linux CI 另执行真实隔离 Redis 的协调器和运行会话故障测试。
 
-与 soga 的最新同机 VMess / SSR 三轮实测及优化取舍见 [Linux 优化验收报告](docs/PERFORMANCE_OPTIMIZATION_ACCEPTANCE.md)：最终版在本次单核回环满载中，SSR上传吞吐高23.68%、服务端CPU秒/GiB低27.42%，其余三方向吞吐仍落后。服务端RSS更低，不代表全链路内存都更低；尚未达到全面领先。旧版数据保留在[原始 A/B 报告](docs/PERFORMANCE_AB_ACCEPTANCE.md)，复测方法见 [压测夹具](tests/performance_ab/README.md)。
+最新Linux实验优化及同机VMess/SSR三轮实测见[缓冲优化验收报告](docs/PERFORMANCE_BUFFER_REUSE_ACCEPTANCE.md)。SSR上传满载吞吐比soga高25.24%，其余三个方向仍落后，均未达到两倍吞吐；402Mbps合格等速配对中，VMess上传CPU成本降低6.45%，VMess下载和SSR下载增加4.41%、4.12%，SSR上传此速率没有合格配对。VMess 256连接的RSS增量相对上版增加30.32%，代价与收益一起记录。**此为实验优化包，尚未实现全面领先，不替换测试机既有运行节点。** 本轮所有运行测试在指定Linux测试机完成，CI只编译。此前数据见[上一轮验收](docs/PERFORMANCE_OPTIMIZATION_ACCEPTANCE.md)和[原始A/B报告](docs/PERFORMANCE_AB_ACCEPTANCE.md)，复测方法见[压测夹具](tests/performance_ab/README.md)。
