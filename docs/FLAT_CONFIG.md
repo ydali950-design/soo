@@ -1,0 +1,32 @@
+# soo 的平铺配置
+
+新配置采用 `.conf` 文件，每行一个 `key=value`；原 `.toml` 继续支持。字段区分大小写，不猜别名。整行 `#` 注释、空行、CRLF和UTF-8 BOM可以使用；值是等号后的原始文本，仅去除两端空白，不执行变量替换，不把值中的 `#` 或 `=` 当成分隔符，不需要引号。
+
+这是soo配置格式与已实现功能的字段兼容，不代表完整soga功能复刻。未知项、重复项、未实现的功能和不支持的组合明确报错，日志只含行号、已知字段名和固定原因，不回显配置值。
+
+## 字段契约
+
+- `type=sspanel-uim`、`api=webapi`；仅支持此面板与接口组合。
+- `server_type=v2ray|trojan|ssr`，分别使用现有VMess AEAD TCP、Trojan TLS、SSR多用户实现。`node_id`为单个正整数；多节点使用独立配置和独立进程。
+- `webapi_url`、`webapi_key`；密钥也可改用soo扩展项`soo_webapi_key_env`指定环境变量名，两者不能同时配置。未写两者时使用`SOO_PANEL_KEY`，`check`不读取环境密钥或请求面板。
+- `listen`只接收一个IP地址，省略为`::`。端口必须显式填写`soo_listen_port`，范围1..65535；当前不从面板自动推导端口，不支持`all`或多地址。
+- `soo_state_database`必须指定独立账本路径；`soo_routes`可指定现有格式的本地路由文件。相对路径按配置文件目录解析。
+- `cert_file`、`key_file`映射TLS文件；Trojan必须填写。
+- `check_interval`、`submit_interval`单位秒，范围1..120；分别默认60。`soo_request_timeout_secs`默认10，`soo_stale_secs`默认180，沿用现有约束。
+- `proxy_protocol`、`udp_proxy_protocol`、`force_proxy_protocol`均默认false；前两者分别开TCP/SSR原生UDP接收，force仅使已开启方向强制要求头部。来源名单不必填；可选soo扩展项`soo_proxy_trusted_cidrs`为逗号分隔CIDR，空值不限制来源。
+- `tcp_timeout`、`udp_timeout`使用分钟，分别默认120、2；TCP为0时不因空闲关闭，UDP必须大于0，上限均10080分钟。旧TOML的`idle_timeout_secs`仍为秒，未指定独立UDP时限时保留旧共享行为。
+- `ban_private_ip`映射目标内网阻止，soo缺省true；需要改变时明确填写。`ssr_cid_limit=true`尚未实现；SSR配置必须明确填写`ssr_cid_limit=false`，沿用当前按IP计数。
+- `soo_max_connections`、`soo_handshake_timeout_secs`、`soo_connect_timeout_secs`、`soo_max_udp_targets`、`soo_max_udp_sockets`分别映射原server同名无前缀字段，默认值与范围不变。`soo_allow_http_loopback`仅用于隔离测试。
+
+## Redis
+
+- 支持`redis_ip_limit_enable/addr/password/db/tls/expiry`和`redis_speed_limit_enable/addr/password/db/tls`。未开任何限制时不建立Redis连接；关闭某项不会顺带开启它。共享IP或速度关闭后，本机用户限制依然执行。
+- 支持已核实的旧IP限制字段`redis_enable/addr/password/db/tls`及`conn_limit_expiry`。新IP字段任一出现时按文档优先新配置，不读取旧字段作回退；旧字段仍须格式正确。
+- soo目前使用一个协调器，已开启项目必须使用相同Redis地址、密码、数据库与TLS设置；不同服务配置明确拒绝。`redis_tcp_limit_enable=true`对应的仅TCP连接计数尚未实现，明确拒绝；false可填写。现有soo跨节点连接/关联总限额可用`soo_redis_max_connections_per_user`，它不是soga的仅TCP限额。
+- 还可用`soo_redis_url_env`替代地址/密码等连接项，不能混写；该项只有启用限制时使用。`soo_redis_namespace`在启用时必须填写，同面板的soo节点共用，不同面板隔离；不与soga共享内部Redis数据格式。
+- `redis_ip_limit_expiry`/`conn_limit_expiry`映射现有租约期限，默认60秒，范围10..120。`soo_redis_timeout_secs`默认3秒，范围1..10，三倍超时必须小于租约期限。
+- 不支持`redis_speed_limit_sync_interval`配置，soo使用现有连续限速协调器；Redis故障仍按现有本机降级与后台恢复处理。
+
+## 不支持的配置
+
+`tunnel_proxy_protocol`、`nodes`、数据库直连、自动申请证书、BT识别、SSR设备数、在线IP流量门槛等未实现配置不接受。原soga配置不能直接覆盖后启动；先对照上述字段整理，再运行`soo check --config soo.conf`。

@@ -22,6 +22,12 @@ pub enum Error {
     Config,
     #[error("configuration_read_failed")]
     ConfigRead,
+    #[error("configuration_invalid: line={line} field={field} reason={reason}")]
+    ConfigEntry {
+        line: usize,
+        field: &'static str,
+        reason: &'static str,
+    },
     #[error("tls_configuration_invalid")]
     TlsConfig,
     #[error("io_failed")]

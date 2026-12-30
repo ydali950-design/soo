@@ -1,5 +1,8 @@
 # 核验事实
 
+- 新需求“跟soga配置一个格式”：已读取授权reference/soga-config.txt，整份配置是逐行key=value；入站精确字段proxy_protocol、udp_proxy_protocol、force_proxy_protocol均默认false，TCP与SS/SSR原生UDP独立开启，force仅作用于已开启方向。soo目前TCP与SSR UDP共用ProxyProtocolConfig，仅替换mode名称会改变原有语义。6.3 Astra Ultra只读复核确认这一点。完整配置格式与仅PROXY三键的范围尚待确认；旧tunnel_proxy_protocol语义仍未确认，不能映射为udp_proxy_protocol。
+- 完整平铺配置的审计边界：soga listen是IP/多个IP/all，soo监听要求主机与端口；原节点端口须依面板VMess inside_port或SSR soga_port/承载用户端口读取，不能代填固定端口。soga多节点、明文密钥、分方向分钟超时及Redis各独立开关，与soo单节点/环境凭据/单一秒级时限/协调器结构不同。BT、在线门槛、SSR设备数限制仍不能静默忽略。以上来自只读审计的授权文档与源码引用，不代表已实现完整soga.conf兼容。
+
 - 用户要求PROXY中转来源不受必填白名单限制。省略/空trusted_cidrs在现有serde结构均为空Vec；配置必填条件已移除，TCP optional、TCP required和UDP三个入口共用source_allowed，空列表直接允许、非空保留原IPv4/IPv6规范化匹配。独立用户认证/计费未改动。
 
 - 本地面板节点接口 `/mod_mu`，query `key` 认证；HTTP 200 不代表 `ret=1`。

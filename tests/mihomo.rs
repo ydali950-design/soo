@@ -71,6 +71,8 @@ async fn independent_client_tcp_and_udp_with_pinned_test_certificate() {
         max_udp_sockets: 16,
         block_private_addresses: false,
         proxy_protocol: Default::default(),
+        udp_proxy_protocol: None,
+        udp_idle_timeout_secs: None,
     };
     let stop = CancellationToken::new();
     let _stop_guard = stop.clone().drop_guard();

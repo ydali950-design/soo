@@ -111,10 +111,12 @@ impl Fixture {
             handshake_timeout_secs: if state.distributed.is_some() { 30 } else { 1 },
             connect_timeout_secs: 1,
             idle_timeout_secs: idle,
+            udp_idle_timeout_secs: None,
             max_udp_targets: targets,
             max_udp_sockets: sockets,
             block_private_addresses: private,
             proxy_protocol,
+            udp_proxy_protocol: None,
         };
         configure(&mut config);
         let task = tokio::spawn(server::serve(listener, config, state.clone(), stop.clone()));

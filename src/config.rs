@@ -21,6 +21,8 @@ pub struct Config {
 pub struct PanelConfig {
     pub base_url: String,
     pub key_env: String,
+    #[serde(skip)]
+    pub key: Option<String>,
     pub node_id: u64,
     #[serde(default = "ten")]
     pub request_timeout_secs: u64,
@@ -51,6 +53,8 @@ pub struct ServerConfig {
     pub connect_timeout_secs: u64,
     #[serde(default = "idle")]
     pub idle_timeout_secs: u64,
+    #[serde(default)]
+    pub udp_idle_timeout_secs: Option<u64>,
     #[serde(default = "udp_targets")]
     pub max_udp_targets: usize,
     #[serde(default = "udp_sockets")]
@@ -59,11 +63,16 @@ pub struct ServerConfig {
     pub block_private_addresses: bool,
     #[serde(default)]
     pub proxy_protocol: ProxyProtocolConfig,
+    // None retains the legacy shared TCP/UDP setting.
+    #[serde(default)]
+    pub udp_proxy_protocol: Option<ProxyProtocolConfig>,
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DistributedConfig {
     pub url_env: String,
+    #[serde(skip)]
+    pub url: Option<String>,
     pub namespace: String,
     #[serde(default = "lease_seconds")]
     pub lease_secs: u64,
@@ -71,6 +80,10 @@ pub struct DistributedConfig {
     pub timeout_secs: u64,
     #[serde(default)]
     pub max_connections_per_user: u32,
+    #[serde(default = "yes")]
+    pub ip_limit: bool,
+    #[serde(default = "yes")]
+    pub speed_limit: bool,
 }
 fn lease_seconds() -> u64 {
     30
@@ -162,11 +175,7 @@ impl Config {
         let s = &self.server;
         if p.node_id == 0
             || p.node_id > i64::MAX as u64
-            || p.key_env.is_empty()
-            || !p
-                .key_env
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            || !valid_secret_source(&p.key, &p.key_env)
             || !(1..=60).contains(&p.request_timeout_secs)
             || !(1..=120).contains(&p.sync_secs)
             || !(1..=120).contains(&p.report_secs)
@@ -175,7 +184,9 @@ impl Config {
             || !(1..=65536).contains(&s.max_connections)
             || !(1..=60).contains(&s.handshake_timeout_secs)
             || !(1..=60).contains(&s.connect_timeout_secs)
-            || !(1..=3600).contains(&s.idle_timeout_secs)
+            || s.idle_timeout_secs > 604800
+            || s.udp_idle_timeout_secs
+                .is_some_and(|v| !(1..=604800).contains(&v))
             || !(1..=256).contains(&s.max_udp_targets)
             || !(1..=4096).contains(&s.max_udp_sockets)
             || (s.protocol == InboundProtocol::Trojan
@@ -185,11 +196,7 @@ impl Config {
             return Err(Error::Config);
         }
         if let Some(d) = &self.distributed
-            && (d.url_env.is_empty()
-                || !d
-                    .url_env
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            && (!valid_secret_source(&d.url, &d.url_env)
                 || d.namespace.is_empty()
                 || d.namespace.len() > 64
                 || !d
@@ -203,6 +210,13 @@ impl Config {
             return Err(Error::Config);
         }
         Ok(())
+    }
+}
+
+fn valid_secret_source(value: &Option<String>, env: &str) -> bool {
+    match value {
+        Some(value) => !value.is_empty() && env.is_empty(),
+        None => !env.is_empty() && env.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'),
     }
 }
 
