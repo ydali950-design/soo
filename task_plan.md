@@ -19,7 +19,7 @@
 
 ## 新增：PROXY来源白名单可选
 - [x] 读取现有配置、三个入站入口、测试及文档，确认修改范围。
-- [ ] 主任务修改src/config.rs和src/proxy.rs：空trusted_cidrs允许任意来源，保留格式/认证/期限及非空白名单校验。
+- [x] 主任务修改src/config.rs和src/proxy.rs：空trusted_cidrs允许任意来源，保留格式/认证/期限及非空白名单校验。产品提交e23db39，库内50项通过，6.3 Astra Ultra复核无高中阻断。
 - [ ] 独立测试任务仅修改tests/support_server/proxy.rs，验证无白名单直连/v1/v2、required、无效协议及认证失败拒绝。
   - Task `proxy_source_tests`；分支`codex/20261230-160450/proxy_source_tests`；Worktree `C:\Users\barne\.codex\worktrees\parallel\soo\20261230-160450\proxy_source_tests`，已附加当前聊天。
   - 基线`cc0c08eab6344347707b103b50646633ccc0c9bf`；禁止其他文件/依赖/共享生成物；先`cargo test --locked --test server --no-run`编译，主任务集成后运行`cargo test --locked --test server proxy_acceptance`；与主任务源码无共享写入。

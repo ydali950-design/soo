@@ -1,5 +1,7 @@
 # 核验事实
 
+- 用户要求PROXY中转来源不受必填白名单限制。省略/空trusted_cidrs在现有serde结构均为空Vec；配置必填条件已移除，TCP optional、TCP required和UDP三个入口共用source_allowed，空列表直接允许、非空保留原IPv4/IPv6规范化匹配。独立用户认证/计费未改动。
+
 - 本地面板节点接口 `/mod_mu`，query `key` 认证；HTTP 200 不代表 `ret=1`。
 - Trojan `sort=14`，`sha224uuid` 从原始 UUID 派生。原始 UUID 空值时订阅与节点接口不一致，必须拒绝，不猜密码。
 - 用户 IP 个数限制字段 `node_connector`；`node_speedlimit` 单位 Mbps。限速合并为本项目明确规范：每用户、每节点上下行共享总限速。
