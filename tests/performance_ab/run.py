@@ -245,7 +245,10 @@ def workload(directory, binaries, socks, target, pids, duration):
     return result
 
 
-def run_case(root, binaries, case, implementation, label, duration, target, target_pid):
+def run_case(root, binaries, case, implementation, label, duration, target, target_pid,
+             *, vmess_cipher="aes-128-gcm", vmess_padding=False):
+    if vmess_cipher not in ("aes-128-gcm", "chacha20-poly1305") or not isinstance(vmess_padding, bool):
+        raise ValueError("invalid_vmess_fixture_options")
     directory = root / label
     directory.mkdir()
     number = port()
@@ -280,8 +283,8 @@ def run_case(root, binaries, case, implementation, label, duration, target, targ
             wait_port(server, number)
             proxy = {"name": "test", "type": case, "server": "127.0.0.1", "port": number, "udp": True}
             if case == "vmess":
-                proxy.update(uuid=UUID, alterId=0, cipher="aes-128-gcm", network="tcp")
-                proxy.update({"packet-encoding": "", "global-padding": False, "authenticated-length": False})
+                proxy.update(uuid=UUID, alterId=0, cipher=vmess_cipher, network="tcp")
+                proxy.update({"packet-encoding": "", "global-padding": vmess_padding, "authenticated-length": False})
             else:
                 proxy.update(cipher="chacha20-ietf", password="local-carrier-fixture", protocol="auth_aes128_sha1", obfs="tls1.2_ticket_auth")
                 proxy["protocol-param"] = "7:local-user-fixture"
@@ -295,6 +298,8 @@ def run_case(root, binaries, case, implementation, label, duration, target, targ
                               {"server": server.pid, "mihomo": client.pid, "target": target_pid}, duration)
             result.update(protocol=case, implementation=implementation, label=label,
                           server_pid=server.pid, server_config_sha256=hashlib.sha256(conf.read_bytes()).hexdigest())
+            if case == "vmess":
+                result.update(vmess_cipher=vmess_cipher, vmess_padding=vmess_padding)
             dump(directory / "result.json", result)
             return result
     finally:

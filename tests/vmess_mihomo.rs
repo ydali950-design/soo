@@ -75,7 +75,7 @@ async fn run(cipher: &str, padding: bool) {
                     let Host::Ip(ip)=session.destination.host else{panic!("test destination must be literal")};assert!(ip.is_loopback());
                     let destination=SocketAddr::new(ip,session.destination.port);
                     match session.channel{
-                        Channel::Tcp(mut stream)=>{let mut remote=TcpStream::connect(destination).await.unwrap();let _=tokio::io::copy_bidirectional(&mut stream,&mut remote).await;},
+                        Channel::Tcp(mut stream)=>{let mut remote=TcpStream::connect(destination).await.unwrap();let _=tokio::io::copy_bidirectional_with_sizes(&mut stream,&mut remote,16_200,16_200).await;},
                         Channel::Udp{mut reader,mut writer}=>{let socket=UdpSocket::bind("127.0.0.1:0").await.unwrap();socket.connect(destination).await.unwrap();let mut response=vec![0;65535];loop{tokio::select!{
                             packet=reader.read_packet()=>match packet{Ok(Some(packet))=>{socket.send(&packet).await.unwrap();},Ok(None)|Err(_)=>break},
                             read=socket.recv(&mut response)=>{let size=read.unwrap();writer.write_packet(&response[..size]).await.unwrap();},
