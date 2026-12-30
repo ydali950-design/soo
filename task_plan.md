@@ -16,7 +16,26 @@
 - [x] CI、部署说明、发布构建并同步 GitHub。
 
 ## Next Step
-Linux同机A/B已完成并独立复算：12组、24阶段全部有效，报告见docs/PERFORMANCE_AB_ACCEPTANCE.md。soo内存更低、吞吐更低、每GiB CPU更高；具体热点尚未profiling，本轮不修改产品代码。
+Linux三阶段产物已通过CI并完成隔离部署校验。继续预读筛查/内存、发送缓冲对比、限速修复和最终三轮soga对比；每段串行且前unit成功退出，仍仅交付Linux。
+
+## 新增：Rust实现核验与性能优化方案
+- [x] 核对Cargo、产品入口、协议来源、Redis脚本和测试工具，独立只读复核语言及外置核心边界。
+- [x] 输出按已测差距排序的方案、计量与授权约束、分阶段验收标准；独立只读复核通过。用户已推进至实际排查及优化阶段。
+- 首次搜索包含不存在的build.rs及PowerShell未展开的NOTICE通配符，已改为rg --files获取真实路径；没有据此推断文件内容。
+
+## 新增：实际瓶颈定位与优化验收
+- profiling_build：独立worktree `C:/Users/barne/.codex/worktrees/parallel/soo/20261231-003753/profiling_build`，分支`codex/20261231-003753/profiling_build`，基线203d83a；仅新增手动诊断构建workflow，不改Cargo/产品源码/计划，检查YAML及action固定版本后提交。主任务负责现场、测试工具、集成与调度，所有实施依赖热点证据。
+- [x] 核验采样工具和现场，独立隔离进程获取调用栈、调度/锁/复制证据，确认瓶颈。
+- 诊断构建35a8f5d的CI #52794405401完成，src/Cargo与203d83a基线一致；仅附带符号和帧指针，不用作正式性能结果。perf及依赖仅下载解包到隔离目录；控制协议ACK与stop已实测。
+- 3秒VMess预采样四份报告成功且无丢样；下载Mihomo读调用/GiB约2倍、切换/GiB约3.7倍，上传目标读调用/GiB约2.7倍。不能将/proc读尝试均值等同成功socket读取长度；正在完成20秒CPU与3秒sys_exit采样。
+- 两名独立只读审查确认：VMess/SSR上传每次交付单帧；16KiB下行满读分别拆成8192×2及8100×2+184；每次write后flush计量不能删除。后续按独立因素对比合法帧粒度、有限预读和立即就绪读取合并；不改变密码、认证及计量边界。
+- 20秒CPU/3秒IO采样完成。VMess下行99.7%的soo sendto为8210字节；SSR下行66.5%为8114、33.3%为198。SSR soga上传IO丢124206样本，已排除并准备扩大采样环形缓冲重采。CPU采样器在部分soga阶段占CPU显著，不使用采样吞吐宣称速度差距。
+- relay_granularity：基线35a8f5d，分支codex/20261231-010334/relay_granularity；worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-010334/relay_granularity；仅src/server.rs、src/server_tests.rs；首提交pump缓冲16200；cargo fmt及cargo test --locked --lib server::tests。后续上传合并需主任务另行放行。
+- vmess_granularity：同基线，分支codex/20261231-010334/vmess_granularity；worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-010334/vmess_granularity；仅src/vmess/stream.rs、src/vmess/tests.rs；TCP_CHUNK16200和合法大帧/背压/半关闭回归；cargo fmt、cargo test --locked --lib vmess::及--test vmess_codec。两分支不共享写入，均已附加聊天，主任务串行集成并验证。
+- 两首提交c4cc6b2/543be70已集成为e920aa7/700a3dc，主仓4项server及19项VMess回归通过；文档同步53b4368已推送Linux CI #52799664739。后续实验暂存独立提交：relay_granularity仅src/server.rs/src/server_tests.rs实现最多4次立即就绪上传合并；vmess_granularity新的范围仅src/vmess/mod.rs/src/ssr/tls.rs及src/vmess/tests.rs/tests/ssr_codec.rs实现16KiB有限预读。与阶段1收益分开测，不并行写共享文件。
+- [ ] 依据证据实施聚焦改动，计量、授权、限速及协议回归；独立审计。
+- [ ] 相同条件旧soo/新soo/soga交替复测，逐指标核验是否优于soga；未达标明确记录并继续定位。
+- [ ] 清理隔离环境，核验原服务，归档证据、提交及交付。
 
 ## 新增：Linux同机性能A/B
 - [x] 核验现场与已有脚本，固定协议/加密/限速/客户端/目标，独立审查计时与公平性。
@@ -166,3 +185,9 @@ Linux同机A/B已完成并独立复算：12组、24阶段全部有效，报告�
 ## 已解决的验证错误
 - reqwest no-provider 配置缺少进程 TLS provider：已在 PanelClient 创建客户端前安装库默认 provider，13 项面板测试重跑通过。
 - Python 默认 GBK 读取中文计划失败：统一显式 UTF-8，未覆盖原文件。
+
+- 实际热点确认：下行帧粒度与SSR小尾帧、上传分离短读及交付粒度；没有证据支持先动计费锁。完成独立代码审计及本地回归；继续等待Linux release分因素短试及最终三轮正式验收。
+- 源码集成：e920aa7+700a3dc尺寸对齐；19dd8e6立即就绪合并；8f045c9认证后预读；1c049c2更新预读与帧验证措辞。仅Linux发布。
+- 后续额外分配/复制实验由profiling_build负责，仅src/vmess/stream.rs；先读精确AWS-LC API和方案，已授权聚焦实现，主任务保留最终审计/集成/Linux测量。公共计量、限速、密码算法和协议边界均不改。属于同一优化目标，不构建Windows发布包。
+
+- 限速混合请求正反顺序均确认VMess首回显+约10ms。主任务fe06c8d限定不限速路径合并，97f4ea5增加真实降级共享租约回归；显式6.3 Ultra复审通过。本机212默认测试及新增共享测试、fmt、Clippy通过；Linux CI52810773271排队，未认为实测回归已闭合。

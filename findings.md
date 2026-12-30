@@ -1,5 +1,8 @@
 # 核验事实
 
+- Rust实现边界：src/main.rs→daemon/server均为本进程Rust运行，server直接调用vmess/ssr模块，deploy/soo.service只启动soo。VMess来源为V2Fly/shoes、SSR来源为ssrlive并做Rust异步适配，不能称soga源码全量重写。Cargo含AWS-LC和bundled SQLite，Redis协调含Lua，Go/Python仅压测工具，因此不声称所有依赖100%纯Rust。
+- 优化方案核验：release已经thin LTO/codegen-units=1；VMess发送有两段Vec复制，SSR有逐层缓冲复制；共享write_counted每成功flush后记账并touch，Meter是Mutex<BTreeMap>，wait_rate零本地限速仍创建等待结构。仅为源码事实，尚未profile。建议先VMess下载，再共享路径及SSR；flush计量边界、授权/限速/撤权/Redis故障语义必须保留。
+
 - 三轮Linux A/B完成：12个同轮同方向配对全部为soo RSS更低、吞吐更低、CPU秒/GiB更高。VMess上传/下载吞吐中位数soo1801.50/1573.83、soga2162.98/2453.84Mbps；SSR为soo693.89/1090.11、soga795.04/1424.58Mbps。单核同机回环8worker加独立延迟探测，四测试进程CPU合计94.24%–98.41%，不能当作服务独占CPU或公网极限。
 - 负载新连接首回显p95：VMess上传soo55.71/soga149.04ms，下载157.85/158.82；SSR上传73.42/265.86，下载250.89/217.33。空载约1ms；不能笼统称soo所有方向延迟更低。32,388块、1,200空载及2,099负载探测均0失败，只支持本短期样本。
 - 服务端RSS名义250ms采样，最长实际间隔417ms，峰值仅为采样峰值；CPU百分比必须与CPU秒/GiB一起看。U先于D、60秒上报周期固定，mock每组soga1次/soo2次流量POST（含停止前处理），未记录触发时间，不能将方向差全部归于协议。独立审计核验原4服务/6文件身份不变、正式unit退出、四组合回环监听点检及归档236文件一致。
@@ -73,3 +76,5 @@
 - `forbidden_bit_torrent` 文档默认 false，但官方 3.2.0 发行包模板显式为 true；必须区分缺省值、模板配置和现场配置。
 - `ssr_cid_limit` 文档默认 true，仅 SSR 协议单端口适用；启用按设备数限制、关闭按 IP 数限制。`submit_alive_ip_min_traffic` 单位 KB、按一个上报周期统计，默认 0。
 - 当前受限文档重新访问返回403（含已授权凭据请求），暂使用此前授权快照与官方3.2.0发行包进行交叉核验，不声称已在线刷新该手册。
+
+- 1Mbps桶保留100ms信用，容量1MiB四组8.2924–8.2939秒满足含头/ACK理论8.391424秒减100ms。VMess组合首回显前后100样本完全分离，p50约+10ms；纯P32及其他账号低频并行探测不出现同等退步。Mihomo精确依赖sing-vmess写块15000B，合并至16200B使12500B首块后的等待由2500B增长到3700B，且上下行共用等待期间持有的锁；将限制批量合并适用范围，不更改限速语义。

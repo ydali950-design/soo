@@ -1,5 +1,14 @@
 # 进度
 
+- 本轮16期CPU/IO完成，SSR一项IO丢样已扩大perf环形缓冲重采，4阶段零丢样；独立复算确认VMess下行8KiB写出、SSR下行198B小尾、头体分读及端到端调度放大。首次丢样及perf开销不对称已如实排除性能比较。细节见docs/PERFORMANCE_PROFILING.md。
+- 第一实验已集成e920aa7/700a3dc，53b4368同步协议说明：pump和VMess TCP载荷上限16200，原flush后计量/限速不动。4项server库回归、19项VMess库回归通过；独立分支另2项codec通过。Linux CI #52799664739正在验证和构建，未声称吞吐已提升。
+- 用户重申不要Windows版本；仅Linux交付、release和性能验收。独立worktree继续源码级测试，不生成Windows发布包。
+
+- 用户随后授权实际定位并优化，目标全面优于soga；已重新连接测试机、确认原4服务/6文件身份与上轮一致，在独立目录准备perf/strace（APT仅下载解包，未安装或改sysctl）。诊断构建workflow子任务已集成2ba805a/35a8f5d，GitHub实际修正job.env不支持runner上下文后run52794405401成功，带符号及frame-pointer的Linux产物SHA3ffa91e120ed68d62a47b8b8dd49c401e73977e03080d436bbffd308e081ff46。
+- perf现场探针确认ACK为61636b0a00（5字节），主动SIGINT退出−2；改为完整读取ACK及stop控制后退出0。cpu-pilot2两实现VMess双向完整采样成功；初次report因缺addr2line触发−13，补齐隔离binutils后重解码，不把该失败当性能结论。正在记录四进程调用栈和IO/线程计数；正式A/B保持无探针产物。
+
+- 本轮按用户请求核对Rust实现和输出优化方案：读取Cargo/入口/协议来源/实际热路径及既有回归，安排独立只读复核。方案写入docs/PERFORMANCE_OPTIMIZATION_PLAN.md；不修改产品源码，不连接远程，不运行新压测。首次文件搜索错误已按真实文件清单纠正，未猜测不存在文件内容。
+
 - Linux A/B正式完成：VMess、SSR各三轮AB/BA/AB，共12组24阶段，32,388个4MiB块与3,299次新连接首回显均0失败。三轮中位吞吐soo相对soga依次为VMess上传−16.71%、下载−35.86%，SSR上传−12.72%、下载−23.48%；平均RSS约8–10MiB对65–69MiB，但每GiB CPU时间更高。
 - 6.3 Astra Ultra独立复算24阶段、8汇总行、2,887条资源行及96组进程RSS一致，无阻断。正式及pilot2成功退出；首个mock缺少规则接口的pilot失败不混入结果。原4服务身份和6个文件哈希不变，归档SHA256校验后清理远端临时程序、配置及账本，保留归档和核验记录。报告docs/PERFORMANCE_AB_ACCEPTANCE.md及docs/performance-ab两份CSV，夹具tests/performance_ab；无产品源码改动。
 
@@ -138,3 +147,28 @@
 - 隔离Redis已通过pidfd定向停止，回环监听关闭；两个原soga的PID、启动时间和active状态与测试前一致。两实施worktree均干净且git cherry确认全部提交已集成，日志已复制到主仓忽略目录。
 - 两平台交付归档已生成在相邻soo-artifacts目录，包含README、示例、部署说明、许可证和MANIFEST；Windows版本/协议示例实际检查通过。Linux新产物已暂存到测试机独立子目录，二进制/压缩包哈希、版本及VMess/SSR配置检查通过；原服务/配置/程序和备份均未变。
 - 两实施worktree核对干净和提交全部集成后已非强制清理，分支保留。最终交付产品源码和Cargo依赖与成功CI提交c573e93一致，仅补充Markdown验收与迁移记录；测试机正式切换等待可信中转配置、原BT禁止能力处理及迁移表中的差异确认。
+
+## 2026-12-31 性能优化分阶段验证
+- 用户再次明确只要Linux，正常CI仅Linux；本机只执行源码回归，未构建Windows发布包。
+- 采样已完成，CPU与系统调用证据和丢样排除见docs/PERFORMANCE_PROFILING.md。三项聚焦改动已按独立提交集成：16200字节尺寸对齐、最多4次立即就绪上传合并、认证后16KiB TCP预读。
+- 第一项Linux release源53b4368，CI52799664739全通过；隔离六组15秒短测零失败，VMess下载1452→1888Mbps、SSR下载1081→1208Mbps，仍低于同轮soga2303/1421。单轮不作为正式验收，完整数据保留于.local/performance-ab/trial_status.result.json与远端独立目录。
+- 第二项源7960c55，CI52801318391进行中。第三项8f045c9+SOURCES说明1c049c2已本地集成，83项库测试、13项SSR、2项VMess codec与fmt通过；等待第二项产物后推送，避免取消在途构建。
+- 额外副验收并行实现：relay_granularity worktree仅新增paced.go；vmess_granularity worktree仅新增auxiliary.py。根任务独占run.py、远端、集成、计划与文档；6.3 Astra Ultra只读审查。副表固定吞吐、限速小请求及预读内存分别记录，不与原满载主表混算。
+
+- 阶段2相邻before→after→before复核完成，新增存活其他进程CPU边界记录。SSR上传715.58Mbps对两侧627.62/611.96，CPU秒/GiB4.338对5.215/5.329，支持保留进入正式测试；VMess下载首回显p95仍需同速复核。固定400Mbps工具Linux direct1s逐向192块/48MiB、六ACK自然退出、零错、等速合格；阶段2 VMess同速锚定正在执行。
+- CI52803582284，截至17:46UTC排队12分39秒，无runner/steps/error/deployment approval；同仓库没有其他in_progress，不推断外部原因。已启动本地只读watch_prefetch.py，成功后自动下载精确1c049c2 Linux产物；不取消重跑、不安装编译环境。
+- 额外VMess发送缓冲实验：profiling_build沿用vmess_granularity worktree，仅src/vmess/stream.rs。源码证据为encode中payload.to_vec+append_tag后复制到out，queue覆盖已clear的pending。使用已核对aws-lc-rs1.20.0 seal_in_place_separate_tag同算法API原位加密到复用pending，单独提交、独立向量/背压/失败闭锁回归与6.3审计，Linux复测后决定保留；不宣称这是已确认主瓶颈。
+- 已通过模型枚举确认gpt-6.3-astra支持ultra，显式spawn astra63_performance_audit（fork none、model gpt-6.3-astra、reasoning_effort ultra）；其只读复核了代码、40行短测CSV/JSON及固定速率工具，未发现阶段4新增代码阻断，要求准确标注SSR外层握手/普通用户认证边界和共有pump覆盖Trojan。
+- 阶段4子提交1e7fa4c已单独集成为cd93bf210fb56f3289a9cba2d42acbcf1153bc70，root相关25项源码测试与fmt通过。为保留排队的stage3，创建仅构建分支codex/perf-frame-buffer-linux并workflow_dispatch正常Linux CI #52807970592；原stage3 CI #52803582284未取消。
+- 第4阶段共用VMess UDP编码器，relay_granularity worktree仅新增udp_check.py（固定四种cipher/padding组合、1/1200/8192B），无既有文件共享写入；主任务负责远端与最后实际互通。
+
+- 限速四组完成且原服务/文件身份不变、临时进程0。VMess组合P32+U16KiB首回显p95 22.100→32.101ms，完整上传ACK未相应变慢，交独立双审计定位。UDP四配置功能工具ad78629/4ae2899已集成为4d2fecb/1362162，AST语法通过，待真实Linux运行。
+
+- VMess限速反序复测完成：合并版32.00968ms、原版22.32244ms，unit success，target_errors空。fe06c8d修复仅限无限速合并；2项新期望先实测失败，随后14项server通过；首次fmt有两处排版差异已按cargo fmt修正。全量212默认测试通过、34项原定忽略，追加97f4ea5共享租约测试通过；fmt、all-target Clippy通过。两提交均6.3 Ultra只读终审无阻断。
+- 新修复已推送codex/perf-rate-boundary-linux，Linux CI52810773271与旧两阶段任务均未分配执行器。没有构建Windows发布版本；未替换远端原服务。
+
+- GitHub三项LinuxCI已分配执行器并进入测试/Redis验收，排队阻塞解除。阶段2的独立VMess UDP夹具实跑四配置12包全部通过，结束unit成功且cleanup_errors为空；不替代最终帧缓冲版互通。创建构建监视脚本与启动被错误并发，导致首次watch_rate_fix.py未生成即启动失败；已改为生成完成后顺序启动，未影响CI或源码。
+
+- 三次Linux CI均success且精确artifact下载完成，隔离上传解压核对ELF/大小/SHA/--version通过：预读c7c78653、缓冲058ceea4、最终cbfd37ee。开始预读相邻两轮筛查；其后独立阶段总时长约41分钟，不合并使用1800秒上限，阶段间必须前unit成功退出且根目录无测试残留进程。工具README提交2b7c6eb已集成为cb62c4e。
+
+- 最新Linux CI日志核验默认211项通过、真实Redis另18+6项通过。Linux默认数与本机213不同（平台条件用例），不混写。首次gh日志按本机GBK解码失败，改以原始UTF-8字节保存并核对；阶段结果collector首次模板替换NAME误撞FILENAME，被AST拒绝未生成，现用明确Template占位符验证八份成功。均未影响产品或远端测试。
