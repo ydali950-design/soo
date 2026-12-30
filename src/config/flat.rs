@@ -377,7 +377,13 @@ impl RedisKeys {
                     return Err(f.error(self.addr, "expected_host_port"));
                 }
                 url.set_path(&format!("/{db}"));
-                url.set_password(f.get(self.password).filter(|value| !value.is_empty()))
+                // Url preserves existing percent escapes, while Redis decodes
+                // them. Inline passwords are literal, so escape percent first.
+                let password = f
+                    .get(self.password)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| value.replace('%', "%25"));
+                url.set_password(password.as_deref())
                     .map_err(|_| f.error(self.password, "invalid_password"))?;
                 Ok(url.into())
             })
@@ -751,6 +757,26 @@ mod tests {
             .unwrap();
         assert_eq!(info.redis_settings().password(), Some("demo@:/?#%=value"));
         assert_eq!(info.redis_settings().db(), 3);
+    }
+
+    #[test]
+    fn redis_inline_percent_sequences_remain_literal_credentials() {
+        for password in ["%2F%25%FF", "%2f", "%00", "%", "a%2Fb", "/"] {
+            let parsed = config(&format!("redis_enable=true\nredis_addr=127.0.0.1:6379\nredis_password={password}\nsoo_redis_namespace=flat-test\n")).distributed.unwrap();
+            let info =
+                redis::IntoConnectionInfo::into_connection_info(parsed.url.as_deref().unwrap())
+                    .unwrap();
+            assert_eq!(info.redis_settings().password(), Some(password));
+        }
+    }
+
+    #[test]
+    fn redis_services_compare_literal_passwords() {
+        rejected(
+            "redis_ip_limit_enable=true\nredis_ip_limit_addr=127.0.0.1:6379\nredis_ip_limit_password=%2F\nredis_speed_limit_enable=true\nredis_speed_limit_addr=127.0.0.1:6379\nredis_speed_limit_password=/\nsoo_redis_namespace=flat-test\n",
+            "redis_speed_limit_addr",
+            "different_redis_services_unsupported",
+        );
     }
 
     #[test]
