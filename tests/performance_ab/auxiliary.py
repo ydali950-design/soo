@@ -61,6 +61,7 @@ def payload(identity, sequence, size):
 
 class Target(socketserver.ThreadingTCPServer):
     allow_reuse_address = False
+    request_queue_size = 64
     daemon_threads = False
     block_on_close = True
 
@@ -200,6 +201,20 @@ def alive(pool, sessions):
     return list(pool.map(lambda session: session.exchange(), sessions))
 
 
+def target_count(target, expected):
+    deadline = time.monotonic() + IO_TIMEOUT
+    while True:
+        with target.lock:
+            actual, errors = len(target.sockets), len(target.errors)
+        if errors:
+            raise RuntimeError("target_validation_failed")
+        if actual == expected:
+            return {"expected": expected, "actual": actual, "checked_monotonic": time.monotonic()}
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"target_live_count:{actual}:expected:{expected}")
+        time.sleep(0.01)
+
+
 def sample_stage(base, pids, seconds, interval):
     start = time.monotonic()
     rows, slot = [], 0
@@ -216,7 +231,7 @@ def sample_stage(base, pids, seconds, interval):
     return rows
 
 
-def memory_workload(base, directory, socks, target, pids, *, counts=(0, 64, 256, 0),
+def memory_workload(base, directory, socks, target, pids, *, target_state, counts=(0, 64, 256, 0),
                     stage_seconds=5.0, sample_seconds=0.25):
     sessions, stages, operations = [], [], []
     lock = threading.Lock()
@@ -238,10 +253,13 @@ def memory_workload(base, directory, socks, target, pids, *, counts=(0, 64, 256,
                 operations.extend(alive(pool, sessions))
                 operations.extend(pool.map(connect, range(min(16, count - len(sessions)))))
             before = alive(pool, sessions)
+            target_before = target_count(target_state, count)
             rows = sample_stage(base, pids, stage_seconds, sample_seconds)
             after = alive(pool, sessions)
+            target_after = target_count(target_state, count)
             base.dump(directory / f"memory-stage-{index}-samples.json", rows)
             stage = {"sessions": count, "live_before": before, "live_after": after,
+                     "target_before": target_before, "target_after": target_after,
                      "window_seconds": stage_seconds, "sample_interval_seconds": sample_seconds,
                      "sample_count": len(rows), "rss_median_kib": {
                          name: statistics.median(row["processes"][name]["rss_kib"] for row in rows)
@@ -357,7 +375,8 @@ def main():
 
                     def workload(directory, _binaries, socks, _target, pids, _duration):
                         host, port = socks.rsplit(":", 1)
-                        return memory_workload(base, directory, (host, int(port)), target.server_address, pids)
+                        return memory_workload(base, directory, (host, int(port)), target.server_address, pids,
+                                               target_state=target)
 
                     base.workload = workload
                     result = base.run_case(output, binaries, protocol, "soo", label, 0,
@@ -368,7 +387,6 @@ def main():
                     base.dump(output / label / "result.json", result)
                     results.append(result)
                     base.dump(output / "results.json", results)
-        base.dump(output / "status.json", {"state": "complete", "completed": len(results)})
     except BaseException as error:
         base.dump(output / "status.json", {"state": "failed", "completed": len(results),
                                            "error": type(error).__name__ + ":" + str(error)})
@@ -384,6 +402,8 @@ def main():
         if target is not None:
             try:
                 target.close()
+                if target.errors:
+                    cleanup_errors.append("target_validation_failed")
             except Exception as error:
                 cleanup_errors.append(type(error).__name__)
             finally:
@@ -391,6 +411,7 @@ def main():
         if cleanup_errors:
             base.dump(output / "status.json", {"state": "cleanup_failed", "errors": cleanup_errors})
             raise RuntimeError("cleanup_failed:" + ",".join(cleanup_errors))
+    base.dump(output / "status.json", {"state": "complete", "completed": len(results)})
 
 
 def self_test():
@@ -408,7 +429,7 @@ def self_test():
             dump=lambda *_: None,
             process=lambda _: {"start_ticks": 1, "rss_kib": 1024, "cpu_seconds": 0})
         result = memory_workload(fake, pathlib.Path("unused"), target.server_address,
-                                 target.server_address, {"server": 1}, counts=(0, 2, 4, 0),
+                                 target.server_address, {"server": 1}, target_state=target, counts=(0, 2, 4, 0),
                                  stage_seconds=0.06, sample_seconds=0.02)
         assert [stage["sessions"] for stage in result["stages"]] == [0, 2, 4, 0]
         assert all(stage["sample_count"] == 3 for stage in result["stages"])
