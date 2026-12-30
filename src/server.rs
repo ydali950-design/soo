@@ -664,8 +664,15 @@ async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     // This also fits VMess's 16384-byte wire body with its 16-byte tag and
     // at most 63 padding bytes. write_counted still confirms each flush.
     let mut buf = vec![0; 16_200];
+    // Both directions share rate queues. Larger combined reads can delay a
+    // small reply behind the upload's next reservation, so retain the original
+    // read boundaries whenever local or shared rate limiting may apply.
+    let coalesce_upload = upload
+        && lease.user.limiter.is_unlimited()
+        && lease.node_limiter.is_unlimited()
+        && !(lease.distributed.is_some() && lease.distributed_speed_limit);
     loop {
-        let (n, end) = if upload {
+        let (n, end) = if coalesce_upload {
             read_upload_batch(r, &mut buf).await
         } else {
             (r.read(&mut buf).await?, None)

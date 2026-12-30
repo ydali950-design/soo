@@ -432,7 +432,7 @@ async fn upload_batch_flush_failure_bills_only_successful_prefix() {
 }
 
 #[tokio::test]
-async fn upload_coalescing_preserves_user_and_node_limit_chunks() {
+async fn limited_upload_preserves_user_and_node_read_boundaries() {
     for (user_speed, node_speed) in [(0.1, 0.0), (0.0, 0.1)] {
         let mut reader = ScriptedReader::new(
             (0..4)
@@ -453,9 +453,45 @@ async fn upload_coalescing_preserves_user_and_node_limit_chunks() {
         .unwrap();
         assert_eq!(
             writer.writes.iter().map(Vec::len).collect::<Vec<_>>(),
-            [1250, 1250, 1250, 250]
+            [1000; 4]
         );
         assert_eq!(meter.take(&[]).iter().map(|v| v.u).sum::<u64>(), 4000);
+    }
+}
+
+#[tokio::test]
+async fn limited_upload_does_not_extend_the_first_frame_rate_wait() {
+    for (user_speed, node_speed, sizes) in [
+        (0.0, 0.0, vec![16_200, 226]),
+        (1.0, 0.0, vec![12_500, 2500, 1426]),
+        (0.0, 1.0, vec![12_500, 2500, 1426]),
+        (1000.0, 0.0, vec![15_000, 1426]),
+        (0.0, 1000.0, vec![15_000, 1426]),
+    ] {
+        let first = vec![1; 15_000];
+        let second = vec![2; 1426];
+        let expected = [first.clone(), second.clone()].concat();
+        let mut reader =
+            ScriptedReader::new([ReadStep::Data(first), ReadStep::Data(second), ReadStep::Eof]);
+        let mut writer = RecordingWriter::default();
+        let meter = Meter::default();
+        pump(
+            &mut reader,
+            &mut writer,
+            true,
+            &relay_lease(user_speed, node_speed),
+            &meter,
+            &Activity::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            writer.writes.iter().map(Vec::len).collect::<Vec<_>>(),
+            sizes
+        );
+        assert_eq!(writer.writes.concat(), expected);
+        assert_eq!(writer.shutdowns, 1);
+        assert_eq!(meter.take(&[]).iter().map(|v| v.u).sum::<u64>(), 16_426);
     }
 }
 

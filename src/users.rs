@@ -41,6 +41,9 @@ impl Limiter {
         self.wait_one(n).await;
         other.wait_one(n).await;
     }
+    pub(crate) fn is_unlimited(&self) -> bool {
+        self.rate == 0.0
+    }
     pub fn chunk_size(&self) -> usize {
         if self.rate == 0.0 {
             16 * 1024
