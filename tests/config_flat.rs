@@ -2,6 +2,141 @@ use soo::config::Config;
 use std::{path::Path, process::Command};
 
 const BASE: &str = "type=sspanel-uim\napi=webapi\nserver_type=v2ray\nnode_id=1\nwebapi_url=https://panel.example.invalid/\nsoo_listen_port=20111\nsoo_state_database=state/traffic.db\n";
+const AUTOMATIC: &str = "type=sspanel-uim\napi=webapi\nserver_type=v2ray\nnode_id=1\nwebapi_url=https://panel.example.invalid/\n";
+
+#[test]
+fn omitted_internal_settings_use_panel_port_and_stable_journal_identity() {
+    let first_directory = tempfile::tempdir().unwrap();
+    let second_directory = tempfile::tempdir().unwrap();
+    let first_path = first_directory.path().join("soo.conf");
+    let second_path = second_directory.path().join("renamed.conf");
+    std::fs::write(&first_path, AUTOMATIC).unwrap();
+    std::fs::write(&second_path, AUTOMATIC).unwrap();
+    let config = Config::load(&first_path).unwrap();
+    let moved = Config::load(&second_path).unwrap();
+    assert!(config.server.port_from_panel);
+    assert_eq!(config.server.listen, "[::]:0".parse().unwrap());
+    assert_eq!(config.state.database, moved.state.database);
+    assert_eq!(config.scope(), soo::daemon::scope(&config));
+    #[cfg(windows)]
+    let directory = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("soo");
+    #[cfg(not(windows))]
+    let directory = std::path::PathBuf::from("/var/lib/soo");
+    assert_eq!(
+        config.state.database,
+        directory.join(format!("traffic-{}.db", config.scope()))
+    );
+    for text in [
+        AUTOMATIC.replace("panel.example.invalid/", "panel.example.invalid"),
+        format!("{AUTOMATIC}webapi_key=synthetic-new-key\n"),
+        format!("{AUTOMATIC}soo_listen_port=30111\nlisten=127.0.0.1\n"),
+    ] {
+        std::fs::write(&second_path, text).unwrap();
+        let changed = Config::load(&second_path).unwrap();
+        assert_eq!(config.scope(), changed.scope());
+        assert_eq!(config.state.database, changed.state.database);
+    }
+    for text in [
+        AUTOMATIC.replace("node_id=1", "node_id=2"),
+        AUTOMATIC.replace("panel.example.invalid", "other.example.invalid"),
+    ] {
+        std::fs::write(&second_path, text).unwrap();
+        let changed = Config::load(&second_path).unwrap();
+        assert_ne!(config.scope(), changed.scope());
+        assert_ne!(config.state.database, changed.state.database);
+    }
+    assert_eq!(
+        std::fs::read_dir(first_directory.path()).unwrap().count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_dir(second_directory.path()).unwrap().count(),
+        1
+    );
+}
+
+#[test]
+fn explicit_internal_settings_stay_authoritative_and_must_be_valid() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("soo.conf");
+    std::fs::write(&path, BASE).unwrap();
+    let explicit = Config::load(&path).unwrap();
+    assert!(!explicit.server.port_from_panel);
+    assert_eq!(explicit.server.listen.port(), 20111);
+    assert_eq!(
+        explicit.state.database,
+        directory.path().join("state/traffic.db")
+    );
+    assert!(!directory.path().join("state").exists());
+    for replacement in [
+        "soo_listen_port=",
+        "soo_listen_port=0",
+        "soo_listen_port=65536",
+    ] {
+        std::fs::write(&path, BASE.replace("soo_listen_port=20111", replacement)).unwrap();
+        assert!(Config::load(&path).is_err());
+    }
+    std::fs::write(
+        &path,
+        BASE.replace("soo_state_database=state/traffic.db", "soo_state_database="),
+    )
+    .unwrap();
+    assert!(Config::load(&path).is_err());
+    let mut legacy: Config = toml::from_str(include_str!("../examples/config-vmess.toml")).unwrap();
+    assert!(!legacy.server.port_from_panel);
+    legacy.validate().unwrap();
+    legacy.server.port_from_panel = true;
+    assert!(legacy.validate().is_err());
+    legacy.server.listen.set_port(0);
+    legacy.validate().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn automatic_state_directory_is_required_but_check_does_not_create_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("soo.conf");
+    let state_directory = directory.path().join("app data");
+    std::fs::write(&path, AUTOMATIC).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_soo"))
+        .args(["check", "--config"])
+        .arg(&path)
+        .env("LOCALAPPDATA", &state_directory)
+        .env_remove("SOO_PANEL_KEY")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(!state_directory.exists());
+    for value in [None, Some(""), Some("relative/app-data")] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_soo"));
+        command.args(["check", "--config"]).arg(&path);
+        match value {
+            None => {
+                command.env_remove("LOCALAPPDATA");
+            }
+            Some(value) => {
+                command.env("LOCALAPPDATA", value);
+            }
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        let logs = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(logs.contains("automatic_state_directory_unavailable"));
+    }
+    std::fs::write(&path, BASE).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_soo"))
+        .args(["check", "--config"])
+        .arg(&path)
+        .env_remove("LOCALAPPDATA")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(!directory.path().join("state").exists());
+}
 
 #[test]
 fn cli_checks_flat_examples_and_preserves_toml() {

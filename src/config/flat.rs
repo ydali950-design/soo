@@ -229,7 +229,12 @@ pub(super) fn parse(text: &str) -> Result<Config, Error> {
         .value("listen", "::")
         .parse()
         .map_err(|_| f.error("listen", "expected_single_ip"))?;
-    let port = f.number("soo_listen_port", 0, 1, u16::MAX as u64)? as u16;
+    let port_from_panel = !f.has("soo_listen_port");
+    let port = if port_from_panel {
+        0
+    } else {
+        f.number("soo_listen_port", 0, 1, u16::MAX as u64)? as u16
+    };
     let certificate = PathBuf::from(f.value("cert_file", ""));
     let private_key = PathBuf::from(f.value("key_file", ""));
     if protocol == InboundProtocol::Trojan {
@@ -270,7 +275,7 @@ pub(super) fn parse(text: &str) -> Result<Config, Error> {
         mode: mode(f.boolean("udp_proxy_protocol", false)?),
         trusted_cidrs,
     };
-    let config = Config {
+    let mut config = Config {
         panel: PanelConfig {
             base_url: f.required("webapi_url")?.into(),
             key_env,
@@ -284,7 +289,7 @@ pub(super) fn parse(text: &str) -> Result<Config, Error> {
         },
         server: ServerConfig {
             listen: SocketAddr::new(listen, port),
-            port_from_panel: false,
+            port_from_panel,
             protocol,
             certificate,
             private_key,
@@ -300,7 +305,11 @@ pub(super) fn parse(text: &str) -> Result<Config, Error> {
             udp_proxy_protocol: Some(udp_proxy),
         },
         state: StateConfig {
-            database: f.required("soo_state_database")?.into(),
+            database: if f.has("soo_state_database") {
+                f.required("soo_state_database")?.into()
+            } else {
+                PathBuf::new()
+            },
         },
         routes: f
             .get("soo_routes")
@@ -308,8 +317,24 @@ pub(super) fn parse(text: &str) -> Result<Config, Error> {
             .map(PathBuf::from),
         distributed: redis(&f)?,
     };
+    if !f.has("soo_state_database") {
+        config.state.database = automatic_database(&config.scope())
+            .map_err(|reason| f.error("soo_state_database", reason))?;
+    }
     config.validate()?;
     Ok(config)
+}
+
+fn automatic_database(scope: &str) -> Result<PathBuf, &'static str> {
+    #[cfg(windows)]
+    let directory = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or("automatic_state_directory_unavailable")?
+        .join("soo");
+    #[cfg(not(windows))]
+    let directory = PathBuf::from("/var/lib/soo");
+    Ok(directory.join(format!("traffic-{scope}.db")))
 }
 
 struct RedisKeys {
@@ -664,12 +689,7 @@ mod tests {
 
     #[test]
     fn required_and_unsupported_configuration_is_explicit() {
-        for line in [
-            "node_id=7\n",
-            "webapi_url=https://panel.example.invalid/\n",
-            "soo_listen_port=23456\n",
-            "soo_state_database=state/traffic.db\n",
-        ] {
+        for line in ["node_id=7\n", "webapi_url=https://panel.example.invalid/\n"] {
             assert!(parse(&BASE.replace(line, "")).is_err());
         }
         assert!(parse(&BASE.replace("node_id=7", "node_id=7,8")).is_err());

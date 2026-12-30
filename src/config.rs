@@ -1,6 +1,7 @@
 use crate::{Error, model::InboundProtocol};
 use ipnet::IpNet;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::{
     net::SocketAddr,
@@ -151,6 +152,14 @@ fn yes() -> bool {
 }
 
 impl Config {
+    pub fn scope(&self) -> String {
+        hex::encode(Sha256::digest(format!(
+            "{}\n{}",
+            self.panel.base_url.trim_end_matches('/'),
+            self.panel.node_id
+        )))
+    }
+
     pub fn load(path: &Path) -> Result<Self, Error> {
         let raw = read_limited(path, 256 * 1024)?;
         let text = std::str::from_utf8(&raw).map_err(|_| Error::Config)?;
@@ -188,6 +197,7 @@ impl Config {
             || !(1..=120).contains(&p.report_secs)
             || p.stale_secs < p.sync_secs + 2 * p.request_timeout_secs + 1
             || p.stale_secs > 3600
+            || (s.port_from_panel && s.listen.port() != 0)
             || !(1..=65536).contains(&s.max_connections)
             || !(1..=60).contains(&s.handshake_timeout_secs)
             || !(1..=60).contains(&s.connect_timeout_secs)
