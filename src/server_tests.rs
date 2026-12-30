@@ -496,6 +496,53 @@ async fn limited_upload_does_not_extend_the_first_frame_rate_wait() {
 }
 
 #[tokio::test]
+async fn shared_rate_setting_preserves_read_boundaries_during_redis_fallback() {
+    // Retain our own unanswered listener so this test cannot contact a service.
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let coordinator = crate::distributed::Coordinator::new(
+        &format!("redis://{}/", socket.local_addr().unwrap()),
+        "upload_read_boundaries",
+        Duration::from_secs(3),
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    let mut lease = relay_lease(0.0, 0.0);
+    let shared = coordinator
+        .acquire(lease.user.policy.id, lease.source, 0, 0, 0.0)
+        .await
+        .unwrap();
+    assert!(shared.is_degraded());
+    lease.distributed = Some(shared);
+    for (enabled, sizes) in [(true, vec![15_000, 1426]), (false, vec![16_200, 226])] {
+        lease.distributed_speed_limit = enabled;
+        let mut reader = ScriptedReader::new([
+            ReadStep::Data(vec![1; 15_000]),
+            ReadStep::Data(vec![2; 1426]),
+            ReadStep::Eof,
+        ]);
+        let mut writer = RecordingWriter::default();
+        let meter = Meter::default();
+        pump(
+            &mut reader,
+            &mut writer,
+            true,
+            &lease,
+            &meter,
+            &Activity::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            writer.writes.iter().map(Vec::len).collect::<Vec<_>>(),
+            sizes
+        );
+        assert_eq!(writer.shutdowns, 1);
+        assert_eq!(meter.take(&[]).iter().map(|v| v.u).sum::<u64>(), 16_426);
+    }
+    lease.distributed.as_ref().unwrap().close().await.unwrap();
+}
+
+#[tokio::test]
 async fn continuously_ready_upload_cooperates_with_revocation() {
     let mut reader = ScriptedReader::new(
         (0..4096)
