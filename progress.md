@@ -1,5 +1,12 @@
 # 进度
 
+- VMess现场验收完成，最终soo活跃并启用，原VMess soga停止禁用但原程序/配置/备份保留，SSR进程及启用状态/hash不变。实际回滚后公网TCP与标准UDP通过，再切回soo复用同账本。最终3组直连/v1 UNKNOWN/v2 LOCAL均通过，每向TCP196608+UDP28176=224784字节；只读账本采到同批sending224784/224784且匹配面板ACK，无漏读，最终无pending/sending/quarantined。4轮panel_sync_ok、0自动重启；Redis现网不可用自动降级，代理仍可用。账户聚合用量有额外增量，最终扣费未独立验证；无公网IPv6。临时echo/采样进程经pidfd身份校验清理，临时客户端凭据/日志/缓存已定向清除。详见docs/VMESS_LIVE_ACCEPTANCE.md。
+
+- VMess切换准备已现场完成：非root服务身份check、systemd verify通过；精确单实例服务避免模板误作用SSR。原soga两实例保持原状态，受限凭据仅保存在忽略目录/服务器。6.3 Astra Ultra审计修正umask目录权限、恢复链被附属检查中断、切换互斥和执行进程寿命问题。
+- 公网独立Mihomo原soga基线：TCP每向65536字节与1200字节UDP通过；8192字节UDP两次均只收到4096字节有效载荷，SOCKS头和返回前缀一致，远端echo实际收发完整8192字节。面板账号总增量远超过本次测试量，不能用账户聚合u/d归因单节点精确扣费。测试机无公网IPv6，本轮公网验收限定IPv4。
+
+- 用户明确接受测试机暂时存在已列功能差异，并授权先切换一个VMess实例验收、保留soga回滚。沿用karpathy-guidelines、planning-with-files和既有grilling决策结果，不重复申请同一切换授权。主任务执行远程写入；6.3 Astra Ultra只读审计切换及回滚，另一路只读核对独立客户端验收工具。SSR不切换。
+
 - 测试机替换就绪复核：2026-12-30 10:53 UTC 通过既有 SSH 只读通道检查，两个原服务均 active/running，状态及配置、程序、原备份哈希匹配；最新 Linux 暂存二进制/归档哈希匹配，两份审阅配置再次 check 成功。未启停或替换服务。独立只读审计确认 BT 禁止、30 KB 在线 IP 上报门槛、SSR 设备计数未实现，旧 tunnel 字段语义未核实；systemd 权限、外网实际客户端和实际面板计费仍待切换验收。不能把基础代理隔离验收称为等价迁移完成。脱敏现场记录在忽略目录 .local/automatic-config-results/readiness-result.json。
 
 - 用户收窄交付范围：仅 Linux 程序包，Windows 暂不需要。CI 移除 Windows matrix 和专用依赖步骤，AGENTS.md、README.md、task_plan.md 同步。独立只读核对确认没有其他 Git 跟踪的 Windows 自动打包入口。

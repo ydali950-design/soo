@@ -1,5 +1,7 @@
 # 核验事实
 
+- 2026-12-30 VMess实机：用户已接受已列差异并完成单实例切换，SSR未动。soo在相同公网链路完整返回8192字节UDP，旧soga两次基线只返4096字节而远端echo收发完整。最终三组实传每向224784字节与节点账本sending批次及面板ACK精确匹配；账号聚合u/d含其他增量，不能归因最终净扣费。服务器无公网IPv6；Redis仍不可用，跨节点配额处于本机降级边界。新服务长期行为和SSR迁移不在本次通过结论内。
+
 - 2026-12-30 10:53 UTC 实时只读核验与当前源码一致：两个旧实例均启用 forbidden_bit_torrent=true、submit_alive_ip_min_traffic=30、tunnel_proxy_protocol=true；SSR 实例另启用 ssr_cid_limit=true。soo 平铺解析器拒绝未支持字段和 ssr_cid_limit=true；审阅配置 check 成功不代表上述行为已经兼容。原服务仍运行，未切换。现场路径和配置正文只留忽略目录，不写入仓库。
 
 - 新需求“跟soga配置一个格式”：已读取授权reference/soga-config.txt，整份配置是逐行key=value；入站精确字段proxy_protocol、udp_proxy_protocol、force_proxy_protocol均默认false，TCP与SS/SSR原生UDP独立开启，force仅作用于已开启方向。soo目前TCP与SSR UDP共用ProxyProtocolConfig，仅替换mode名称会改变原有语义。6.3 Astra Ultra只读复核确认这一点。完整配置格式与仅PROXY三键的范围尚待确认；旧tunnel_proxy_protocol语义仍未确认，不能映射为udp_proxy_protocol。
