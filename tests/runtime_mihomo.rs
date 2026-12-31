@@ -202,12 +202,13 @@ async fn independent_runtime_redis_recovery_preserves_live_tcp_and_billing() {
     let binary = std::env::var_os("SOO_TEST_MIHOMO").expect("SOO_TEST_MIHOMO is required");
     let url = std::env::var("SOO_TEST_REDIS_URL").expect("SOO_TEST_REDIS_URL is required");
     for case in [Case::VmessAes, Case::VmessChacha, Case::Ssr, Case::Trojan] {
+        let mut stage = "starting";
         let result = timeout(
             Duration::from_secs(120),
-            support_runtime::redis_recovery::run(case, Path::new(&binary), &url),
+            support_runtime::redis_recovery::run(case, Path::new(&binary), &url, &mut stage),
         )
         .await
-        .unwrap_or_else(|_| panic!("{} Redis recovery deadline", case.name()));
+        .unwrap_or_else(|_| panic!("{} Redis recovery deadline at {stage}", case.name()));
         println!("runtime_redis_recovery {result}");
     }
 }

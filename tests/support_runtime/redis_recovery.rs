@@ -22,34 +22,78 @@ struct Flow {
 
 impl Flow {
     async fn open(mixed: SocketAddr, target: &mut Target, tag: u8) -> Self {
-        let (mut client, _) = socks(mixed, 1, target.listener.local_addr().unwrap()).await;
+        let dest = target.listener.local_addr().unwrap();
+        let (mut client, _) = timeout(Duration::from_secs(15), socks(mixed, 1, dest))
+            .await
+            .unwrap_or_else(|_| panic!("SOCKS deadline for exchange {tag}"));
+        let mut backend = None;
         // Mihomo can defer the upstream handshake until it sees application data.
-        let sent = Self::send(&mut client, tag).await;
-        let (backend, _) = target.listener.accept().await.unwrap();
-        target.accepted += 1;
-        let mut flow = Self { client, backend };
-        flow.echo(&sent).await;
-        flow
+        let accept = async {
+            let (socket, _) = target.listener.accept().await.unwrap();
+            target.accepted += 1;
+            backend.insert(socket)
+        };
+        Self::echo(&mut client, accept, tag).await;
+        Self {
+            client,
+            backend: backend.unwrap(),
+        }
     }
 
-    async fn send(client: &mut TcpStream, tag: u8) -> Vec<u8> {
+    async fn echo<'a>(
+        client: &mut TcpStream,
+        backend: impl Future<Output = &'a mut TcpStream>,
+        tag: u8,
+    ) {
         let bytes: Vec<_> = (0..PAYLOAD).map(|i| (i % 251) as u8 + tag).collect();
-        client.write_all(&bytes).await.unwrap();
-        bytes
-    }
-
-    async fn echo(&mut self, sent: &[u8]) {
-        let mut received = vec![0; sent.len()];
-        self.backend.read_exact(&mut received).await.unwrap();
-        assert!(received == sent, "backend payload mismatch");
-        self.backend.write_all(&received).await.unwrap();
-        self.client.read_exact(&mut received).await.unwrap();
-        assert!(received == sent, "client payload mismatch");
+        let (mut rx, mut tx) = client.split();
+        let (mut uploaded, mut connected) = (false, false);
+        let (mut received, mut echoed, mut downloaded) = (0, 0, 0);
+        // One application write. Verify and echo each available prefix without
+        // waiting for a whole message before either side can make progress.
+        timeout(Duration::from_secs(30), async {
+            let send = async {
+                tx.write_all(&bytes).await.unwrap();
+                uploaded = true;
+            };
+            let relay = async {
+                let stream = backend.await;
+                connected = true;
+                let mut buf = vec![0; PAYLOAD];
+                while received < PAYLOAD {
+                    let n = stream.read(&mut buf[received..]).await.unwrap();
+                    assert_ne!(n, 0, "target EOF on exchange {tag} at {received}");
+                    received += n;
+                    assert!(
+                        buf[echoed..received] == bytes[echoed..received],
+                        "target payload mismatch on exchange {tag}"
+                    );
+                    stream.write_all(&buf[echoed..received]).await.unwrap();
+                    echoed = received;
+                }
+            };
+            let receive = async {
+                let mut reply = vec![0; PAYLOAD];
+                while downloaded < PAYLOAD {
+                    let n = rx.read(&mut reply[downloaded..]).await.unwrap();
+                    assert_ne!(n, 0, "client EOF on exchange {tag} at {downloaded}");
+                    downloaded += n;
+                }
+                assert!(reply == bytes, "client payload mismatch on exchange {tag}");
+            };
+            tokio::join!(send, relay, receive);
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "exchange {tag} deadline: upload_complete={uploaded} target_connected={connected} \
+                 target_received={received} target_echoed={echoed} client_received={downloaded}"
+            )
+        });
     }
 
     async fn exchange(&mut self, tag: u8) {
-        let sent = Self::send(&mut self.client, tag).await;
-        self.echo(&sent).await;
+        Self::echo(&mut self.client, std::future::ready(&mut self.backend), tag).await;
     }
 }
 
@@ -170,7 +214,17 @@ async fn wait_billed(fixture: &Fixture, process: &Process, expected: u64) {
         .await;
 }
 
-pub async fn run(case: Case, binary: &Path, url: &str) -> Value {
+pub async fn run(case: Case, binary: &Path, url: &str, stage: &mut &'static str) -> Value {
+    let started = Instant::now();
+    let mut enter = |name: &'static str| {
+        *stage = name;
+        eprintln!(
+            "redis_recovery_stage protocol={} elapsed_ms={} operation={name}",
+            case.name(),
+            started.elapsed().as_millis()
+        );
+    };
+    enter("connect_observer");
     let port = url
         .strip_prefix("redis://127.0.0.1:")
         .and_then(|s| s.strip_suffix('/'))
@@ -179,44 +233,64 @@ pub async fn run(case: Case, binary: &Path, url: &str) -> Value {
         port.is_some_and(|p| p != 0),
         "disposable loopback Redis required"
     );
+    let settings = redis::AsyncConnectionConfig::new()
+        .set_connection_timeout(Some(Duration::from_secs(10)))
+        .set_response_timeout(Some(Duration::from_secs(10)));
     let mut redis = redis::Client::open(url)
         .unwrap()
-        .get_multiplexed_async_connection()
+        .get_multiplexed_async_connection_with_config(&settings)
         .await
         .unwrap();
+    enter("start_transport");
     let transport = Transport::start(Some(url), Mode::Forward).await;
     let namespace = format!("runtime-recovery-{:032x}", rand::random::<u128>());
     let key = format!("soo:{{{namespace}:u:{USER_ID}}}");
+    enter("create_fixture");
     let mut fixture = Fixture::new_sustained(case, binary).await;
     fixture.enable_redis_in_namespace(transport.url.clone(), &namespace);
     let ttl = Duration::from_secs(fixture.config.distributed.as_ref().unwrap().lease_secs);
+    enter("start_daemon");
     let mut process = fixture.start().await;
+    enter("start_mihomo");
     let mut peer = fixture.peer().await;
     let events = process.events.clone();
     let daemon_pid = process.child.id().unwrap();
     let client_pid = peer.child.id().unwrap();
+    enter("bind_target");
     let mut target = Target {
         listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
         accepted: 0,
     };
+    enter("healthy_open_and_echo_1");
     let mut original = Flow::open(peer.address, &mut target, 1).await;
+    enter("observe_initial_lease");
     let initial = observe(&mut redis, &key, 1).await;
     assert!(transitions(&events).is_empty());
 
+    enter("hold_transport");
     transport.set_mode(Mode::Hold).await;
+    enter("wait_degraded");
     process.wait_event("distributed_degraded", 1).await;
     assert_eq!(transitions(&events), ["redis_unavailable"]);
+    enter("degraded_original_echo_2");
     original.exchange(2).await;
+    enter("degraded_open_and_echo_3");
     let mut added = Flow::open(peer.address, &mut target, 3).await;
+    enter("wait_degraded_billing");
     wait_billed(&fixture, &process, 3 * PAYLOAD as u64).await;
     let outage_totals = fixture.panel.totals();
     // Metadata expires one TTL after the latest lease deadline. Stale keys
     // must not satisfy the recovery assertion.
+    enter("wait_stale_lease_expiry");
     wait_empty(&mut redis, &key, ttl * 2 + Duration::from_secs(5)).await;
+    enter("resume_transport");
     transport.set_mode(Mode::Forward).await;
+    enter("wait_recovered");
     process.wait_event("distributed_recovered", 1).await;
+    enter("observe_restored_leases");
     let restored = observe(&mut redis, &key, 2).await;
     assert!(advanced(&initial, &restored));
+    enter("wait_both_renewals");
     let renewed = timeout(ttl, async {
         loop {
             let next = observe(&mut redis, &key, 2).await;
@@ -228,7 +302,9 @@ pub async fn run(case: Case, binary: &Path, url: &str) -> Value {
     })
     .await
     .expect("both restored sessions must renew");
+    enter("recovered_original_echo_4");
     original.exchange(4).await;
+    enter("recovered_added_echo_5");
     added.exchange(5).await;
     assert!(process.child.try_wait().unwrap().is_none());
     assert!(peer.child.try_wait().unwrap().is_none());
@@ -236,10 +312,14 @@ pub async fn run(case: Case, binary: &Path, url: &str) -> Value {
     assert_eq!(peer.child.id(), Some(client_pid));
 
     let expected = 5 * PAYLOAD as u64;
+    enter("wait_final_billing");
     wait_billed(&fixture, &process, expected).await;
     drop((original, added));
+    enter("wait_lease_release");
     wait_empty(&mut redis, &key, ttl).await;
+    enter("stop_mihomo");
     peer.stop().await;
+    enter("check_no_redial");
     assert_eq!(target.accepted, 2);
     assert!(
         timeout(Duration::from_millis(150), target.listener.accept())
@@ -247,6 +327,7 @@ pub async fn run(case: Case, binary: &Path, url: &str) -> Value {
             .is_err(),
         "unexpected upstream redial"
     );
+    enter("stop_daemon");
     process.stop().await;
     let events = transitions(&events);
     assert_eq!(events, ["redis_unavailable", "redis_available"]);
@@ -254,7 +335,9 @@ pub async fn run(case: Case, binary: &Path, url: &str) -> Value {
     let totals = fixture.panel.totals();
     assert_eq!(totals, (expected, expected));
     let reports = batches(&fixture.panel);
+    enter("restart_daemon");
     let restarted = fixture.start().await;
+    enter("stop_restarted_daemon");
     restarted.stop().await;
     fixture.assert_empty_journal();
     assert_eq!(
@@ -262,6 +345,7 @@ pub async fn run(case: Case, binary: &Path, url: &str) -> Value {
         reports,
         "traffic replayed on restart"
     );
+    enter("finish_transport");
     transport.finish().await;
     json!({
         "protocol": case.name(), "tcp": true, "daemon_pid": daemon_pid, "mihomo_pid": client_pid,
