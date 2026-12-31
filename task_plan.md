@@ -18,7 +18,17 @@
 - [x] CI、部署说明、发布构建并同步 GitHub。
 
 ## Next Step
-全部运行测试限定在现有Linux测试机。本机及GitHub只做静态检查、编译、打包。11dbab5已快进集成；225项功能执行通过，正式满载、402Mbps三轮、内存/限速及SSR直接读取三轮同速均完成。6.3 Astra Ultra复核后同意作为实验优化保留，明确内存和尾延迟代价；同速与吞吐两倍目标未达。SSR约302Mbps三轮补测已完成，上传/下载各2/3合格配对；上传成本中位−52.04%仍不能替代三对验收。最终17个测试单元均停止，无进程残留，原4服务/6文件一致。Linux实验包及证据包已生成，91个清单文件/66配置/17测试单元离线核验通过，五个干净且已集成worktree已清理并保留分支；不替换原两节点。剩余目标是最终源码的两条下载路径重新定位、VMess容量回收和SSR尾延迟改善；CPU减半与吞吐翻倍均未作为已完成事项。
+以11dbab5产品源码为本轮基线，重新取得四进程CPU、真实读写请求/返回长度、短写与调度证据，随后依据证据选择转发/写入单因素；保留flush成功后计量。全部运行测试仍只在现有Linux测试机。
+
+## 进行中：最终源码下载定位、容量回收及SSR尾延迟
+- [ ] 纯编译诊断构建、现场快照与11dbab5新采样，质量门禁排除丢样/解析不全。
+- [ ] VMess容量回收独立因素，0/64/256/0连接、大帧转小流量、持续大帧CPU与小包p95三轮对照。
+- [ ] 下载证据驱动改动与SSR上传CPU/尾延迟单因素对照，功能回归与6.3 Astra Ultra审计。
+- [ ] 最终证据、原节点保护核验、清理及交付；不提前宣称两倍性能。
+- 基准9f2257da2ec5974a02298b534e7a443c93d26910，src/Cargo等同11dbab5，主仓开始干净。
+- vmess_capacity：6.3 Astra Ultra；branch codex/20261231-141046/vmess_capacity；worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-141046/vmess_capacity。仅src/vmess/stream.rs、src/vmess/tests.rs、tests/vmess_codec.rs；无前置依赖。静态fmt/Clippy/--no-run，远端执行由主任务负责。
+- profile_measurement：branch codex/20261231-141046/profile_measurement；worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-141046/profile_measurement。仅新增tests/performance_ab/profile_driver.py、profile_collect.py、profile_parse.py及专属解析fixture/test，README.md；不改产品/run.py/auxiliary.py。等待现场tracepoint格式，Python AST检查，远端解析与采样验证由主任务负责。
+- 主任务独占workflow、计划、共享接口、远端与集成；两个实现子任务只提交，不合并/推送/清理。
 
 ## 进行中：Rust缓冲复用单因素试验
 - 主仓基线3eab906d06c006b5f1a5bb1fcc47d76032b8e901，开始时干净；主任务独占计划、共享接口、依赖和远程操作。

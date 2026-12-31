@@ -92,3 +92,7 @@
 - 用户允许Rust重构。再次核验Cargo.toml、src/server.rs、deploy/soo.service及测试工具路径：产品代理直接调用本项目Rust模块；Go/Python为测试工具，Redis Lua及成熟底层依赖的实现边界保持准确，不以语言重写推断性能收益。
 - 最新现场：原四服务身份与六文件哈希与上一轮相同；测试机os.cpu_count=1，sched_getaffinity=[0]，有效cpuset=0。没有可分离的第二个CPU。本机WSL --list退出1并明确未安装。未安装软件或改变系统资源。
 - 6.3只读确认VMess Reader每帧body被mem::take后下一帧重新分配；SSR审查确认Auth/Cipher/Record发送层重复分配。两项作为独立、可撤销试验，不将静态源码成本直接称为已验证主要热点。
+
+## 11dbab5新轮测量边界
+- 产品write_counted在flush成功后才累计流量；此次所有因素必须保留。旧IO无请求长度与FD，返回长度不能直接证明短写。vectored若无法读取总长度必须明确未知，不得把iovcnt当字节。
+- 旧2c3/3eab采样只作线索；11dbab5正常ELF及单独符号诊断ELF必须分别绑定身份，诊断采样吞吐不充当正式性能验收。

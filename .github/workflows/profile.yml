@@ -51,7 +51,6 @@ jobs:
           mkdir -p "$SOO_PROFILE_OUTPUT"
           cp target/x86_64-unknown-linux-gnu/release/soo "$SOO_PROFILE_OUTPUT/soo"
           readelf --wide --sections "$SOO_PROFILE_OUTPUT/soo" > "$SOO_PROFILE_OUTPUT/elf-sections.txt"
-          "$SOO_PROFILE_OUTPUT/soo" --version > "$SOO_PROFILE_OUTPUT/version.txt"
           python3 - <<'PY'
           import hashlib
           import json
@@ -68,6 +67,7 @@ jobs:
               return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
           metadata = {
               'purpose': 'diagnostic profiling only; not a release or an A/B performance result',
+              'product_executed': False,
               'git_sha': os.environ['GITHUB_SHA'],
               'run_id': os.environ['GITHUB_RUN_ID'],
               'run_attempt': os.environ['GITHUB_RUN_ATTEMPT'],

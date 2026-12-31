@@ -264,3 +264,8 @@
 - Linux实验包 soo-0.1.0-linux-x86_64-experimental-11dbab5.tar.gz：5132434字节，SHA256 `12e21db9275cec30ba1a4c3741ad29a0765d6626daac4021d96acb5493708ece`，产品SHA保持9c959082…8e55f。证据包 soo-linux-performance-evidence-11dbab5.zip：28045760字节，SHA256 `a0dbe716de40495bb73a05096cb7c52884d1ef08b6c31303c07e1b8e82db9447`。两个包的产品源提交11dbab5，打包文档提交ea3dc93；后续仅计划/进度状态更新，不改包内文件身份。
 - 解压后的独立验证入口实跑通过：91份清单文件、66份合成配置、17测试单元、原4服务/6文件均核验；仅离线计算，没有启动产品。
 - 五个任务worktree逐个核对绝对路径、干净状态和补丁已集成后，用git worktree remove非强制清理，分支保留。SSH控制连接正常关闭。运行测试全部在指定Linux机；现用节点未升级。整体两倍目标未达，不宣称全面性能验收通过。
+
+## 新一轮11dbab5证据与独立因素
+- 用户明确三项优先任务，已读取适用技能/工程约束；两个独立worktree已创建并附加聊天。6.3负责VMess容量回收，另一任务负责完整IO测量工具。
+- 发现旧profile workflow执行产品--version，已移除并在构建身份记录product_executed=false。旧IO仅退出事件，无法证明短写，等待现场tracepoint格式补齐。
+- 一次辅助读取引用不存在opt3_prepare.py；已列出实际文件，精确路径为opt3_remote_prepare.py，未据缺失推断行为。
