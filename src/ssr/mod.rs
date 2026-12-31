@@ -166,6 +166,17 @@ pub async fn accept(io: BoxIo, auth: &Authenticator) -> Result<Session, Error> {
     })
 }
 
+/// The real post-authentication writer stack for relay accounting tests.
+/// Handshake authentication remains covered by the independent codec tests.
+#[cfg(test)]
+pub(crate) async fn test_writer(io: BoxIo) -> Result<BoxIo, Error> {
+    let records = tls::test_stream(Box::new(tokio::io::BufReader::with_capacity(16 * 1024, io)));
+    let cipher = stream::CipherStream::new(Box::new(records), &[0; 32], &[0; 12]);
+    let mut writer = stream::AuthStream::new(Box::new(cipher), [0; 20], vec![]);
+    writer.send_ack().await?;
+    Ok(Box::new(writer))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedDatagram {
     pub user_id: u64,

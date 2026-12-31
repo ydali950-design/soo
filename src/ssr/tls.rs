@@ -236,25 +236,26 @@ impl AsyncWrite for RecordStream {
 }
 
 #[cfg(test)]
+pub(super) fn test_stream(inner: BoxIo) -> RecordStream {
+    RecordStream {
+        inner,
+        header: [0; 5],
+        header_used: 0,
+        payload: Vec::new(),
+        payload_used: 0,
+        position: 0,
+        closed: false,
+        output: Pending::default(),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn stream(inner: BoxIo) -> RecordStream {
-        RecordStream {
-            inner,
-            header: [0; 5],
-            header_used: 0,
-            payload: Vec::new(),
-            payload_used: 0,
-            position: 0,
-            closed: false,
-            output: Pending::default(),
-        }
-    }
-
     #[tokio::test]
     async fn record_writes_reuse_drained_storage_and_keep_the_body_limit() {
-        let mut stream = stream(Box::new(tokio::io::empty()));
+        let mut stream = test_stream(Box::new(tokio::io::empty()));
         stream.write_all(&[0; 21]).await.unwrap();
         assert!(stream.output.bytes.capacity() < 16_384);
         stream.flush().await.unwrap();
@@ -274,7 +275,7 @@ mod tests {
 
     #[tokio::test]
     async fn owned_records_keep_allocation_and_rotate_drained_slots() {
-        let mut stream = stream(Box::new(tokio::io::empty()));
+        let mut stream = test_stream(Box::new(tokio::io::empty()));
         let mut frame = Pending::default();
         let mut allocations = std::collections::BTreeSet::new();
         for (round, size) in [8109, 8109, 1, 32, 8109, 1, 8109].into_iter().enumerate() {
@@ -305,7 +306,7 @@ mod tests {
     async fn oversized_owned_cipher_frame_keeps_record_split_across_pending() {
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             let (socket, mut peer) = tokio::io::duplex(7);
-            let mut stream = stream(Box::new(socket));
+            let mut stream = test_stream(Box::new(socket));
             let payload: Vec<_> = (0..16_396).map(|i| (i % 251) as u8).collect();
             let mut frame = Pending {
                 bytes: vec![0; 5],

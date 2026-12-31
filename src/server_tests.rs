@@ -160,6 +160,154 @@ async fn buffered_bytes_are_billed_only_after_each_successful_flush() {
     );
 }
 
+#[derive(Default)]
+struct SsrFlushState {
+    wire: Vec<u8>,
+    fail_on: Option<usize>,
+    data_flushes: usize,
+    blocked: bool,
+    release_failure: bool,
+    failures: usize,
+}
+struct SsrFlushProbe(Arc<Mutex<SsrFlushState>>);
+impl AsyncRead for SsrFlushProbe {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        panic!("writer accounting test must not read the transport")
+    }
+}
+impl AsyncWrite for SsrFlushProbe {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.0.lock().unwrap().wire.extend_from_slice(bytes);
+        Poll::Ready(Ok(bytes.len()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let mut state = self.0.lock().unwrap();
+        let Some(fail_on) = state.fail_on else {
+            return Poll::Ready(Ok(()));
+        };
+        if !state.blocked {
+            state.data_flushes += 1;
+            if state.data_flushes != fail_on {
+                return Poll::Ready(Ok(()));
+            }
+            state.blocked = true;
+        }
+        if !state.release_failure {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        state.blocked = false;
+        state.fail_on = None;
+        state.failures += 1;
+        Poll::Ready(Err(std::io::ErrorKind::Interrupted.into()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.poll_flush(cx)
+    }
+}
+
+#[tokio::test]
+async fn ssr_writer_counts_only_segments_with_a_confirmed_raw_flush() {
+    timeout(Duration::from_secs(3), async {
+        for (fail_on, expected) in [(1, 0), (2, 8100)] {
+            let state = Arc::new(Mutex::new(SsrFlushState::default()));
+            let mut writer = crate::ssr::test_writer(Box::new(SsrFlushProbe(state.clone())))
+                .await
+                .unwrap();
+            assert_eq!(state.lock().unwrap().wire.len(), 26);
+            // The initial ACK is already flushed. Arm only subsequent data flushes.
+            state.lock().unwrap().fail_on = Some(fail_on);
+            let lease = relay_lease(0.0, 0.0);
+            let meter = Meter::default();
+            let activity = Activity::new();
+            let payload = vec![37; 8101];
+            let check_meter = || {
+                let batch = meter.take(&[]);
+                assert_eq!(
+                    batch
+                        .iter()
+                        .map(|v| (v.user_id, v.u, v.d))
+                        .collect::<Vec<_>>(),
+                    if expected == 0 {
+                        vec![]
+                    } else {
+                        vec![(8, 0, expected)]
+                    }
+                );
+                meter.restore(&batch).unwrap();
+            };
+            {
+                let mut transfer = std::pin::pin!(write_counted(
+                    &mut writer,
+                    &payload,
+                    false,
+                    &lease,
+                    &meter,
+                    &activity
+                ));
+                poll_fn(|cx| {
+                    assert!(transfer.as_mut().poll(cx).is_pending());
+                    // A cooperative-budget Pending is not evidence that the
+                    // selected raw flush has reached its accounting boundary.
+                    if state.lock().unwrap().blocked {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+                check_meter();
+                {
+                    let mut probe = state.lock().unwrap();
+                    assert_eq!(probe.data_flushes, fail_on);
+                    assert_eq!(probe.failures, 0);
+                    probe.release_failure = true;
+                }
+                assert!(matches!(transfer.await, Err(Error::Io)));
+            }
+            check_meter();
+            let wire = {
+                let probe = state.lock().unwrap();
+                assert_eq!(probe.failures, 1);
+                assert_eq!(probe.data_flushes, fail_on);
+                probe.wire.clone()
+            };
+            let lengths = if fail_on == 1 {
+                vec![21, 8109]
+            } else {
+                vec![21, 8109, 10]
+            };
+            let mut position = 0;
+            for length in lengths {
+                assert_eq!(&wire[position..position + 3], &[0x17, 3, 3]);
+                assert_eq!(
+                    u16::from_be_bytes(wire[position + 3..position + 5].try_into().unwrap()),
+                    length
+                );
+                position += 5 + usize::from(length);
+            }
+            assert_eq!(wire.len(), position);
+            assert_eq!(wire.len(), 26 + 8114 + if fail_on == 2 { 15 } else { 0 });
+            // Recovery may complete the raw flush, but must neither replay
+            // already-written records nor account for the failed operation.
+            writer.flush().await.unwrap();
+            writer.shutdown().await.unwrap();
+            assert_eq!(state.lock().unwrap().wire, wire);
+            check_meter();
+        }
+    })
+    .await
+    .unwrap();
+}
+
 enum ReadStep {
     Data(Vec<u8>),
     Pending,
