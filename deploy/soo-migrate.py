@@ -1134,6 +1134,9 @@ def rollback_transaction(tx, plan):
             enable_state(tx, item['source']['unit'], item['source']['properties']['UnitFileState'] == 'enabled', name)
             source_unit_unchanged(item['source'])
             if not old_running:
+                # Existing ledgers are expected after a new service ran; only
+                # live competing soo identities/ledger ownership are checked.
+                reject_duplicate_nodes([item])
                 tx.intent('restart_original_service', name)
                 command([SYSTEMCTL, 'start', item['source']['unit']], timeout=STOP_SECONDS)
             deadline = time.monotonic() + 30
@@ -1196,6 +1199,7 @@ def apply_transaction(tx, plan):
             for external in item['external_files']:
                 same_file(external)
             absent_ledgers(item['ledger_guards'])
+            reject_duplicate_nodes([item])
             progress['source_touched'] = True
             tx.intent('begin_source_cutover', name)
             stop_service(tx, item['source']['unit'], name, item['source']['listeners'], item['source']['process'])
@@ -1203,6 +1207,8 @@ def apply_transaction(tx, plan):
             target_unit_unchanged(item)
             for external in item['external_files']:
                 same_file(external)
+            absent_ledgers(item['ledger_guards'])
+            reject_duplicate_nodes([item])
             progress['target_touched'] = True
             tx.intent('start_target', name)
             command([SYSTEMCTL, 'start', item['target_unit']], timeout=STOP_SECONDS)

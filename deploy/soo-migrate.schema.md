@@ -62,6 +62,8 @@ sudo python3 deploy/soo-migrate.py rollback --transaction /var/lib/soo-migrate/T
 
 全机锁为 `/run/soo-migrate.lock`。prepare 缺少专用用户和同名组时创建 `soo` 系统用户/组以及 `/var/lib/soo 0700`；已有账号/目录只验证，不改 UID/GID/权限。两者不完整或非专用账号直接拒绝。prepare 不安装新实例，不停旧服务。临时 check 目录为 `/run/soo-migrate-check-<事务ID>`、root:soo `0750`，只清理自己创建的两个文件和目录。
 
+该锁只约束本脚本的其他进程，不能原子阻止管理员或其他工具修改服务。每项停旧前、启新前重新检查现有 soo 的节点/账本身份，启新前再检查账本不存在；回滚启旧前检查活动 soo 冲突，但保留并允许已经生成的账本。最终检查与 systemd 操作之间仍有极短外部并发窗口，迁移期间应暂停其他部署控制器。
+
 目标二进制为 `/opt/soo/releases/<sha256>/soo`，root:root `0755`；已有同 SHA release 仅在目录 `0755`、唯一普通文件 soo `0755`、root 所有、可信祖先、精确 SHA/ELF/已冻结 inode 均通过时只读复用。目标配置为 `/etc/soo/<instance>/soo.conf`、root:soo `0640`，目录 `0750`；环境文件 `soo.env` 为 root `0600`；unit 为 `/etc/systemd/system/soo@<instance>.service`、root `0644`。已有目标目录/unit 一律不覆盖。
 
 账本去重同时覆盖映射和已运行 soo 的 scope、endpoint、显式及默认账本，连同 `.lock/-journal/-wal/-shm` 旁文件。任何本次目标显式账本或默认 `traffic-<scope>.db` 已存在都拒绝；不自动删除、搬移、重放或清空账本。已有 soo 仅支持精确 `run --config PATH` 或 `run -c PATH`、可信 `.conf`；其他格式明确阻塞，需人工整理。
