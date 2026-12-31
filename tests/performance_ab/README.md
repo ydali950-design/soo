@@ -257,7 +257,7 @@ python3 profile_collect.py /absolute/new-io-ssr /absolute/new-io-ssr-collected
 
 两个协议分别执行。`--duration` 为每方向 1～60 秒，`--rounds` 为 1～3，`--timeout` 为全次 60～7200 秒，包含启动和负载；清理另留时间。外层必须使用独立 transient systemd unit，设置 `RuntimeMaxSec`、`TimeoutStopSec=20`、`KillMode=control-group`、`UMask=0077`；最终核对单元退出、MainPID=0、ControlGroup 为空、无该输出目录关联的存活进程，并核验原服务/文件身份。不能只依赖 `status.json`。目录不覆盖，失败证据不删除。
 
-CPU 使用 `cpu-clock` 99Hz、`dwarf,8192` 调用栈。IO 使用八类调用 `read/write/readv/writev/sendto/recvfrom/sendmsg/recvmsg` 的 enter/exit，按 TGID/TID 配对。运行前从指定 tracefs 读取并验证完整格式；目前支持已实测的 Linux 6.1 输出布局，遇到不一致直接失败。collector 保留原始 script/quality 输出、配对调用 JSONL.gz 与摘要，要求 perf 成功、显式零丢样、零未解析/错误事件、四角色身份和样本完整。头尾跨采样窗的未配对调用单列，不能冒充丢样或完整短写覆盖；窗口内部缺配对会失败。
+CPU 使用 `cpu-clock` 99Hz、`dwarf,8192` 调用栈。IO 使用八类调用 `read/write/readv/writev/sendto/recvfrom/sendmsg/recvmsg` 的 enter/exit，按 TGID/TID 配对。运行前从指定 tracefs 读取并验证完整格式；目前支持已实测的 Linux 6.1 输出布局，遇到不一致直接失败。collector 保留原始 script/header/quality 输出、配对调用 JSONL.gz 与摘要，核对 header 实际 PID、事件集合及 `inherit=1`，要求 perf 成功、显式零丢样、零未解析/错误事件、四角色身份和样本完整；IO 每角色至少一对 enter/exit。继承标志不证明所有短命线程都被观测，另存实际 TID 列表。头尾跨采样窗的未配对调用单列，不能冒充丢样或完整短写覆盖；窗口内部缺配对会失败。
 
 | 证据 | 精确范围 |
 | --- | --- |
@@ -269,6 +269,6 @@ CPU 使用 `cpu-clock` 99Hz、`dwarf,8192` 调用栈。IO 使用八类调用 `re
 | `scheduling` | 每 250ms 读取线程 schedstat 与自愿/非自愿切换；按 TID+start_ticks 汇总观测增量。短命线程及消失后的尾部无法完整观测，明确是下界 |
 | `runqueue_wait_available` | 仅 `kernel.sched_schedstats=1` 时可解释等待量；不擅自启用系统开关 |
 
-采样窗会包含控制器握手的少量额外时间，完整 enable/disable/stop 发送/确认时间与负载 CPU 窗口均保留。采样 CPU 或吞吐变化不能直接当产品收益。现有功能回归中的强制短写、Pending、取消后续写及半关闭是正确性证据，与真实 TCP 调用的短写频率分别报告。
+采样窗会包含控制器握手的额外时间，完整 enable/disable/stop 发送/确认时间与负载 CPU 窗口均保留。schedstat 的 before 在 perf 初始化前、after 在 disable 后，范围更宽；观测增量是此线程观测区间的下界，不能视为业务窗口进程 CPU 的下界。perf script 实测打印六位小数秒；`*_ns` 只是单位换算，实际小数位数另行记录，不能据此宣称纳秒精度或亚微秒排序。采样 CPU 或吞吐变化不能直接当产品收益。现有功能回归中的强制短写、Pending、取消后续写及半关闭是正确性证据，与真实 TCP 调用的短写频率分别报告。
 
 纯解析回归也只在 Linux 测试机执行，先进入三个 profile 脚本所在目录：`python3 -m unittest test_profile_parse.py`。本机/CI仅对这些 Python 文件进行 AST/编译检查，不执行负载或解析测试。

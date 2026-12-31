@@ -1,9 +1,10 @@
 """Run on the Linux test machine: python3 -m unittest test_profile_parse.py."""
 import io
+import json
 from pathlib import Path
 import unittest
 
-from profile_parse import SYSCALLS, lost_samples, parse_cpu, parse_io
+from profile_parse import SYSCALLS, lost_samples, parse_cpu, parse_io, validate_perf_header
 
 
 class ProfileParsing(unittest.TestCase):
@@ -24,6 +25,9 @@ class ProfileParsing(unittest.TestCase):
         self.assertEqual(result["boundary_exit_without_entry"], {"server/read": 1})
         self.assertEqual(result["boundary_entry_without_exit"], {"server/read": 1})
         self.assertEqual(len(calls.getvalue().splitlines()), 8)
+        rows = [json.loads(line) for line in calls.getvalue().splitlines()]
+        self.assertIsNone(next(row for row in rows if row["syscall"] == "writev")["short_write"])
+        self.assertIsNone(next(row for row in rows if row["syscall"] == "sendmsg")["short_write"])
 
     def test_pairing_uses_tid_and_rejects_interior_loss(self):
         lines = self.fixture()
@@ -55,6 +59,18 @@ class ProfileParsing(unittest.TestCase):
         self.assertTrue(result["valid"])
         self.assertEqual(result["counts"]["server"]["samples"], 2)
         self.assertEqual(result["counts"]["server"]["empty_stacks"], 1)
+
+    def test_header_requires_four_pids_events_and_inheritance(self):
+        command = ["/synthetic/perf", "record", "-p", "1001,1002,1003,1004", "-e", "cpu-clock"]
+        identity = {"command": command, "pids": dict(server=1001, mihomo=1002, target=1003, load=1004), "mode": "cpu"}
+        header = ("# cmdline : " + " ".join(command) + "\n"
+                  "# event : name = cpu-clock, , id = { 1 }, inherit = 1, clockid = 1\n"
+                  "# event : name = dummy:HG, , id = { 2 }, inherit = 1, clockid = 1\n")
+        self.assertEqual(set(validate_perf_header(header, identity)), {"cpu-clock", "dummy:HG"})
+        for invalid in (header.replace("inherit = 1", "inherit = 0"), header.replace("1004", "9999"),
+                        header.replace("cpu-clock", "other-event")):
+            with self.assertRaises(ValueError):
+                validate_perf_header(invalid, identity)
 
 
 if __name__ == "__main__":

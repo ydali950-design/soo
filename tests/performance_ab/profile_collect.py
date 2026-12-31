@@ -8,7 +8,8 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-from profile_parse import ROLES, dump, file_sha, lost_samples, parse_cpu, parse_io, require, validate_formats
+from profile_parse import (ROLES, dump, file_sha, lost_samples, parse_cpu, parse_io,
+                           require, validate_formats, validate_perf_header)
 
 
 def scheduling(before, samples, after):
@@ -148,6 +149,9 @@ def main():
             expected_data.add(data.name)
             target = output / label / f"{mode}-{direction}"
             target.parent.mkdir(mode=0o700, exist_ok=True)
+            header = target.with_suffix(".header.txt")
+            execute([perf["path"], "report", "-i", str(data), "--stdio", "--header-only"], env, header, 90)
+            perf_events = validate_perf_header(header.read_text(), identity)
             fields = "comm,pid,tid,time,event,ip,sym,dso" if mode == "cpu" else "comm,pid,tid,time,event,trace"
             script = target.with_suffix(".script.txt")
             execute([perf["path"], "script", "-i", str(data), "-F", fields], env, script, 180)
@@ -161,7 +165,8 @@ def main():
                     validate_formats(formats)
                     with gzip.open(target.with_suffix(".calls.jsonl.gz"), "wt", encoding="utf-8") as calls:
                         parsed = parse_io(lines, identity["pids"], calls)
-                    roles_observed = all(parsed["counts"][name] for name in ROLES)
+                    roles_observed = all(sum(row["paired_calls"] for row in parsed["counts"][name].values()) > 0
+                                         for name in ROLES)
                 else:
                     parsed = parse_cpu(lines, identity["pids"])
                     roles_observed = parsed["all_roles_sampled"]
@@ -183,6 +188,7 @@ def main():
                       "source_sha": manifest["source_sha"], "binary_kind": manifest["binary_kind"],
                       "diagnostic_only": True, "valid": valid, "lost_samples": lost,
                       "all_roles_observed": roles_observed, "parsed": parsed, "scheduling": scheduler,
+                      "perf_events": perf_events,
                       "resources": phase["resources"], "verified_bytes": phase["verified_bytes"],
                       "recording_process_cpu_seconds": counter["perf_after"]["cpu_seconds"] - counter["perf_before"]["cpu_seconds"],
                       "controller_cpu_seconds": counter["controller_after"]["cpu_seconds"] - counter["controller_before"]["cpu_seconds"],

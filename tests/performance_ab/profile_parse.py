@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shlex
 
 SYSCALLS = ("read", "write", "readv", "writev", "sendto", "recvfrom", "sendmsg", "recvmsg")
 ROLES = {"server", "mihomo", "target", "load"}
@@ -65,6 +66,31 @@ def lost_samples(report):
     return int(values[0])
 
 
+def validate_perf_header(text, identity):
+    commands = [line.removeprefix("# cmdline : ").strip() for line in text.splitlines()
+                if line.startswith("# cmdline : ")]
+    require(len(commands) == 1, "perf_header_command_missing")
+    command = shlex.split(commands[0])
+    require(command == identity["command"], "perf_header_command_differs")
+    require(command.count("-p") == 1 and command[command.index("-p") + 1]
+            == ",".join(str(pid) for pid in identity["pids"].values()), "perf_header_pid_selection")
+    events = {}
+    for line in text.splitlines():
+        if not line.startswith("# event : name = "):
+            continue
+        name = line.removeprefix("# event : name = ").split(",", 1)[0]
+        require(name not in events, "perf_header_duplicate_event")
+        require(re.search(r", inherit = 1(?:,|$)", line), "perf_header_thread_inheritance_disabled")
+        events[name] = {"inherit": True, "header": line}
+    expected = {"cpu-clock"} if identity["mode"] == "cpu" else {
+        f"syscalls:sys_{kind}_{call}" for kind in ("enter", "exit") for call in SYSCALLS}
+    # Both real probe headers include perf's task/mmap bookkeeping event.
+    require(set(events) == expected | {"dummy:HG"}, "perf_header_event_set")
+    selected = [command[index + 1] for index, value in enumerate(command) if value == "-e"]
+    require(len(selected) == len(expected) and set(selected) == expected, "perf_requested_event_set")
+    return events
+
+
 def parse_io(lines, pids, output=None):
     """Pair by TGID/TID. Boundary entries/exits are not relabelled as lost samples.
 
@@ -76,6 +102,7 @@ def parse_io(lines, pids, output=None):
     counts = {name: {} for name in pids}
     pending, seen, previous = {}, set(), {}
     errors, boundary_exits = collections.Counter(), collections.Counter()
+    timestamp_digits = set()
     events, paired = 0, 0
     for number, line in enumerate(lines, 1):
         if not line.strip():
@@ -95,6 +122,7 @@ def parse_io(lines, pids, output=None):
         events += 1
         key = (pid, tid)
         stamp = int(Decimal(match[4]) * 1_000_000_000)
+        timestamp_digits.add(len(match[4].split(".", 1)[1]))
         if stamp < previous.get(key, stamp):
             errors["thread_time_reversed"] += 1
         previous[key] = stamp
@@ -163,7 +191,7 @@ def parse_io(lines, pids, output=None):
                 row["paired_duration_ns"] += stamp - start["enter_ns"]
                 if output is not None:
                     output.write(json.dumps(dict(start, exit_ns=stamp, returned_bytes=value,
-                                                 short_write=short if call in WRITES else None)) + "\n")
+                                                 short_write=short if call in WRITES and wanted is not None else None)) + "\n")
         seen.add(key)
     boundary_entries = collections.Counter(f"{entry['role']}/{entry['syscall']}" for entry in pending.values())
     for role in counts.values():
@@ -175,6 +203,9 @@ def parse_io(lines, pids, output=None):
     return {"counts": counts, "events": events, "paired_calls": paired,
             "errors": dict(errors), "boundary_exit_without_entry": dict(boundary_exits),
             "boundary_entry_without_exit": dict(boundary_entries),
+            "observed_tids": {role: sorted(tid for pid, tid in seen if names[pid] == role) for role in pids},
+            "perf_timestamp_fraction_digits": sorted(timestamp_digits),
+            "timestamp_note": "ns fields convert printed timestamps; no precision beyond the printed fraction",
             "requested_length_coverage_complete": unknown == 0 and boundary == 0,
             "unknown_vector_request_calls": unknown,
             "valid": events > 0 and paired > 0 and not errors,
