@@ -220,3 +220,55 @@ python3 /absolute/upload/run_test_bundle.py /absolute/upload/<本次归档>.tar.
 
 - `tests/support_runtime/mod.rs::metadata()` 会直接调用真实 `rustc -vV` 和 `git rev-parse HEAD`；部分 `runtime_mihomo` ignored 测试会调用它。无 Rust 且没有 Git 元数据的测试机不能直接通过这些项目，不能将其算作已验收。需要独立修改该测试元数据输入方式后重新编译，或明确提供真实依赖；本工具不伪造输出。
 - `cargo test --no-run` 不打包 rustdoc 文档测试。本次检查源码没有文档测试代码块，但这不是将来新提交的保证；将来增加 doctest 时必须另行解决，不能把本包声明为已包含。相关行为见 [cargo test](https://doc.rust-lang.org/cargo/commands/cargo-test.html#documentation-tests)。
+
+## 四进程诊断采样
+
+`profile_driver.py` 复用清单指定且核验 SHA256 的 `run.py`，在负载器 `start`/`measurement_end` 握手之间采集 `server`、`mihomo`、`target`、`load` 四个进程。每轮新建服务和客户端，按 AB/BA/AB 顺序运行指定协议的 soga/soo，每个实例含上传、下载。CPU 与 IO 分开执行；所有结果标记 `diagnostic_only`，不并入正式吞吐或同速 CPU 验收表。它不停止或替换已有节点服务。
+
+准备全新输出目录以及以下独立 manifest。`source_sha` 记录该二进制实际构建源提交；若诊断构建仅文档/工作流不同，另外保存源码等价证明，不伪造构建源提交。每个 `path` 必须是绝对常规文件路径，每个 `sha256` 必须是实测完整值。`perf_library_path` 为已准备的私有依赖目录；使用系统依赖时填 `null`。脚本不会安装工具或修改 sysctl。
+
+```json
+{
+  "schema": 1,
+  "source_sha": "完整40位实际构建源提交",
+  "binary_kind": "normal",
+  "runner": {"path": "/absolute/tools/run.py", "sha256": "实际SHA256"},
+  "binaries": {
+    "soo": {"path": "/absolute/bin/soo", "sha256": "实际SHA256"},
+    "soga": {"path": "/absolute/bin/soga", "sha256": "实际SHA256"},
+    "mihomo": {"path": "/absolute/bin/mihomo", "sha256": "实际SHA256"},
+    "load": {"path": "/absolute/bin/load", "sha256": "实际SHA256"},
+    "perf": {"path": "/absolute/tools/perf", "sha256": "实际SHA256"}
+  },
+  "perf_library_path": null
+}
+```
+
+```sh
+# 以下命令只在 Linux 测试机运行。CPU 清单使用带符号的独立诊断 ELF，binary_kind=diagnostic。
+python3 profile_driver.py /absolute/cpu-manifest.json /absolute/new-cpu-vmess \
+  --mode cpu --protocol vmess --duration 20 --rounds 1 --timeout 900
+python3 profile_driver.py /absolute/normal-manifest.json /absolute/new-io-ssr \
+  --mode io --protocol ssr --duration 3 --rounds 1 --timeout 900 \
+  --tracefs /sys/kernel/tracing
+python3 profile_collect.py /absolute/new-cpu-vmess /absolute/new-cpu-vmess-collected
+python3 profile_collect.py /absolute/new-io-ssr /absolute/new-io-ssr-collected
+```
+
+两个协议分别执行。`--duration` 为每方向 1～60 秒，`--rounds` 为 1～3，`--timeout` 为全次 60～7200 秒，包含启动和负载；清理另留时间。外层必须使用独立 transient systemd unit，设置 `RuntimeMaxSec`、`TimeoutStopSec=20`、`KillMode=control-group`、`UMask=0077`；最终核对单元退出、MainPID=0、ControlGroup 为空、无该输出目录关联的存活进程，并核验原服务/文件身份。不能只依赖 `status.json`。目录不覆盖，失败证据不删除。
+
+CPU 使用 `cpu-clock` 99Hz、`dwarf,8192` 调用栈。IO 使用八类调用 `read/write/readv/writev/sendto/recvfrom/sendmsg/recvmsg` 的 enter/exit，按 TGID/TID 配对。运行前从指定 tracefs 读取并验证完整格式；目前支持已实测的 Linux 6.1 输出布局，遇到不一致直接失败。collector 保留原始 script/quality 输出、配对调用 JSONL.gz 与摘要，要求 perf 成功、显式零丢样、零未解析/错误事件、四角色身份和样本完整。头尾跨采样窗的未配对调用单列，不能冒充丢样或完整短写覆盖；窗口内部缺配对会失败。
+
+| 证据 | 精确范围 |
+| --- | --- |
+| `resources.processes` | 四角色 CPU 秒、单核百分比、RSS；另列 perf 与控制器 CPU 开销 |
+| `positive_sizes`、`positive_bytes`、`negative` | 实际调用返回长度、总字节与 errno；包含选中进程的全部 IO，未按 socket 分类，不能都称网络负载 |
+| `requested_sizes`、`short_writes` | 标量调用的请求长度及 `0 < 返回 < 请求`；按 FD 保留每条配对记录 |
+| `unknown_vector_request_calls` | 向量/消息调用未读取 iovec 总长，`requested_bytes=null`；绝不把 `vlen` 当字节数 |
+| `requested_length_coverage_complete` | 仅无未知请求、无跨窗未配对时成立；它不是“没有短写”的判断 |
+| `scheduling` | 每 250ms 读取线程 schedstat 与自愿/非自愿切换；按 TID+start_ticks 汇总观测增量。短命线程及消失后的尾部无法完整观测，明确是下界 |
+| `runqueue_wait_available` | 仅 `kernel.sched_schedstats=1` 时可解释等待量；不擅自启用系统开关 |
+
+采样窗会包含控制器握手的少量额外时间，完整 enable/disable/stop 发送/确认时间与负载 CPU 窗口均保留。采样 CPU 或吞吐变化不能直接当产品收益。现有功能回归中的强制短写、Pending、取消后续写及半关闭是正确性证据，与真实 TCP 调用的短写频率分别报告。
+
+纯解析回归也只在 Linux 测试机执行，先进入三个 profile 脚本所在目录：`python3 -m unittest test_profile_parse.py`。本机/CI仅对这些 Python 文件进行 AST/编译检查，不执行负载或解析测试。

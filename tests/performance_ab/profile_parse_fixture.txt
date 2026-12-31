@@ -1,0 +1,18 @@
+         probe 1001/1002 1.000001:      syscalls:sys_exit_read: 0x1
+         probe 1001/1002 1.000002:    syscalls:sys_enter_write: fd: 0x00000004, buf: 0x00000000, count: 0x0000000b
+         probe 1001/1002 1.000003:     syscalls:sys_exit_write: 0x5
+         probe 1001/1002 1.000004:     syscalls:sys_enter_read: fd: 0x00000003, buf: 0x00000000, count: 0x00000013
+         probe 1001/1002 1.000005:      syscalls:sys_exit_read: 0xb
+         probe 1001/1002 1.000006:   syscalls:sys_enter_writev: fd: 0x00000004, vec: 0x00000000, vlen: 0x00000002
+         probe 1001/1002 1.000007:    syscalls:sys_exit_writev: 0xc
+         probe 1001/1002 1.000008:    syscalls:sys_enter_readv: fd: 0x00000003, vec: 0x00000000, vlen: 0x00000002
+         probe 1001/1002 1.000009:     syscalls:sys_exit_readv: 0xc
+         probe 1001/1002 1.000010:   syscalls:sys_enter_sendto: fd: 0x00000005, buff: 0x00000000, len: 0x00000017, flags: 0x00000000, addr: 0x00000000, addr_len: 0x00000000
+         probe 1001/1002 1.000011:    syscalls:sys_exit_sendto: 0x17
+         probe 1001/1002 1.000012: syscalls:sys_enter_recvfrom: fd: 0x00000006, ubuf: 0x00000000, size: 0x0000001f, flags: 0x00000000, addr: 0x00000000, addr_len: 0x00000000
+         probe 1001/1002 1.000013:  syscalls:sys_exit_recvfrom: 0xfffffffffffffff5
+         probe 1001/1002 1.000014:  syscalls:sys_enter_sendmsg: fd: 0x00000005, msg: 0x00000000, flags: 0x00000000
+         probe 1001/1002 1.000015:   syscalls:sys_exit_sendmsg: 0x1e
+         probe 1001/1002 1.000016:  syscalls:sys_enter_recvmsg: fd: 0x00000006, msg: 0x00000000, flags: 0x00000000
+         probe 1001/1002 1.000017:   syscalls:sys_exit_recvmsg: 0x1e
+         probe 1001/1002 1.000018:     syscalls:sys_enter_read: fd: 0x00000003, buf: 0x00000000, count: 0x00000013
