@@ -214,6 +214,55 @@ async fn wait_billed(fixture: &Fixture, process: &Process, expected: u64) {
         .await;
 }
 
+fn journal_identity(fixture: &Fixture) -> Value {
+    let file = std::fs::metadata(&fixture.config.state.database).unwrap();
+    assert!(file.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        json!({"dev": file.dev(), "ino": file.ino()})
+    }
+    #[cfg(not(unix))]
+    Value::Null
+}
+
+async fn observe_restart(fixture: &Fixture, process: &mut Process) -> Value {
+    // Start the window after "listening". Only periodic report_once(true)
+    // emits data=[]; startup recovery and shutdown both use false.
+    let baseline = fixture.panel.traffic().len();
+    let started = Instant::now();
+    let pid = process.child.id().unwrap();
+    let period = Duration::from_secs(fixture.config.panel.report_secs);
+    let grace = Duration::from_secs(fixture.config.panel.request_timeout_secs);
+    let heartbeats = timeout(period + grace, async {
+        loop {
+            assert!(
+                process.child.try_wait().unwrap().is_none(),
+                "restarted daemon exited"
+            );
+            assert_eq!(process.child.id(), Some(pid));
+            let requests = fixture.panel.traffic();
+            let new = &requests[baseline..];
+            assert!(
+                new.iter()
+                    .all(|body| body["data"].as_array().unwrap().is_empty()),
+                "unexpected user records on idle restart"
+            );
+            if started.elapsed() >= period && !new.is_empty() {
+                break new.len();
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("missing periodic empty traffic heartbeat after restart");
+    json!({
+        "daemon_pid": pid, "report_secs": period.as_secs(),
+        "observed_ms": started.elapsed().as_millis(), "empty_heartbeats": heartbeats,
+        "journal_identity": journal_identity(fixture)
+    })
+}
+
 pub async fn run(case: Case, binary: &Path, url: &str, stage: &mut &'static str) -> Value {
     let started = Instant::now();
     let mut enter = |name: &'static str| {
@@ -328,18 +377,26 @@ pub async fn run(case: Case, binary: &Path, url: &str, stage: &mut &'static str)
         "unexpected upstream redial"
     );
     enter("stop_daemon");
+    let journal = journal_identity(&fixture);
     process.stop().await;
     let events = transitions(&events);
     assert_eq!(events, ["redis_unavailable", "redis_available"]);
+    assert_eq!(journal_identity(&fixture), journal);
     fixture.assert_empty_journal();
     let totals = fixture.panel.totals();
     assert_eq!(totals, (expected, expected));
     let reports = batches(&fixture.panel);
     enter("restart_daemon");
-    let restarted = fixture.start().await;
+    let mut restarted = fixture.start().await;
+    enter("wait_restart_heartbeat");
+    let observation = observe_restart(&fixture, &mut restarted).await;
+    assert_eq!(observation["journal_identity"], journal);
     enter("stop_restarted_daemon");
     restarted.stop().await;
+    enter("check_restart_after_stop");
+    assert_eq!(journal_identity(&fixture), journal);
     fixture.assert_empty_journal();
+    assert_eq!(fixture.panel.totals(), totals);
     assert_eq!(
         batches(&fixture.panel),
         reports,
@@ -354,6 +411,7 @@ pub async fn run(case: Case, binary: &Path, url: &str, stage: &mut &'static str)
         "renewed_leases": renewed.len(), "released": true, "payload_bytes_per_echo": PAYLOAD,
         "outage_cumulative_upload": outage_totals.0, "outage_cumulative_download": outage_totals.1,
         "upload_bytes": totals.0, "download_bytes": totals.1, "nonempty_posts": reports,
-        "journal_empty": true, "restart_replayed_traffic": false
+        "journal_identity": journal, "journal_empty": true,
+        "restart_replayed_traffic": false, "restart_observation": observation
     })
 }
