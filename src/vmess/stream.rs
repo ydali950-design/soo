@@ -167,6 +167,7 @@ pub(super) struct Reader<R> {
     padding: usize,
     plain: Vec<u8>,
     plain_pos: usize,
+    small_frames: u8,
     ended: bool,
     failed: bool,
 }
@@ -182,6 +183,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             padding: 0,
             plain: Vec::new(),
             plain_pos: 0,
+            small_frames: 0,
             ended: false,
             failed: false,
         }
@@ -272,7 +274,19 @@ impl<R: AsyncRead + Unpin> AsyncRead for Reader<R> {
         if this.plain_pos == this.plain.len() {
             match ready!(this.poll_frame(cx))? {
                 None => return Poll::Ready(Ok(())),
-                Some(plain) => {
+                Some(mut plain) => {
+                    // Count authenticated TCP frames, not polls or partial reads.
+                    // Keep large buffers across short tails and alternating traffic.
+                    if plain.len() <= 1024 && plain.capacity() >= 8 * 1024 {
+                        this.small_frames += 1;
+                        if this.small_frames == 3 {
+                            // Leave room for the next small frame's tag and padding.
+                            plain.shrink_to(2 * 1024);
+                            this.small_frames = 0;
+                        }
+                    } else {
+                        this.small_frames = 0;
+                    }
                     this.plain = plain;
                     this.plain_pos = 0;
                 }
@@ -567,6 +581,117 @@ mod tests {
                 assert_eq!(reader.crypto.counter, encoder.counter);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn tcp_reclaims_large_buffers_only_after_three_small_frames() {
+        let direction = || Direction::new(Cipher::Aes, &[3; 16], &[4; 16], false, false).unwrap();
+        let mut encoder = direction();
+        let (mut peer, raw) = tokio::io::duplex(MAX_WIRE + 2);
+        let mut reader = Reader::new(raw, direction());
+        let mut wire = vec![];
+        let mut read_frame = async |size: usize| {
+            let payload = vec![encoder.counter as u8; size];
+            encoder.encode(&payload, None, &mut wire).unwrap();
+            peer.write_all(&wire).await.unwrap();
+            let mut output = vec![0; size];
+            for chunk in output.chunks_mut(257) {
+                reader.read_exact(chunk).await.unwrap();
+            }
+            assert_eq!(output, payload);
+            (reader.plain.as_ptr(), reader.plain.capacity())
+        };
+
+        let medium = read_frame(4096 - TAG).await;
+        assert_eq!(medium.1, 4096);
+        for _ in 0..4 {
+            assert_eq!(read_frame(32).await, medium);
+        }
+        let large = read_frame(TCP_CHUNK).await;
+        assert_eq!(large.1, TCP_CHUNK + TAG);
+        for size in [TCP_CHUNK, 1, TCP_CHUNK, 1, TCP_CHUNK, 1, 1024, 1025, 257, 1] {
+            assert_eq!(read_frame(size).await, large);
+        }
+        let compact = read_frame(1024).await;
+        assert_eq!(compact.1, 2048);
+        for size in [1, 1024, 1, 1024] {
+            assert_eq!(read_frame(size).await, compact);
+        }
+        let regrown = read_frame(TCP_CHUNK).await;
+        assert_eq!(regrown.1, TCP_CHUNK + TAG);
+        assert_eq!(read_frame(TCP_CHUNK).await, regrown);
+    }
+
+    #[tokio::test]
+    async fn tcp_reclaim_counts_only_complete_authenticated_frames() {
+        let direction = || Direction::new(Cipher::ChaCha, &[3; 16], &[4; 16], true, true).unwrap();
+        let mut encoder = direction();
+        let (mut peer, raw) = tokio::io::duplex(MAX_WIRE + 2);
+        let mut reader = Reader::new(raw, direction());
+        let mut wire = vec![];
+        for size in [TCP_CHUNK, 1, 1] {
+            encoder.encode(&vec![7; size], None, &mut wire).unwrap();
+            peer.write_all(&wire).await.unwrap();
+            reader.read_exact(&mut vec![0; size]).await.unwrap();
+        }
+        let large = (reader.plain.as_ptr(), reader.plain.capacity());
+        encoder.encode(&[42; 1024], None, &mut wire).unwrap();
+        let mut output = [0; 1024];
+        for fragment in [&wire[..1], &wire[1..5]] {
+            peer.write_all(fragment).await.unwrap();
+            poll_fn(|cx| {
+                let mut buf = ReadBuf::new(&mut output);
+                assert!(Pin::new(&mut reader).poll_read(cx, &mut buf).is_pending());
+                assert!(buf.filled().is_empty());
+                Poll::Ready(())
+            })
+            .await;
+            assert_eq!(reader.small_frames, 2);
+        }
+        peer.write_all(&wire[5..]).await.unwrap();
+        assert_eq!(reader.read(&mut []).await.unwrap(), 0);
+        assert_eq!(reader.body_pos, 3);
+        assert_eq!((reader.body.as_ptr(), reader.body.capacity()), large);
+        assert_eq!(reader.crypto.counter, 3);
+        assert_eq!(reader.small_frames, 2);
+        reader.read_exact(&mut output[..1]).await.unwrap();
+        assert_eq!(reader.plain.capacity(), 2048);
+        assert_eq!(reader.small_frames, 0);
+        reader.read_exact(&mut output[1..]).await.unwrap();
+        assert_eq!(output, [42; 1024]);
+
+        encoder.encode(&[], None, &mut wire).unwrap();
+        peer.write_all(&wire).await.unwrap();
+        drop(peer);
+        assert_eq!(reader.read(&mut output).await.unwrap(), 0);
+        assert_eq!(reader.read(&mut output).await.unwrap(), 0);
+        assert_eq!(reader.crypto.counter, encoder.counter);
+        assert_eq!(reader.plain.capacity(), 0);
+        assert_eq!(reader.body.capacity(), 0);
+    }
+
+    #[tokio::test]
+    async fn udp_packets_keep_independent_storage_across_frame_sizes() {
+        let direction = || Direction::new(Cipher::Aes, &[3; 16], &[4; 16], true, true).unwrap();
+        let mut encoder = direction();
+        let (mut peer, raw) = tokio::io::duplex(MAX_WIRE + 2);
+        let mut reader = Reader::new(raw, direction());
+        let mut wire = vec![];
+        encoder.encode(&[7; TCP_CHUNK], None, &mut wire).unwrap();
+        peer.write_all(&wire).await.unwrap();
+        let first = reader.read_packet().await.unwrap().unwrap();
+        for byte in 1..=4 {
+            encoder.encode(&[byte; 32], None, &mut wire).unwrap();
+            peer.write_all(&wire).await.unwrap();
+            assert_eq!(reader.read_packet().await.unwrap().unwrap(), [byte; 32]);
+            assert_eq!(reader.small_frames, 0);
+            assert_eq!(reader.plain.capacity(), 0);
+            assert_eq!(reader.body.capacity(), 0);
+        }
+        encoder.encode(&[], None, &mut wire).unwrap();
+        peer.write_all(&wire).await.unwrap();
+        assert!(reader.read_packet().await.unwrap().is_none());
+        assert_eq!(first, [7; TCP_CHUNK]);
     }
 
     #[tokio::test]
