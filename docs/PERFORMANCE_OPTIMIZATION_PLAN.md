@@ -1,6 +1,6 @@
 # soo 性能优化方案与 Rust 实现边界
 
-当前要求：全面优于soga，取消吞吐两倍及同速CPU减半门槛。VMess/SSR四向分别要求有效吞吐更高、同速CPU成本更低，RSS、p95、失败率和稳定性不得退步；具体工程判据、现有差距及后续顺序见[当前性能验收目标](PERFORMANCE_TARGET.md)。用户允许全部自有代码按需要使用Rust重构，下面的完成状态只指历史优化，不代表当前目标已经达成。
+当前要求：吞吐必须高于soga，CPU占用允许持平，不要求两倍或减半。VMess/SSR四向分别要求有效吞吐更高、同速CPU成本不高于soga，并报告CPU百分比；RSS、p95、失败率和稳定性不得退步。具体判据、现有差距及后续顺序见[当前性能验收目标](PERFORMANCE_TARGET.md)。必要时全部自有代码可使用Rust重构，下面的完成状态只指历史优化，不代表当前目标已经达成。
 
 最新测量见[运行时与限速心跳独立实验](PERFORMANCE_EVENT_TIMER_EXPERIMENT.md)：两因素各48窗Linux对照及两路复算完成，因吞吐/CPU/尾延迟权衡未达到保留口径，两项产品改动均不集成。此前[11dbab5诊断与独立因素报告](PERFORMANCE_11DB_DIAGNOSIS.md)保留下载主因未确认、容量策略已撤回及SSR同速上传2/3对合格的边界。最近对soga的正式四向对照见[缓冲优化验收](PERFORMANCE_BUFFER_REUSE_ACCEPTANCE.md)，仍只有SSR上传满载吞吐领先。下文保留初始排查方案及Rust实现边界，不把单项提高或目标变更当作全面达标。
 

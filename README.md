@@ -160,7 +160,7 @@ Linux 对应命令为 `SOO_TEST_MIHOMO=/absolute/path/to/mihomo cargo +1.96.0 te
 
 新增协议的正式运行层、逐字节计费及性能证据见 [协议验收记录](docs/PROTOCOL_ACCEPTANCE.md)。运行 `cargo test --release --locked --test runtime_mihomo -- --ignored --test-threads=1 --nocapture` 验证三协议四种组合；独立客户端由 `SOO_TEST_MIHOMO` 指定。Linux CI 另执行真实隔离 Redis 的协调器和运行会话故障测试。
 
-[当前验收目标](docs/PERFORMANCE_TARGET.md)为全面优于soga，已取消吞吐两倍及同速CPU减半要求；允许全部自有代码按需要使用Rust重构。VMess/SSR上传和下载分别验收有效吞吐、同速CPU、内存、尾延迟与稳定性，不能以某项收益抵消其他回退。
+[当前验收目标](docs/PERFORMANCE_TARGET.md)要求VMess/SSR上传和下载吞吐分别高于soga，同速CPU成本允许持平、不高于soga；不要求两倍吞吐或CPU减半，必要时全部自有代码可使用Rust重构。内存、尾延迟与稳定性继续验收，不能以某项收益抵消其他回退。
 
 最新[运行时与限速心跳独立实验](docs/PERFORMANCE_EVENT_TIMER_EXPERIMENT.md)完成两因素各48窗Linux对照和两路独立复算。两项均有性能代价，未集成产品代码；主线保留CPU端点与复算工具增强。该轮只比较soo相邻版本，没有新测soga，完整逐对与尾延迟双口径见报告。
 
