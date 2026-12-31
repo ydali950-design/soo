@@ -116,3 +116,16 @@
 - 正式对照工具需要真实soga/soo实现标识。原factor_analyze只适用两个soo因素，新增final_analyze负责正式12实例/模式及直连复算；内存工具通过显式before-implementation选择真实启动分支，不将soga二进制作为soo别名。
 - 新SSR真实writer计量回归使用8101字节载荷，AuthStream分成8100和1。首次数据flush失败即中止，不再发送尾段；因此wire应为26字节ACK加8114字节首段，只有第二次失败分支才另有15字节尾段。必须等底层探针真正进入目标Pending后核账，Tokio合作调度的Pending不能代替此边界证据。
 - 已核实四个可在无rustc/git测试机运行的Redis可选入口：runtime_mihomo黑洞覆盖四协议TCP/UDP与最终计费，两个server恢复用例覆盖Trojan TLS业务和协调器，distributed_redis覆盖协调器计数。黑洞成功不能当成真正Redis恢复，Trojan TLS恢复不能当成VMess/SSR同链路恢复。
+
+## SSR接收帧复用与测量前置条件
+
+- 独立因素af2bf704仅将AuthStream读取合法帧时的header.to_vec改为clear/reserve_exact/extend，长度9..8192及头部MAC通过后才操作，后续resize、frame_used、完整认证、plaintext复制、序号及flush计量未改。保留frame历史最大分配；合法帧最大8191字节不等于实际容量或整个连接内存。
+- 性能工具run.spawn被opt4_factor_trial、handshake_memory、download_memory及ssr_udp_check包装；后者要求argv[0]仍是实际Mihomo。新就绪工具因此保留四参数spawn、原cwd和真实二进制入口，以固定post-up脚本写当前试次目录内的标志，不增加env参数或命令包装。
+- 普通性能工具原等待仅TCP监听，25秒预算、单次TCP最多0.2秒、间隔0.1秒。新设计要求同轮完整post-up标志、端口及前后进程存活，保存精确单调时间，不改变业务负载、采样或增加业务重试；此缺口仍不能直接认定为既有SSR EOF根因。
+- SSR容量验收使用现有download_memory的大回显后0/64/256/0实际连接工具；它同时经过上/下行，不能套用仅针对VMess的capacity_transition及原回收阈值。
+
+## shoes固定版本的参考边界
+
+- 25ad9812下VMess的plain_tcp仍为空，不能使用要求两端裸TCP的splice；16KiB复制环与协议明文/输出缓存分层，非零padding才随机填充。其poll_write成功允许仅进入缓存，延迟flush及每流原子计数不能替换soo按用户、成功flush后的计费。
+- 该版本声明Rust1.99.1，release Fat LTO；rustls0.23.49使用固定cfal/rustls fork，与soo相同版本号的crates.io依赖不同。所查服务端枚举/工厂有VMess和Shadowsocks，无SSR入口；不认为支持soo面板契约。此前c6516b0的VMess适配和许可另有既有记录，本次没有新增外部源码。
+- 对照测试识别两项实际覆盖缺口：下载pending flush时的读取屏障及分段计费；真实TLS上传半关闭后，反向下载保持活动并跨过idle窗口。独立实现d2c9440仅两个测试文件，root/6.3审查通过，本机fmt、Clippy和--no-run通过。Linux纯编译52987475071进行中，尚未实际运行，不据覆盖缺口声称已发生故障。

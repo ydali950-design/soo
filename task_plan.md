@@ -18,6 +18,22 @@
 - [x] CI、部署说明、发布构建并同步 GitHub。
 
 ## Next Step
+
+用户已授权开始优化验证。本轮并行实施SSR接收帧复用与普通性能夹具的Mihomo就绪等待；先在Linux验证夹具及旧基线，再对独立SSR因素做正确性、三轮性能和容量转换验收。保留原Nagle失败，不叠加Nagle/Fat LTO，协议认证与成功flush后计费不变。
+
+## 当前：参考实现后的优化验证
+
+- [x] 核对1812e7ea3fb1ee09eed61cf52d1b3ef1a17f0411干净基线、原失败证据及精确接口，读取四项Skill和项目要求。
+- [ ] ssr_receive_frame：仅src/ssr/stream.rs及内部测试，复用通过头部MAC和长度校验后的frame容量。base1812e7e，branch codex/20261231-222844/ssr_receive_frame，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-222844/ssr_receive_frame；作者profiling_build。独立target D:/Codex-builds/soo/20261231-222844/ssr_receive_frame，fmt、all-target Clippy、测试--no-run，本机不运行。
+- [x] performance_peer_readiness：仅tests/performance_ab/run.py、auxiliary.py、新增test_mihomo_readiness.py及专属说明。修复两处仅等待TCP监听的前置条件，保留等待预算、业务负载和错误，不重试业务。base1812e7e，branch codex/20261231-222844/performance_peer_readiness，作者vmess_cutover_audit；8d4d5e5经审查集成5f3fb7a，6项helper在Linux通过。新工具保存在独立ssrrecv-tools目录，原失败及工具不覆盖。
+- [x] 6.3 Astra Ultra独立设计/固定提交审查；主任务独占Cargo、计划、集成、CI及测试机。两实现任务无共享写入，不得推送、合并、清理或操作远端。
+- [x] 新增shoes参考：固定25ad9812d48e6dc100a887c9813ae7b6e839f90e，三路只读核对VMess、copy/splice、测试、计量、依赖及许可，形成docs/SHOES_REFERENCE.md；未执行或复制外部代码。
+- [ ] relay_backpressure_tests：base5f3fb7a，branch codex/20261231-230500/relay_backpressure_tests，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-230500/relay_backpressure_tests。仅src/server_tests.rs、tests/server.rs，沿soo现有helper独立实现下载Pending flush成功/失败计量屏障、TLS半关闭后活跃反向慢响应跨idle窗；不复制外部源码、不改产品。vmess_cutover_audit实现，6.3静态复审，独立D盘target仅编译，Linux执行排在当前测量之后。
+- [ ] 在Linux验证工具变更和旧基线连接；原数据不覆盖。SSR因素完整正确性通过后，执行48窗、定速CPU/双口径p95/RSS及容量0/64/256/0和大转小验收。
+- [ ] 两路复算，收益且无回退才集成产品，否则保留独立提交与失败证据。对soga结论只取正式四向对照。
+- 计划首次补丁因现文件标题后没有空行匹配失败，无内容写入；读取原文后按标题精确更新。
+
+## 上轮状态
 SSR就绪修复5c3f15a已完成静态审查、Linux纯编译及1+16独立实测，175成员证据两路核验通过；保留旧EOF/RST/UDP失败边界。入站TCP单因素cc9347b的Linux前四阶段通过，第5限速阶段在ssr-1-before（旧基线）无限制伴随连接首探针EOF、target_live_count:1:expected:2，控制器停止；SSR改动版和48窗尚未执行。236成员失败归档及原4/6、完整进程清理已核，下一步定位普通测量器启动/连接链路，不能直接归因为就绪竞态。用户新提供shadowsocks-rust，已固定5ba1f03a源码完成只读交叉审查，见docs/SHADOWSOCKS_RUST_REFERENCE.md；SSR接收帧复用、Thin→Fat已核静态适用性，尚未实施，不叠加于当前因素。当前五项结构因素均否决，主仓产品src及依赖继续保持11dbab5，最终高于soga目标尚未达成。
 
 SSR静态组合、VMess单流、下载读取、SSR拥有缓冲及VMess直接输出均不合入。SSR拥有缓冲首跑的VMess UDP首包超时、VMess直接输出首跑的SSR early EOF均未定位原因，后续通过不覆盖旧失败。相同5865e46构建的append2九阶段完成，VMess下载吞吐中位−1.25%、上传同速CPU+5.00%，两路复算结论一致。Redis完整周期0d2c197已通过Linux四协议120阶段验收；SSR诊断f956454第16次失败并保留现场。就绪修复17阶段独立Linux验证通过，不将测试前置条件缺口直接认定为旧故障根因。保留三帧积压、取消及成功flush后计量，不把复制采样占比当作预期收益。

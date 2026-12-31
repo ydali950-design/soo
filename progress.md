@@ -386,3 +386,12 @@
 - 用户提供shadowsocks-rust参考，已浏览官方仓库并只读clone至D盘，固定5ba1f03a5fc2b5a3d9923322896c0fba3278ff74。6.3与独立审查对照TCP写入/flush、UDP缓冲/队列与MIT许可；原始外部源码不进入soo仓库，不执行外部构建或测试。
 - 参考评估完成并记录docs/SHADOWSOCKS_RUST_REFERENCE.md，经6.3交叉审查修正范围：正常release UDP仅VMess12包；此前被否决的读取扩大是下载64800字节因素，不误含当前上传合并。SSR接收frame复用与Thin→Fat已核最小改动和独立验收要求，尚未实施，不宣称收益。
 - Nagle九阶段已运行并在第5限速阶段失败：221默认、2互通、12包VMess正常产品UDP通过；VMess旧/新两组限速完成，随后旧基线SSR无限制伴随首探针EOF，容量后target_live_count仅1/预期2。SSR改动版及48性能窗未运行。236成员失败归档a57f0a6830ca7155cf9145ed00cf18c3098b56d9b4eb0a294af4b37509d01a14完整保留，原4/6与完整/proc清理通过；不归因于新socket选项或已确认启动竞态，不将两行valid当完整限速验收。
+
+- 用户授权开始优化验证，两个独立worktree并行处理SSR帧复用和普通性能工具就绪；6.3 Astra Ultra独立审查。af2bf7043a3d022b4b5b4fb32474d08ed6624755仅src/ssr/stream.rs及4组内部回归，作者fmt/all-target Clippy/lib+ssr_codec --no-run全部退出0，root和6.3固定提交审查通过；不合入产品，纯编译CI52982870833已启动。
+- 新SSH会话先运行原opt6_final_check：原4服务/6文件一致，完整/proc无剩余测试进程或不可读项。新工具将放入独立ssrrecv-tools目录，保留旧测量器、控制文件和原失败；复用原measurement.lock串行执行。
+- 工具读取时一次rg未限制私有证据子目录，产生过量输出，随后限定精确文件读取；findings首次补丁锚点错误未写入，改为已读取的原文定位后追加。
+
+- 普通性能夹具8d4d5e5完成root与6.3固定提交审查，集成5f3fb7a并同步GitHub。隔离ssrrecv-tools包19文件逐项核对，新目录保留旧工具和失败证据；Linux六项就绪helper通过，无业务重试。新增就绪条件仅补测量前置缺口，不证明历史EOF/RST原因。
+- SSR帧复用af2bf704纯编译CI52982870833/1成功，231成员、204源码、18ELF两路核验。正常产品SHA256819df0a4a6912ba75bf29dd2176e4a5423b32a2963b289bd77210ca3d0b51088，包SHA2568c8da7f1b6a6ae2a241d05d9a15a830f6d0d8ce762e9758cbf4e21adecf9e72e。本轮独立11阶段已通过默认功能、两项互通、正常VMess/SSR UDP及四组限速，进入48性能窗口，另排12试次容量转换。
+- 用户新增shoes参考，固定25ad9812d48e6dc100a887c9813ae7b6e839f90e只读clone至D盘。root、6.3及另一审查者核对VMess缓存、copy/splice、flush计量、半关闭测试、依赖来源和MIT来源链，形成docs/SHOES_REFERENCE.md及README链接。明确此前c6516b0适配和本次只读参考有别，不新增外部源码或执行上游程序；没有确认的性能收益。
+- 文件读取两次路径错误分别为不存在的tests/performance_ab/namespace_runner.py和外库src/config.rs，改为已发现的私有namespace_runner.py及config目录实际源码；未据错误路径修改项目。提前读取尚未生成的收集回执未获得内容，后续仅在控制器完成并收集成功后读取。
