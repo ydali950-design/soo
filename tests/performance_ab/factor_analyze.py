@@ -99,6 +99,27 @@ def verify_resources(inputs, label, phase):
     for key in ("host_idle_percent", "host_steal_percent"):
         out[key] = number(resources[key], key)
         require(out[key] <= 100, "invalid_host_percent")
+    endpoints = resources.get("endpoints")
+    out["cpu_endpoints_verified"] = endpoints is not None
+    if endpoints is not None:
+        start = number(endpoints["started_monotonic"], "started_monotonic")
+        finish = number(endpoints["finished_monotonic"], "finished_monotonic")
+        require(finish > start, "endpoint_time_order")
+        close(elapsed, finish - start, "endpoint_elapsed")
+        integer(endpoints["clock_ticks_per_second"], "clock_ticks_per_second", 1)
+        for key in ("processes_first", "processes_last", "pids"):
+            require(set(endpoints[key]) == set(ROLES), "endpoint_roles:" + key)
+        pids = [integer(endpoints["pids"][role], "pid", 1) for role in ROLES]
+        require(len(set(pids)) == len(ROLES), "endpoint_duplicate_pid")
+        host_first, host_last = endpoints["host_first"], endpoints["host_last"]
+        require(len(host_first) == len(host_last) == 8, "host_endpoint_length")
+        for value in host_first + host_last:
+            integer(value, "host_cpu_ticks")
+        total = sum(host_last) - sum(host_first)
+        require(total >= 0, "host_total_decreased")
+        for key, index in (("host_idle_percent", 3), ("host_steal_percent", 7)):
+            expected = 100 * (host_last[index] - host_first[index]) / total if total else 0
+            close(resources[key], expected, "endpoint_" + key)
     gib = phase["verified_bytes"] / 2**30
     for role in ROLES:
         rows = [sample["processes"][role] for sample in samples]
@@ -109,6 +130,14 @@ def verify_resources(inputs, label, phase):
         require(all(a <= b for a, b in zip(cpu, cpu[1:])), "cpu_counter_decreased")
         metric = resources["processes"][role]
         seconds = number(metric["cpu_seconds"], "cpu_seconds")
+        if endpoints is not None:
+            first, last = [endpoints[key][role] for key in ("processes_first", "processes_last")]
+            require(integer(first["start_ticks"], "first_start_ticks", 1) == starts[0] ==
+                    integer(last["start_ticks"], "last_start_ticks", 1), "endpoint_process_replaced")
+            first_cpu = number(first["cpu_seconds"], "first_cpu_seconds")
+            last_cpu = number(last["cpu_seconds"], "last_cpu_seconds")
+            require(first_cpu <= cpu[0] <= cpu[-1] <= last_cpu, "cpu_outside_endpoints")
+            close(seconds, last_cpu - first_cpu, "endpoint_cpu_seconds:" + role)
         observed = cpu[-1] - cpu[0]
         require(observed <= seconds + 1e-8, "raw_cpu_exceeds_total:" + role)
         close(metric["cpu_percent_one_core"], seconds / elapsed * 100, "cpu_percent")
@@ -342,7 +371,9 @@ def analyze(args):
                    "Full-load CPU/GiB is not an equal-throughput CPU comparison.",
                    "Equal-rate eligibility is recalculated per window and requires both windows per pair; inspect actual rate differences.",
                    "RSS is the mean and maximum of recorded samples, not continuous peak RSS.",
-                   "Raw CPU samples prove monotonic counters and an observed-interval lower bound. Meter first/last CPU endpoints were not saved, so full-window CPU seconds and elapsed cannot be independently reconstructed.",
+                   ("Saved process/host endpoints and monotonic times verify the original CPU and elapsed calculations. Processes are read sequentially; first reads precede the start time and last reads follow the finish time, so these are not simultaneous or exact payload-window snapshots."
+                    if all(row["cpu_endpoints_verified"] for row in trials) else
+                    "Some or all windows lack Meter CPU endpoints. Periodic samples only prove monotonic counters and an observed-interval lower bound for those windows."),
                    "Binary SHA256 is linked to captured manifest and caller-supplied hashes; remote binaries are not reopened by this offline tool."]}
 
 

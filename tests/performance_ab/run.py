@@ -94,11 +94,17 @@ class Meter:
         self.thread.join()
         if self.error:
             raise RuntimeError("meter_" + self.error)
-        elapsed = time.monotonic() - self.started
+        finished = time.monotonic()
+        elapsed = finished - self.started
         last = {n: process(p) for n, p in self.pids.items()}
         cpu = host_cpu()
         total = sum(cpu) - sum(self.host)
         result = {"elapsed_seconds": elapsed, "sample_count": len(self.rows),
+                  "endpoints": {"started_monotonic": self.started,
+                                "finished_monotonic": finished,
+                                "processes_first": self.first, "processes_last": last,
+                                "host_first": self.host, "host_last": cpu,
+                                "pids": self.pids, "clock_ticks_per_second": HZ},
                   "host_steal_percent": 100 * (cpu[7] - self.host[7]) / total if total else 0,
                   "host_idle_percent": 100 * (cpu[3] - self.host[3]) / total if total else 0,
                   "processes": {}}

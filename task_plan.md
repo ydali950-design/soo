@@ -18,7 +18,17 @@
 - [x] CI、部署说明、发布构建并同步 GitHub。
 
 ## Next Step
-按新目标优先定位VMess/SSR下载的独立调度与交付因素。11dbab5采样及两项独立试验已完成，下载主因未确认、SSR上传仅2/3同速配对合格，取消两倍要求不代表当前已全面达标。保留flush成功后计量，全部运行测试仍只在现有Linux测试机。
+读取4828d27对应源码和11dbab5证据，确定下载调度/交付路径的独立优化因素；主任务恢复隔离Linux测试流程，6.3 Astra Ultra只读复核。保留flush成功后计量，全部运行测试只在现有Linux测试机。
+
+## 当前：新目标首轮代码优化
+- [x] 读取项目要求、现行目标及最近采样/独立因素结论；起点4828d278deb34c9fd4803cd1a0c37adb906e4fed，工作区干净。
+- [ ] 依据源码和证据选择可独立验证因素，固定验收口径并实现；实现任务使用独立worktree，主任务独占公共接口、依赖和远程。
+- [ ] 静态检查与纯编译，在授权Linux机器运行正确性/互通/计量回归及相邻版本AB/BA/AB对照。
+- [ ] 6.3 Astra Ultra交叉审计、依据完整结果保留或撤回因素，记录尚未完成的soga最终对照。
+- [ ] 清理本轮隔离进程、核验原服务与文件不变、交付代码证据并同步GitHub。
+- runtime_events：6.3 Astra Ultra，独立worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-153927/runtime_events，branch codex/20261231-153927/runtime_events，base4828d27；仅src/main.rs，Tokio显式builder保持默认配置仅event_interval=8。fmt、bin Clippy与--no-run，本机不运行；无前置依赖。
+- rate_fast_path：独立worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-153927/rate_fast_path，branch codex/20261231-153927/rate_fast_path，同base；仅src/server.rs、src/server_tests.rs。实际选择惰性心跳interval，保留wait_rate的select合作预算和所有本机/共享等待；不实施绕过等待的直接返回。fmt、all-target Clippy与lib --no-run；无前置依赖。
+- C盘余量约1GiB，两任务编译分别使用D:/Codex-builds/soo/20261231-153927下各自同名目录，禁止共享生成物。主任务维护测量端点及计划/远程，子任务只提交[skip ci]，不推送/合并/清理。
 
 ## 当前：全面优于soga与Rust重构授权
 - [x] 用户明确取消吞吐两倍及同速CPU减半要求，允许全部自有代码使用Rust重构。
