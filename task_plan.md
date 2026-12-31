@@ -18,9 +18,9 @@
 - [x] CI、部署说明、发布构建并同步 GitHub。
 
 ## Next Step
-修复SSR测试的Mihomo就绪前置条件：等待固定版本已有post-up完成标志，并保留原TCP/存活/超时检查；完成两路审查、纯编译后在Linux独立复验。Redis完整周期补测通过；16次SSR诊断第16次ConnectionReset失败，原始证据保留。当前五项Rust数据路径因素均完成代码实现及独立48窗，均不满足保留标准；产品src及依赖继续保持11dbab5，不宣称已达到高于soga的最终目标。
+SSR测试的Mihomo就绪修复5c3f15a已两路静态审查并集成4e55321；主仓fmt、全目标Clippy及ssr_mihomo --no-run通过，纯编译CI52975347953进行中。准备在Linux先运行新增默认回归，再执行16次独立新进程TCP/UDP互通，保留原失败证据。Redis完整周期补测通过；16次SSR诊断第16次ConnectionReset失败，原始证据保留。当前五项Rust数据路径因素均完成代码实现及独立48窗，均不满足保留标准；产品src及依赖继续保持11dbab5，不宣称已达到高于soga的最终目标。
 
-SSR静态组合、VMess单流、下载读取、SSR拥有缓冲及VMess直接输出均不合入。SSR拥有缓冲首跑的VMess UDP首包超时、VMess直接输出首跑的SSR early EOF均未定位原因，后续通过不覆盖旧失败。相同5865e46构建的append2九阶段完成，VMess下载吞吐中位−1.25%、上传同速CPU+5.00%，两路复算结论一致。Redis完整周期0d2c197与SSR诊断f956454均已主仓集成、完成两路静态审查和Linux纯编译，等待新的独立运行。保留三帧积压、取消及成功flush后计量，不把复制采样占比当作预期收益。
+SSR静态组合、VMess单流、下载读取、SSR拥有缓冲及VMess直接输出均不合入。SSR拥有缓冲首跑的VMess UDP首包超时、VMess直接输出首跑的SSR early EOF均未定位原因，后续通过不覆盖旧失败。相同5865e46构建的append2九阶段完成，VMess下载吞吐中位−1.25%、上传同速CPU+5.00%，两路复算结论一致。Redis完整周期0d2c197已通过Linux四协议120阶段验收；SSR诊断f956454第16次失败并保留现场。就绪修复等待独立Linux验证，不将测试前置条件缺口直接认定为旧故障根因。保留三帧积压、取消及成功flush后计量，不把复制采样占比当作预期收益。
 
 ## 当前：吞吐领先、CPU允许持平的代码优化
 - [x] 从现有文件核验并更新现行目标；主仓起点182e46b，原实验分支和历史证据保留。
@@ -45,6 +45,8 @@ SSR静态组合、VMess单流、下载读取、SSR拥有缓冲及VMess直接输�
 - ssr_interop_diagnostics：base5865e469，branch codex/20261231-203628/ssr_interop_diagnostics，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-203628/ssr_interop_diagnostics；仅tests/ssr_mihomo.rs，补首轮early EOF的阶段/字节/原始错误/Mihomo日志与后台监督，不改协议、随机性、负载或超时，不加重试。f956454通过root和6.3审查，主仓集成1a7c89f，纯编译CI52967074949；独立16次新进程诊断遇首错即停，运行仅Linux且排在append2性能后，结果不作性能值。
 - Redis完整周期补强0d2c197已主仓集成1fb6fed，纯编译CI52965773754成功，正常ELF仍与11db基线一致；新独立运行baseline-redis-recovery-3，原两轮证据保留。主仓两次集成后的fmt、全目标Clippy、相应测试--no-run通过，未执行本机运行测试。
 - ssr_peer_readiness：base534473b76d5da92214ac176b47d1e34d76956e39，branch codex/20261231-213351/ssr_peer_readiness，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-213351/ssr_peer_readiness；仅tests/ssr_mihomo.rs。固定Mihomo源已确认监听先于Running，使用post-up进程专属标志修复测试前置条件，不修改产品、客户端或业务重试。原10秒/40ms及负载不变，Linux才运行；作者profiling_build，6.3审查，主任务独占CI/远程/集成。不得据源码分支直接认定第16RST及首次EOF根因。
+
+- inbound_nagle：base4e5532192cf1d85a6fae39c3a1b2a4b3c8038861，branch codex/20261231-214700/inbound_nagle，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-214700/inbound_nagle。仅src/server.rs接入connection的TCP_NODELAY从true改false；目标socket不改，不改帧、flush、计量、限速或配置。11db普通IO下载的Mihomo读空及细粒度交付为线索，不认定根因、不知道soga选项；必须独立正确性、互通、正常release UDP、限速及相同48窗验收，握手/小包p95/半关闭不退步。profiling_build仅实现编译提交，6.3静态审查，主任务远程测量。D:/Codex-builds/soo/20261231-214700/inbound_nagle独立target；不直接合入main。
 
 ## 当前：新目标首轮代码优化
 - [x] 读取项目要求、现行目标及最近采样/独立因素结论；起点4828d278deb34c9fd4803cd1a0c37adb906e4fed，工作区干净。

@@ -378,3 +378,5 @@
 - Redis3完整周期实测通过，126.2935秒、120阶段，四配置重启观察5012/5008/5011/5010ms且各1空心跳，无新增非空用户批次，同账本及清理通过。26成员归档537747505b5ebb608834b46e2d97e27980c4c4fcd93387e56bde20757a7f17d2经root及独立审查；21条业务用户数组包含12正量/9零量，实际合计324020字节/向，不扩大为长期、UDP或正常产品ELF验收。
 - SSR诊断16次前15通过，第16在SOCKS成功951us后ConnectionReset104，写端本地接受524288/读0，未记录SSRaccepted/auth或echo，未到UDP。166成员归档c0f6d4ef6d91108a8f3060def907398b5e93b348b5ba7d80c2d44afe5842b22b两路核验；原4/6与/proc无残余。它与最早UnexpectedEof分别保留，不认定同因。固定Mihomo ca6e5aa及1051源码归档一致：监听先于Running，nonRunning普通SOCKS可无警告关闭；明确测试就绪缺口，启动独立readiness修复，不推断失败实际状态。
 - 本地检查中PowerShell通配符作为rg路径产生os123，后改用目录加glob；静态读取ELF含不可GBK输出字符，后限制ASCII/JSON输出；未执行本机产品。未找到源码时通过rg发现既有Clash.Meta worktree及归档，读取精确路径后核验，未推断客户端版本。
+
+- SSR就绪修复5c3f15a通过root与6.3固定提交审查，集成4e55321并同步GitHub；本机fmt、全目标Clippy、ssr_mihomo --no-run退出0。Linux纯编译52975347953启动。独立ssr-peer-readiness运行计划为1默认helper回归加16次exact忽略项，原10秒启动限与业务负载不变、无重试；准备脚本AST检查通过。读取时确认opt6_stages.py只存在既有证据子目录，未以不存在根路径推断实现。
