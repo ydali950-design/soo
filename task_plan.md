@@ -23,9 +23,9 @@
 
 ## 当前：TCP与Fat LTO独立验收
 
-- [ ] 主任务核验原4服务6文件、旧构建及完整进程状态；nagle2复用cc9347b独立10阶段，使用已验ssrrecv-tools、48窗AB/BA/AB，无业务重试。
-- [ ] build_resources：base19fddb3ce2781225be90b91111bd21efe4741dfe，branch codex/20270101-003908/build_resources，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20270101-003908/build_resources。仅tests/performance_ab/build_test_bundle.py及新增build_resources.md，记录分阶段编译资源，保留纯编译及完整失败语义。vmess_cutover_audit实现，6.3审查，主任务统一集成并安排Thin/Fat构建；不修改Cargo或远端。
-- [ ] 根任务独立Fat worktree，基于已集成编译测量器，仅Cargo.toml thin→fat。Thin/Fat使用同一采集器及工具链分别正常release构建、绑定字节身份；不同CI runner的单次编译资源不作强因果结论。
+- [x] nagle2复用cc9347b完成独立10阶段、48窗AB/BA/AB，无业务重试。归档703成员、三路复核与13 unit/4服务6文件/进程现场通过。吞吐及SSR新建尾延迟回退，不合入；见docs/PERFORMANCE_TCP_NODELAY.md。
+- [x] build_resources：base19fddb3ce2781225be90b91111bd21efe4741dfe，branch codex/20270101-003908/build_resources，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20270101-003908/build_resources。仅tests/performance_ab/build_test_bundle.py及新增build_resources.md，记录分阶段编译资源，保留纯编译及完整失败语义。vmess_cutover_audit实现，root/6.3/独立审查后集成a575f45。
+- [x] 根任务独立Fat worktree，Thin a0d31f9、Fat908531e仅Cargo.toml thin→fat。纯编译53002415034/53002504263两包各243成员/216源码/18ELF逐项核验；同工具链、命令和并发元信息，正常release与test_product隔离。新Thin仍为9c959，Fat983b288f。两个CI runner单次资源仅作描述。
 - [x] SSR初始化只读核查：同帧同key两次初始化属实，成熟库支持未update初态Clone；现采样初始化9/582 inclusive、1 exclusive，不宣称主要瓶颈。本轮不叠加SSR产品改动。
 - [ ] 两因素分别Linux完整功能、互通、UDP、限速及48窗，独立复算四向指标和同速资格；有保留价值才扩展容量/正式soga验收。
 - [ ] 整理报告及原始证据，核验退出/原服务，按实际结果决定集成并同步GitHub。
