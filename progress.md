@@ -269,3 +269,8 @@
 - 用户明确三项优先任务，已读取适用技能/工程约束；两个独立worktree已创建并附加聊天。6.3负责VMess容量回收，另一任务负责完整IO测量工具。
 - 发现旧profile workflow执行产品--version，已移除并在构建身份记录product_executed=false。旧IO仅退出事件，无法证明短写，等待现场tracepoint格式补齐。
 - 一次辅助读取引用不存在opt3_prepare.py；已列出实际文件，精确路径为opt3_remote_prepare.py，未据缺失推断行为。
+
+- 新现场快照确认原4服务/6文件未变；正式11db二进制9c959082…8e55f一致。当前纯编译诊断工作流52914004797成功，1bd5c82的src/Cargo与11db相同；符号ELF92797473…a430已上传隔离目录。
+- 16种syscall进入/退出tracepoint及3种调度格式已保存。合成pipe/socket探针134事件成功，提供新解析器精确样本；尚未把它记为产品采样。
+- 容量回收dd033eac已审查集成为3679867，只有VMess读侧和3项测试；fmt/all-target Clippy通过，运行测试0。连续3个小帧后缩容策略仍待测试机验收。
+- capacity_measurement：branch codex/20261231-141046/capacity_measurement，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-141046/capacity_measurement，base9f2257d。仅新增tests/performance_ab/capacity_transition.py及专属说明/测试，不改其他共享文件；静态AST检查，真实运行交主任务。三轮主序列0/64/256/0与独立64关闭试次，逐段记录小请求转换和大小交替。
