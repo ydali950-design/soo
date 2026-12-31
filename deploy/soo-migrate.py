@@ -54,6 +54,12 @@ PROPERTIES = ('Id', 'LoadState', 'ActiveState', 'SubState', 'MainPID',
               'RootDirectory', 'RootImage', 'PrivateNetwork', 'DynamicUser',
               'NetworkNamespacePath', 'TriggeredBy', 'NRestarts', 'Result',
               'ExecMainCode', 'ExecMainStatus')
+# systemd 252 omits these empty D-Bus arrays even with show --all:
+# EnvironmentFiles: a(sb); command properties: a(sasbttttuii).
+# No scalar identity or launch property receives a missing-value default.
+EMPTY_ARRAY_PROPERTIES = frozenset(('EnvironmentFiles', 'ExecCondition', 'ExecReload',
+                                    'ExecStart', 'ExecStartPre', 'ExecStartPost',
+                                    'ExecStop', 'ExecStopPost'))
 FIXED_ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C', 'LC_ALL': 'C'}
 CANCELLED = False
 
@@ -182,6 +188,8 @@ def systemd(unit):
         result = dict(line.split('=', 1) for line in r.stdout.decode().splitlines() if '=' in line)
     except (UnicodeError, ValueError):
         raise MigrationError('systemd_reply_invalid') from None
+    for key in EMPTY_ARRAY_PROPERTIES - set(result):
+        result[key] = ''
     require(set(PROPERTIES) <= set(result), 'systemd_properties_missing')
     require(r.returncode == 0 or result['LoadState'] == 'not-found', 'systemd_query_failed')
     return {key: result[key] for key in PROPERTIES}
@@ -435,6 +443,7 @@ def source_snapshot(unit, process):
             and properties['MainPID'] == str(process['pid']), 'source_not_running')
     require(properties['Type'] in ('simple', 'exec') and properties['KillMode'] == 'control-group',
             'source_service_type_unsupported')
+    require(bool(properties['ExecStart']), 'source_execstart_missing')
     require(properties['UnitFileState'] in ('enabled', 'disabled'), 'source_enable_state_unsupported')
     for key in ('DropInPaths', 'Environment', 'EnvironmentFiles', 'PassEnvironment', 'UnsetEnvironment',
                 'ExecStartPre', 'ExecStartPost', 'ExecStop', 'ExecStopPost', 'ExecCondition', 'ExecReload',
@@ -746,7 +755,8 @@ def target_unit_unchanged(item):
     require(props['Id'] == item['target_unit'] and props['LoadState'] == 'loaded'
             and props['FragmentPath'] == item['target_unit_path']
             and not props['DropInPaths'] and props['User'] == props['Group'] == 'soo'
-            and props['Type'] == 'simple' and props['KillMode'] == 'control-group',
+            and props['Type'] == 'simple' and props['KillMode'] == 'control-group'
+            and props['ExecStart'] and props['ExecStartPre'],
             'target_unit_semantics_changed')
     for key in ('Environment', 'PassEnvironment', 'UnsetEnvironment', 'ExecStartPost',
                 'ExecStop', 'ExecStopPost', 'ExecCondition', 'ExecReload', 'RootDirectory',

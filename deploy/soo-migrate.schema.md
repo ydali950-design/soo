@@ -2,6 +2,8 @@
 
 工具为 Linux Python 3.9+ 标准库单文件，须 root、systemd、统一 cgroup v2、可读 `/proc` 和 journal；拒绝 Python `-O`。不自动翻译 soga 配置，不执行面板修改，不打印配置正文、凭据、完整 argv 或子进程输出。运行验收必须在授权 Linux 上完成；静态检查不能替代运行验收。
 
+兼容 systemd 252 的空数组输出：`EnvironmentFiles`（D-Bus `a(sb)`）和 `ExecCondition/ExecReload/ExecStart/ExecStartPre/ExecStartPost/ExecStop/ExecStopPost`（`a(sasbttttuii)`）可能在 `systemctl show --all` 中省略，仅这八项按空值处理，已有非空值原样保留。全部标量属性仍须返回。实际源服务的 `ExecStart`、已加载新服务的 `ExecStart` 和 `ExecStartPre` 必须非空，并继续验证原始 unit、有效启动钩子及运行 argv；不存在的目标 unit 不会被误判为运行服务。
+
 ## CLI 与映射
 
 ```sh
