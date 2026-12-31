@@ -19,18 +19,18 @@
 
 ## Next Step
 
-用户已授权开始优化验证。本轮并行实施SSR接收帧复用与普通性能夹具的Mihomo就绪等待；先在Linux验证夹具及旧基线，再对独立SSR因素做正确性、三轮性能和容量转换验收。保留原Nagle失败，不叠加Nagle/Fat LTO，协议认证与成功flush后计费不变。
+本轮SSR接收帧复用、测量夹具就绪及shoes参考回归均已完成实现、Linux验证和独立复核。SSR因素因性能代价不合入，保留分支及全部证据；夹具和两项回归已集成，正常产品二进制未变。详见docs/PERFORMANCE_SSR_RECEIVE_FRAME.md、docs/SHOES_REFERENCE.md。当前全面高于soga的目标仍未达成；原Nagle失败保留，新夹具下的独立复测及Fat LTO尚未执行，不作为本轮成果。
 
 ## 当前：参考实现后的优化验证
 
 - [x] 核对1812e7ea3fb1ee09eed61cf52d1b3ef1a17f0411干净基线、原失败证据及精确接口，读取四项Skill和项目要求。
-- [ ] ssr_receive_frame：仅src/ssr/stream.rs及内部测试，复用通过头部MAC和长度校验后的frame容量。base1812e7e，branch codex/20261231-222844/ssr_receive_frame，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-222844/ssr_receive_frame；作者profiling_build。独立target D:/Codex-builds/soo/20261231-222844/ssr_receive_frame，fmt、all-target Clippy、测试--no-run，本机不运行。
+- [x] ssr_receive_frame：仅src/ssr/stream.rs及内部测试，复用通过头部MAC和长度校验后的frame容量。base1812e7e，branch codex/20261231-222844/ssr_receive_frame，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-222844/ssr_receive_frame；作者profiling_build。独立target D:/Codex-builds/soo/20261231-222844/ssr_receive_frame，fmt、all-target Clippy、测试--no-run，本机不运行。af2bf704完成Linux11阶段和三路复算，不合入，独立分支保留。
 - [x] performance_peer_readiness：仅tests/performance_ab/run.py、auxiliary.py、新增test_mihomo_readiness.py及专属说明。修复两处仅等待TCP监听的前置条件，保留等待预算、业务负载和错误，不重试业务。base1812e7e，branch codex/20261231-222844/performance_peer_readiness，作者vmess_cutover_audit；8d4d5e5经审查集成5f3fb7a，6项helper在Linux通过。新工具保存在独立ssrrecv-tools目录，原失败及工具不覆盖。
 - [x] 6.3 Astra Ultra独立设计/固定提交审查；主任务独占Cargo、计划、集成、CI及测试机。两实现任务无共享写入，不得推送、合并、清理或操作远端。
 - [x] 新增shoes参考：固定25ad9812d48e6dc100a887c9813ae7b6e839f90e，三路只读核对VMess、copy/splice、测试、计量、依赖及许可，形成docs/SHOES_REFERENCE.md；未执行或复制外部代码。
-- [ ] relay_backpressure_tests：base5f3fb7a，branch codex/20261231-230500/relay_backpressure_tests，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-230500/relay_backpressure_tests。仅src/server_tests.rs、tests/server.rs，沿soo现有helper独立实现下载Pending flush成功/失败计量屏障、TLS半关闭后活跃反向慢响应跨idle窗；不复制外部源码、不改产品。vmess_cutover_audit实现，6.3静态复审，独立D盘target仅编译，Linux执行排在当前测量之后。
-- [ ] 在Linux验证工具变更和旧基线连接；原数据不覆盖。SSR因素完整正确性通过后，执行48窗、定速CPU/双口径p95/RSS及容量0/64/256/0和大转小验收。
-- [ ] 两路复算，收益且无回退才集成产品，否则保留独立提交与失败证据。对soga结论只取正式四向对照。
+- [x] relay_backpressure_tests：base5f3fb7a，branch codex/20261231-230500/relay_backpressure_tests，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-230500/relay_backpressure_tests。仅src/server_tests.rs、tests/server.rs，沿soo现有helper独立实现下载Pending flush成功/失败计量屏障、TLS半关闭后活跃反向慢响应跨idle窗；不复制外部源码、不改产品。vmess_cutover_audit实现，6.3静态复审，d2c9440集成555c466；纯编译CI52987475071后在Linux运行16目标223通过/35忽略，两新测试实际ok，两路归档核验通过。
+- [x] 在Linux验证工具变更和旧基线连接；原数据不覆盖。SSR因素225默认、2互通、正常VMess12包/SSR3包UDP、4组限速、48窗及12次0/64/256/0容量转换完成。
+- [x] 三路复算：48窗24配对、8/12同速配对合格，SSR上传吞吐−0.26%、下载+1.87%，64连接p95及连接增长RSS有代价，拒绝合入；原4服务6文件和全部进程清理核验通过。未运行新的soga对照。
 - 计划首次补丁因现文件标题后没有空行匹配失败，无内容写入；读取原文后按标题精确更新。
 
 ## 上轮状态

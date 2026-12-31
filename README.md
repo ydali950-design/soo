@@ -166,6 +166,8 @@ Linux 对应命令为 `SOO_TEST_MIHOMO=/absolute/path/to/mihomo cargo +1.96.0 te
 
 [shadowsocks-rust参考评估](docs/SHADOWSOCKS_RUST_REFERENCE.md)已固定上游源码并完成交叉审查，列出缓冲、部分写入、半关闭及构建配置的适用范围；保留soo现有协议与成功flush后计费。独立TCP选项试验在旧基线SSR限速连接检查中断，尚无性能结果，详见[运行验收记录](docs/PERFORMANCE_RELEASE_ACCEPTANCE.md)。
 
-[shoes参考评估](docs/SHOES_REFERENCE.md)核对了其VMess、复制缓冲、背压测试、依赖及许可。当前只做实现对照；其延迟flush、流计数和裸TCP零拷贝不能直接替换soo的成功flush后计费及加密转发路径。
+[shoes参考评估](docs/SHOES_REFERENCE.md)核对了其VMess、复制缓冲、背压测试、依赖及许可，已独立补充下载flush计费屏障、TLS半关闭后持续反向响应两项回归；Linux默认223项通过，正常产品二进制未变。其延迟flush、流计数和裸TCP零拷贝不能直接替换soo的成功flush后计费及加密转发路径。
+
+[SSR接收帧复用实验](docs/PERFORMANCE_SSR_RECEIVE_FRAME.md)完成48性能窗、12次容量转换及三路复核：上传吞吐中位−0.26%、下载+1.87%，64连接小请求p95和连接增长RSS有代价，产品改动不合入。测量夹具就绪修复已合入并实测，全部逐窗/配对/内存记录保留；本轮没有重测soga。
 
 最近同机VMess/SSR对soga三轮实测见[缓冲优化验收报告](docs/PERFORMANCE_BUFFER_REUSE_ACCEPTANCE.md)。SSR上传满载吞吐比soga高25.24%，其余三个方向仍落后；402Mbps合格等速配对中，VMess上传CPU成本降低6.45%，VMess下载和SSR下载增加4.41%、4.12%，SSR上传此速率没有合格配对。VMess 256连接的RSS增量相对上版增加30.32%，代价与收益一起记录。**此为实验优化包，尚未实现全面领先，不替换测试机既有运行节点。** 最新[11dbab5诊断及独立因素报告](docs/PERFORMANCE_11DB_DIAGNOSIS.md)补充新采样、撤回容量策略及SSR取舍，未代替对soga的正式胜负对照。本轮性能验收的运行测试在指定Linux测试机完成，构建使用纯编译流程；常规CI的测试配置未由本次目标调整修改。此前数据见[上一轮验收](docs/PERFORMANCE_OPTIMIZATION_ACCEPTANCE.md)和[原始A/B报告](docs/PERFORMANCE_AB_ACCEPTANCE.md)，复测方法见[压测夹具](tests/performance_ab/README.md)。
