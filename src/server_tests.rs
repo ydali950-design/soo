@@ -593,3 +593,68 @@ async fn download_still_forwards_each_read_without_coalescing() {
     assert_eq!(writer.shutdowns, 1);
     assert_eq!(meter.take(&[]).iter().map(|v| v.d).sum::<u64>(), 4);
 }
+
+#[tokio::test]
+async fn pending_download_flush_blocks_reads_and_bills_only_confirmed_segments() {
+    for lose_peer in [false, true] {
+        let mut reader = ScriptedReader::new([
+            ReadStep::Data(b"ab".to_vec()),
+            ReadStep::Data(b"cde".to_vec()),
+            ReadStep::Eof,
+        ]);
+        let polls = reader.polls.clone();
+        let (stream, mut peer) = tokio::io::duplex(3);
+        let mut writer = tokio::io::BufWriter::with_capacity(8, stream);
+        let lease = relay_lease(0.0, 0.0);
+        let meter = Meter::default();
+        let activity = Activity::new();
+        let mut transfer = std::pin::pin!(pump(
+            &mut reader,
+            &mut writer,
+            false,
+            &lease,
+            &meter,
+            &activity
+        ));
+
+        // The writer accepted both segments. Only "ab" finished flushing;
+        // the pipe holds "abc" and the second flush still owes "de".
+        for _ in 0..2 {
+            assert!(poll_once(transfer.as_mut()).is_pending());
+            assert_eq!(polls.load(Ordering::Relaxed), 2);
+        }
+        let confirmed = |d| crate::model::Traffic {
+            user_id: 8,
+            u: 0,
+            d,
+        };
+        assert_eq!(meter.take(&[]), [confirmed(2)]);
+
+        let receive = async move {
+            let mut prefix = [0; 3];
+            peer.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(&prefix, b"abc");
+            if lose_peer {
+                drop(peer);
+            } else {
+                let mut rest = Vec::new();
+                peer.read_to_end(&mut rest).await.unwrap();
+                assert_eq!(rest, b"de");
+            }
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(biased; transfer, receive)
+        })
+        .await
+        .unwrap();
+        if lose_peer {
+            assert!(matches!(result, Err(Error::Io)));
+            assert_eq!(polls.load(Ordering::Relaxed), 2);
+            assert!(meter.take(&[]).is_empty());
+        } else {
+            result.unwrap();
+            assert_eq!(polls.load(Ordering::Relaxed), 3);
+            assert_eq!(meter.take(&[]), [confirmed(3)]);
+        }
+    }
+}
