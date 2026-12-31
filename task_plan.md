@@ -27,9 +27,9 @@
 - [x] 明确单/多实例发现和输入合同；审查stop/start、环境/相对路径、账本及回滚边界。inspect/prepare/apply/rollback固定CLI，显式审阅配置映射，统一soo命名；不扩大源监听范围或改变vless协议，状态写前落盘，异常逆序恢复。
 - soo_migration：base3d39082f777e65f06993017cd681e30dadc69042，branch codex/20270101-021951/soo_migration，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20270101-021951/soo_migration。profiling_build仅写deploy/soo-migrate.py及soo-migrate.schema.md，本机仅AST/静态；root负责文档、测试、远端和集成。无产品改动，实施后6.3只读审计。
 - soo_migration_tests：同base，branch codex/20270101-021951/soo_migration_tests，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20270101-021951/soo_migration_tests。vmess_cutover_audit仅写tests/deploy/migrate_acceptance.py及专属说明；真实soga/soo、双面板、Mihomo本地TCP回显，成功/拒绝/漂移/故障/中断/回滚黑箱验收。主任务独占Linux并核对原4服务6文件；本机只静态。
-- [ ] 实现迁移脚本、示例和说明，独立审计；不得以字符串替换伪造功能兼容。
-- [ ] Linux隔离环境验证预检拒绝、全量成功、启动失败回滚、中断恢复和已有soo保护；不改变原4服务6文件。
-- [ ] 同步GitHub并交付可下载脚本和准确执行命令，明确未覆盖的环境。
+- [x] 实现迁移脚本、示例和说明，6.3固定版本独立审计；不以字符串替换伪造功能兼容。ae92d52修复systemd启动记录误判，Linux13项解析/身份边界检查已通过，等待五组全流程。
+- [x] Linux隔离环境五组全流程及13项解析/身份检查通过；原4服务6文件不变。24连接（新soo5、旧soga19）、48次回显；八份账本身份保持、部分回滚重试不重复启动。原始归档两路独立核验通过，详见docs/SOO_MIGRATION_ACCEPTANCE.md。
+- [x] 完成交付文档、版本清单和D盘打包流程；固定实测脚本与Linux产品字节，最终文档经6.3复审。交付产物与校验回执位于D:/Codex-builds/soo/20270101-021951/delivery，源码提交同步origin/main；未覆盖环境在验收记录列明。
 
 ## 已完成：TCP与LTO交付结论
 

@@ -51,6 +51,8 @@ cargo +1.96.0 build --release --locked
 
 主配置使用与soga相同的逐行 `key=value` 格式。选择 [VMess示例](examples/soo.conf)、[SSR示例](examples/soo-ssr.conf) 或 [Trojan示例](examples/soo-trojan.conf)，保存为 `soo.conf`。完整字段、Redis开关和兼容边界见 [平铺配置说明](docs/FLAT_CONFIG.md)，安装步骤见 [deploy/README.md](deploy/README.md)。示例域名使用 `.invalid`，必须替换为自己的面板和节点配置。
 
+替换正在运行的soga，可使用[soo迁移脚本](deploy/MIGRATE.md)，支持整批预检、配置备份、逐实例切换和逆序回滚。新服务和配置统一使用soo名称，保留原soga用于回滚；先按功能差异整理配置。
+
 ```ini
 type=sspanel-uim
 api=webapi

@@ -1,5 +1,7 @@
 # 核验事实
 
+- 迁移现场systemd252：ExecStart含启动声明与执行元数据。enable/disable隐含daemon-reload可清空其他运行服务的start_time/pid记录，而/proc与InvocationID不变；单加--no-reload会导致UnitFileState缓存错误，不能直接用该选项修复。已采受控正常/no-reload对照；ae92d52完整解析八字段，保持实际/proc与InvocationID等身份检查，第六轮五组与13项边界验收通过。
+
 - 迁移脚本前置核验：现有deploy仅手工systemd安装，无可交付安装/迁移脚本；soo check --config只检查本地配置/路由/TLS，不联系面板或创建账本。原soga配置未知/未实现字段会拒绝，不能直接改名后启动；BT、SSR设备数、在线IP流量门槛为已记录差异。
 - 新需求提供脚本供用户执行，不等于授权本轮切换现有测试节点。产品已有两个soo实例，原soga保留回滚；本轮运行验证使用隔离临时实例。首次搜索范围包含旧依赖归档输出过多，后续限定deploy、docs、精确私有迁移目录。
 
