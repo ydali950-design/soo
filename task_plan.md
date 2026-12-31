@@ -18,7 +18,7 @@
 - [x] CI、部署说明、发布构建并同步 GitHub。
 
 ## Next Step
-串行执行Redis完整周期补测与16次独立SSR诊断，原始失败保留；之后封存全部证据、独立审计、同步报告和清理已集成工作树。当前五项Rust数据路径因素均完成代码实现及独立48窗，均不满足保留标准；产品src及依赖继续保持11dbab5，不宣称已达到高于soga的最终目标。
+修复SSR测试的Mihomo就绪前置条件：等待固定版本已有post-up完成标志，并保留原TCP/存活/超时检查；完成两路审查、纯编译后在Linux独立复验。Redis完整周期补测通过；16次SSR诊断第16次ConnectionReset失败，原始证据保留。当前五项Rust数据路径因素均完成代码实现及独立48窗，均不满足保留标准；产品src及依赖继续保持11dbab5，不宣称已达到高于soga的最终目标。
 
 SSR静态组合、VMess单流、下载读取、SSR拥有缓冲及VMess直接输出均不合入。SSR拥有缓冲首跑的VMess UDP首包超时、VMess直接输出首跑的SSR early EOF均未定位原因，后续通过不覆盖旧失败。相同5865e46构建的append2九阶段完成，VMess下载吞吐中位−1.25%、上传同速CPU+5.00%，两路复算结论一致。Redis完整周期0d2c197与SSR诊断f956454均已主仓集成、完成两路静态审查和Linux纯编译，等待新的独立运行。保留三帧积压、取消及成功flush后计量，不把复制采样占比当作预期收益。
 
@@ -44,6 +44,7 @@ SSR静态组合、VMess单流、下载读取、SSR拥有缓冲及VMess直接输�
 - vmess_output_append：base1ef4875de67faff030f278f7f616f239174126ef，branch codex/20261231-190048/vmess_output_append，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-190048/vmess_output_append；仅src/vmess/stream.rs、src/vmess/tests.rs、tests/vmess_codec.rs。使用锁定aws-lc-rs 1.20.0既有seal_out_of_place_append接口减少加密前整帧复制，不改算法、nonce、AAD、序号、长度、随机padding或flush计量。基于已读取源码和11db复制包含样本10/469的线索，不将其当主因或预期收益。无实现依赖，主任务测量现有下载/SSR因素期间仅本地静态和编译；D:/Codex-builds/soo/20261231-190048/vmess_output_append独立输出。运行必须排在现有因素之后，沿用相同48窗和完整保留口径，禁止叠加未验收因素。
 - ssr_interop_diagnostics：base5865e469，branch codex/20261231-203628/ssr_interop_diagnostics，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-203628/ssr_interop_diagnostics；仅tests/ssr_mihomo.rs，补首轮early EOF的阶段/字节/原始错误/Mihomo日志与后台监督，不改协议、随机性、负载或超时，不加重试。f956454通过root和6.3审查，主仓集成1a7c89f，纯编译CI52967074949；独立16次新进程诊断遇首错即停，运行仅Linux且排在append2性能后，结果不作性能值。
 - Redis完整周期补强0d2c197已主仓集成1fb6fed，纯编译CI52965773754成功，正常ELF仍与11db基线一致；新独立运行baseline-redis-recovery-3，原两轮证据保留。主仓两次集成后的fmt、全目标Clippy、相应测试--no-run通过，未执行本机运行测试。
+- ssr_peer_readiness：base534473b76d5da92214ac176b47d1e34d76956e39，branch codex/20261231-213351/ssr_peer_readiness，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-213351/ssr_peer_readiness；仅tests/ssr_mihomo.rs。固定Mihomo源已确认监听先于Running，使用post-up进程专属标志修复测试前置条件，不修改产品、客户端或业务重试。原10秒/40ms及负载不变，Linux才运行；作者profiling_build，6.3审查，主任务独占CI/远程/集成。不得据源码分支直接认定第16RST及首次EOF根因。
 
 ## 当前：新目标首轮代码优化
 - [x] 读取项目要求、现行目标及最近采样/独立因素结论；起点4828d278deb34c9fd4803cd1a0c37adb906e4fed，工作区干净。
