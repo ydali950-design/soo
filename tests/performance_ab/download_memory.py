@@ -174,9 +174,13 @@ def measure(base, directory, driver, pids, port, target, check):
     def window(name, count):
         before = checkpoint(count)
         points = aux.sample_stage(base, pids, WINDOW, INTERVAL)
-        after = checkpoint(count)
         path = directory / f"{name}-window.json"
-        groups.write_json(path, {"before": before, "samples": points, "after": after})
+        evidence = {"before": before, "samples": points, "after": None}
+        groups.write_json(path, evidence)
+        evidence["after"] = checkpoint(count)
+        completed = path.with_suffix(".json.tmp")
+        groups.write_json(completed, evidence)
+        completed.replace(path)
         check()
         require(len(points) == WINDOW / INTERVAL, "incomplete_window")
         for row in points:
