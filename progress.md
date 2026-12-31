@@ -380,3 +380,9 @@
 - 本地检查中PowerShell通配符作为rg路径产生os123，后改用目录加glob；静态读取ELF含不可GBK输出字符，后限制ASCII/JSON输出；未执行本机产品。未找到源码时通过rg发现既有Clash.Meta worktree及归档，读取精确路径后核验，未推断客户端版本。
 
 - SSR就绪修复5c3f15a通过root与6.3固定提交审查，集成4e55321并同步GitHub；本机fmt、全目标Clippy、ssr_mihomo --no-run退出0。Linux纯编译52975347953启动。独立ssr-peer-readiness运行计划为1默认helper回归加16次exact忽略项，原10秒启动限与业务负载不变、无重试；准备脚本AST检查通过。读取时确认opt6_stages.py只存在既有证据子目录，未以不存在根路径推断实现。
+
+- SSR readiness17/17通过，175成员归档cecd3f98d9c93b3515f4a2ad71f0c0825c8104da7c6a6e95a46aeb085071368f，主任务及独立审查逐案核实际业务和完整执行身份。两次端口先被轮询观察到，差约41ms不作实际Running时差或旧故障根因。18 unit inactive/PID0空cgroup、原4/6和完整/proc清理通过。4个已完全集成且干净worktree非强制移除，保留分支及未集成实验。
+- 入站TCP因素cc9347b仅set_nodelay true→false，root与6.3固定SHA审查，全部静态/测试编译通过；CI52976317007成功，230成员/203源码/18ELF两路身份核验，normal a7c9387e8881bf059b5491419566d67981c74f3e3747c92f583da4974c2fca67。两协议库级测试ELF各自与readiness包相同，不能据它们声称覆盖新入站选项；等待正常产品实测。
+- 用户提供shadowsocks-rust参考，已浏览官方仓库并只读clone至D盘，固定5ba1f03a5fc2b5a3d9923322896c0fba3278ff74。6.3与独立审查对照TCP写入/flush、UDP缓冲/队列与MIT许可；原始外部源码不进入soo仓库，不执行外部构建或测试。
+- 参考评估完成并记录docs/SHADOWSOCKS_RUST_REFERENCE.md，经6.3交叉审查修正范围：正常release UDP仅VMess12包；此前被否决的读取扩大是下载64800字节因素，不误含当前上传合并。SSR接收frame复用与Thin→Fat已核最小改动和独立验收要求，尚未实施，不宣称收益。
+- Nagle九阶段已运行并在第5限速阶段失败：221默认、2互通、12包VMess正常产品UDP通过；VMess旧/新两组限速完成，随后旧基线SSR无限制伴随首探针EOF，容量后target_live_count仅1/预期2。SSR改动版及48性能窗未运行。236成员失败归档a57f0a6830ca7155cf9145ed00cf18c3098b56d9b4eb0a294af4b37509d01a14完整保留，原4/6与完整/proc清理通过；不归因于新socket选项或已确认启动竞态，不将两行valid当完整限速验收。
