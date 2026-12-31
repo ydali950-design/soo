@@ -354,6 +354,42 @@ async fn trusted_tls_tcp_half_close_and_payload_accounting() {
     assert_eq!((values[0].u, values[0].d), (10, 9));
     f.finish().await;
 }
+
+#[tokio::test]
+async fn active_download_outlives_the_idle_window_after_tls_half_close() {
+    let f = Fixture::new(false, 1).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let backend = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut input = Vec::new();
+        stream.read_to_end(&mut input).await.unwrap();
+        assert_eq!(input, b"half-close");
+        // Start only after upstream EOF. Each gap is shorter than the idle window.
+        for &byte in b"reply" {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            stream.write_u8(byte).await.unwrap();
+        }
+        stream.shutdown().await.unwrap();
+    });
+    let mut client = f.connect().await;
+    request(&mut client, &f.credential, 1, target).await;
+    client.write_all(b"half-close").await.unwrap();
+    client.shutdown().await.unwrap();
+    let start = tokio::time::Instant::now();
+    let mut output = Vec::new();
+    timeout(Duration::from_secs(4), client.read_to_end(&mut output))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(start.elapsed() > Duration::from_secs(1));
+    assert_eq!(output, b"reply");
+    backend.await.unwrap();
+    let values = f.state.meter.take(&[]);
+    assert_eq!(values.len(), 1);
+    assert_eq!((values[0].user_id, values[0].u, values[0].d), (7, 10, 5));
+    f.finish().await;
+}
 #[tokio::test]
 async fn udp_multiple_targets_preserve_source_and_count_only_payload() {
     let f = Fixture::new(false, 5).await;
