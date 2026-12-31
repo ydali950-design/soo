@@ -31,7 +31,7 @@ sudo python3 deploy/soo-migrate.py rollback --transaction /var/lib/soo-migrate/T
 
 映射必须完整覆盖本次发现的所有运行中 soga。`inspect` 同时扫描 systemd running services 和 `/proc/*/exe`，basename 必须精确为 `soga`；任何未归属支持的 systemd 服务的 soga 都会阻塞。源配置须显式通过 `-c` 指定，支持 `-b/-w/-r/-d` 单值附加文件，但附加文件必须为空；未知参数、应用环境覆盖、子进程、自定义环境文件、drop-in、复杂启动钩子、别名和非 enabled/disabled 状态均明确拒绝。源服务支持直接 ExecStart 和 `%i/%n`，不解释 shell。非空附加文件须先人工迁移其语义，本工具不忽略它们。
 
-源、目标必须显式 `type=sspanel-uim`、`api=webapi`、`server_type` 和 `node_id`。支持的协议字段为 `v2ray`、`ssr`、`trojan`；出现 `vless` 时只能为 `false`。配置必须通过真实 `soo check --config`，不以 Python 解析代替产品校验；check 以专用 soo 用户执行，不访问面板。目标配置原始字节保持不变，`cert_file`、`key_file`、`soo_routes` 必须为可信绝对路径，外部文件冻结摘要。源/目标 Config::scope、协议、node_id 必须相同。
+源、目标必须显式 `type=sspanel-uim`、`api=webapi`、`server_type` 和 `node_id`。支持的协议字段为 `v2ray`、`ssr`、`trojan`；`server_type=v2ray`出现 `vless` 时只能为 `false`。配置必须通过真实 `soo check --config`，不以 Python 解析代替产品校验；check 以专用 soo 用户执行，不访问面板。目标配置原始字节保持不变，`cert_file`、`key_file`、`soo_routes` 必须为可信绝对路径，外部文件冻结摘要。源/目标 Config::scope、协议、node_id 必须相同。
 
 保持产品 scope 原算法：`SHA256(webapi_url.rstrip('/') + '\n' + 十进制 node_id)`。另按 URL scheme、规范 IP 或小写 DNS 主机、有效端口和 node_id 生成 endpoint 身份，检测主机大小写或默认端口不同写法造成的重复。只支持 ASCII HTTP/HTTPS 根路径，无用户信息、查询、片段、尾点 DNS、非规范 IPv4 或歧义编码。**不同域名指向同一面板无法靠该规则识别，须人工确认别名没有重复节点。** 不修改配置 URL 或账本 scope。
 
@@ -68,7 +68,7 @@ sudo python3 deploy/soo-migrate.py rollback --transaction /var/lib/soo-migrate/T
 
 账本去重同时覆盖映射和已运行 soo 的 scope、endpoint、显式及默认账本，连同 `.lock/-journal/-wal/-shm` 旁文件。任何本次目标显式账本或默认 `traffic-<scope>.db` 已存在都拒绝；不自动删除、搬移、重放或清空账本。已有 soo 仅支持精确 `run --config PATH` 或 `run -c PATH`、可信 `.conf`；其他格式明确阻塞，需人工整理。
 
-apply 按映射顺序逐个切换。每个写入/服务操作前先 fsync intent；每项停旧前重新核对源 PID/start_ticks/InvocationID/文件、目标单元与外部文件。确认旧服务 PID/cgroup/监听释放及停止结果后才启新。新 unit 使用 `Conflicts` 和 `Before` 指向旧 unit；`Restart=on-failure`、`RestartSec=5s`，接入低端口只授予 `CAP_NET_BIND_SERVICE`。
+apply 按映射顺序逐个切换。每个服务操作和每组安装操作前先 fsync intent，并非每个物理文件写入都有独立事件；每项停旧前重新核对源 PID/start_ticks/InvocationID/文件、目标单元与外部文件。确认旧服务 PID/cgroup/监听释放及停止结果后才启新。新 unit 使用 `Conflicts` 和 `Before` 指向旧 unit；`Restart=on-failure`、`RestartSec=5s`，接入低端口只授予 `CAP_NET_BIND_SERVICE`。
 
 就绪预算为 `check_interval + 4 * soo_request_timeout_secs + 30` 秒，缺省分别 60/10。要求同一 MainPID/start_ticks/InvocationID、`NRestarts=0`、ELF 路径/哈希/运行 inode/用户/argv/cgroup、同 Invocation 且同 PID 的 JSON `fields.event` 先 `listening` 再 `panel_sync_ok`，两事件 `fields.node_id` 正确。启动错误事件或监听不符即失败；journal 窗口达到 2000 行即拒绝不完整观察。每项就绪后先 disable 旧，再 enable 新；无论原旧服务是否 enabled，新服务均启用自启动。整个批次提交前再次核对全部目标和停止的源。
 

@@ -19,6 +19,20 @@
 
 ## Next Step
 
+新增任务：交付将现有soga实例迁移为soo的Linux脚本。先核对已观察的systemd/配置/就绪契约，提供预检、备份、逐实例切换和回滚；不实际替换现有运行节点，不静默删除不兼容配置。新软件/服务/配置路径统一soo命名，旧soga仅作为来源及回滚备份。运行验证限授权Linux测试机隔离环境，产品保持本轮已验证Thin基线。
+
+## 当前：soo迁移脚本
+
+- [x] 读取部署模板、CLI、平铺配置契约、现有迁移证据及四项Skill；main起点3d39082，工作区干净。
+- [x] 明确单/多实例发现和输入合同；审查stop/start、环境/相对路径、账本及回滚边界。inspect/prepare/apply/rollback固定CLI，显式审阅配置映射，统一soo命名；不扩大源监听范围或改变vless协议，状态写前落盘，异常逆序恢复。
+- soo_migration：base3d39082f777e65f06993017cd681e30dadc69042，branch codex/20270101-021951/soo_migration，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20270101-021951/soo_migration。profiling_build仅写deploy/soo-migrate.py及soo-migrate.schema.md，本机仅AST/静态；root负责文档、测试、远端和集成。无产品改动，实施后6.3只读审计。
+- soo_migration_tests：同base，branch codex/20270101-021951/soo_migration_tests，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20270101-021951/soo_migration_tests。vmess_cutover_audit仅写tests/deploy/migrate_acceptance.py及专属说明；真实soga/soo、双面板、Mihomo本地TCP回显，成功/拒绝/漂移/故障/中断/回滚黑箱验收。主任务独占Linux并核对原4服务6文件；本机只静态。
+- [ ] 实现迁移脚本、示例和说明，独立审计；不得以字符串替换伪造功能兼容。
+- [ ] Linux隔离环境验证预检拒绝、全量成功、启动失败回滚、中断恢复和已有soo保护；不改变原4服务6文件。
+- [ ] 同步GitHub并交付可下载脚本和准确执行命令，明确未覆盖的环境。
+
+## 已完成：TCP与LTO交付结论
+
 本轮已按顺序完成TCP和Thin→Fat LTO各10阶段、48性能窗及交叉审计，两项均有退步，不合入。SSR发送端同帧重复初始化只读核查完成，没有混入产品改动。主仓保留入站TCP_NODELAY=true、Thin LTO及原成功flush后计费/认证语义；正常产品仍为9c959。完整结果见docs/PERFORMANCE_TCP_NODELAY.md、docs/PERFORMANCE_FAT_LTO.md和docs/SSR_SEND_INITIALIZATION_REVIEW.md。本轮未重新测soga，未达到全面领先目标；后续初始化优化须另作独立实现和Linux对照，不能根据静态核查宣称收益。
 
 ## 当前：TCP与Fat LTO独立验收
