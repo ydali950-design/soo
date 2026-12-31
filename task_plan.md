@@ -42,6 +42,8 @@ SSR静态组合、VMess单流、下载读取及SSR拥有缓冲各完成48窗并�
 - 主仓已集成正式对照复算器、两个内存测量工具及正常release SSR UDP工具；前者6项合成证据测试已在Linux通过，其余等待正式测量空窗。Redis恢复用例已核实：共享server恢复测试使用Trojan TLS，不能扩大称为VMess/SSR真实Redis恢复。
 - runtime_redis_recovery：basebce91a6，branch codex/20261231-183453/runtime_redis_recovery，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-183453/runtime_redis_recovery；仅tests/runtime_mihomo.rs、tests/support_runtime/mod.rs及新增tests/support_runtime/redis_recovery.rs，补独立Mihomo四协议已有/新连接跨Redis故障与真实恢复、精确上报、不重连验收。复用只读support_server/redis_transport.rs，不改产品、依赖和其他测量器；fmt、针对runtime_mihomo的Clippy和--no-run，运行全部交主任务Linux。无其他实现依赖。
 - vmess_output_append：base1ef4875de67faff030f278f7f616f239174126ef，branch codex/20261231-190048/vmess_output_append，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-190048/vmess_output_append；仅src/vmess/stream.rs、src/vmess/tests.rs、tests/vmess_codec.rs。使用锁定aws-lc-rs 1.20.0既有seal_out_of_place_append接口减少加密前整帧复制，不改算法、nonce、AAD、序号、长度、随机padding或flush计量。基于已读取源码和11db复制包含样本10/469的线索，不将其当主因或预期收益。无实现依赖，主任务测量现有下载/SSR因素期间仅本地静态和编译；D:/Codex-builds/soo/20261231-190048/vmess_output_append独立输出。运行必须排在现有因素之后，沿用相同48窗和完整保留口径，禁止叠加未验收因素。
+- ssr_interop_diagnostics：base5865e469，branch codex/20261231-203628/ssr_interop_diagnostics，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-203628/ssr_interop_diagnostics；仅tests/ssr_mihomo.rs，补首轮early EOF的阶段/字节/原始错误/Mihomo日志与后台监督，不改协议、随机性、负载或超时，不加重试。f956454通过root和6.3审查，主仓集成1a7c89f，纯编译CI52967074949；独立16次新进程诊断遇首错即停，运行仅Linux且排在append2性能后，结果不作性能值。
+- Redis完整周期补强0d2c197已主仓集成1fb6fed，纯编译CI52965773754成功，正常ELF仍与11db基线一致；新独立运行baseline-redis-recovery-3，原两轮证据保留。主仓两次集成后的fmt、全目标Clippy、相应测试--no-run通过，未执行本机运行测试。
 
 ## 当前：新目标首轮代码优化
 - [x] 读取项目要求、现行目标及最近采样/独立因素结论；起点4828d278deb34c9fd4803cd1a0c37adb906e4fed，工作区干净。
