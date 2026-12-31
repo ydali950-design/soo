@@ -18,7 +18,7 @@
 - [x] CI、部署说明、发布构建并同步 GitHub。
 
 ## Next Step
-按用户“开始处理代码”推进Rust数据路径重构：先完成SSR内部静态组合及VMess TCP重复split路径的精确设计，建立独立worktree实现；保留flush成功后计量，全部运行测试只在现有Linux测试机。最终四向吞吐须高于soga，同速CPU允许持平。
+按用户“开始处理代码”推进Rust数据路径重构：三项独立实现已完成，依次运行SSR静态组合、VMess单一TCP流、下载读取上限的Linux功能及三轮对照。保留flush成功后计量；有可重复收益的因素再决定集成，最终四向吞吐须高于soga，同速CPU允许持平。
 
 ## 当前：吞吐领先、CPU允许持平的代码优化
 - [x] 从现有文件核验并更新现行目标；主仓起点182e46b，原实验分支和历史证据保留。
@@ -32,6 +32,8 @@
 - handshake_memory：base7d3e5f7，branch codex/20261231-171817/handshake_memory，worktree同运行目录下同名；仅新增tests/performance_ab/handshake_memory.py及.md。实现首读在途与真实SOCKS突发两类RSS测量，准确区分内层未观测边界；收益支持保留后才由主任务在Linux运行。子任务仅静态检查及提交，不操作远程。
 
 - download_read_batch：base4d94f93，branch codex/20261231-171817/download_read_batch，worktree同运行目录下同名。仅src/server.rs和src/server_tests.rs；仅完全不限速TCP下载扩大单次读上限至4×16200，再按16200逐块沿原write_counted确认。依据11db负载端碎读/空读证据独立测量，不叠加结构因素，保留额外48600字节/下载连接代价；主任务维护其独立48窗计划、Linux和集成。
+- 下载实际工作集工具沿handshake_memory工作树新增download_memory.py及.md，提交1cc43a8；0/64/256/0实际大回显后小回显，独立只读审查中。内存工具运行仍由主任务串行安排。
+- final_comparison：6.3 Astra Ultra，base9d97228，branch codex/20261231-171817/final_comparison，worktree同运行目录下同名。仅新增tests/performance_ab/final_analyze.py及专属说明/测试；为真实soga/soo正式全量对照补离线复算，不伪装为两个soo，不改共享测量器。本地仅静态及既有证据离线复算，测试运行交主任务Linux。与内存工具无共享写入。
 
 ## 当前：新目标首轮代码优化
 - [x] 读取项目要求、现行目标及最近采样/独立因素结论；起点4828d278deb34c9fd4803cd1a0c37adb906e4fed，工作区干净。
