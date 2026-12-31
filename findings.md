@@ -1,5 +1,9 @@
 # 核验事实
 
+- 11dbab5本轮新证据：24个诊断窗全部有效，CPU26,217样本、IO1,841,809完整配对；soo服务端sendto短写10/116,008。未支持频繁短写作为下载主因；排队等待统计不可用，上下文切换仅作后续定位线索。当前产品src/Cargo与11dbab5相同，未改flush成功后计量。
+- VMess容量单因素三轮失败并撤回8951bac：主256连接小流量RSS仅降1.03125 KiB/连接，一轮反升；主64升高，定速下载新连接service p95+27.05%。不以RSS留存认定泄漏。实验223项默认功能和1项独立互通通过，但性能保留门槛未过，34项可选测试未执行。
+- SSR7cbca64→11dbab5本轮复验：满载上传吞吐−1.15%、CPU/GiB−4.62%；各窗p95中位−9.65%，合池p95反升7.28%，两种口径不能混用。定速上传仅R1/R3合格，CPU中位−4.53%但一对持平；已建service p95一对改善一对升9.19%，合格配对平均RSS中位+15.00%。R2旧版6块错过周期而非请求失败，保留整轮并排除同速结论。下载同速3/3合格，CPU−2.48%；两倍目标未达。详见docs/PERFORMANCE_11DB_DIAGNOSIS.md。
+
 - Rust实现边界：src/main.rs→daemon/server均为本进程Rust运行，server直接调用vmess/ssr模块，deploy/soo.service只启动soo。VMess来源为V2Fly/shoes、SSR来源为ssrlive并做Rust异步适配，不能称soga源码全量重写。Cargo含AWS-LC和bundled SQLite，Redis协调含Lua，Go/Python仅压测工具，因此不声称所有依赖100%纯Rust。
 - 优化方案核验：release已经thin LTO/codegen-units=1；VMess发送有两段Vec复制，SSR有逐层缓冲复制；共享write_counted每成功flush后记账并touch，Meter是Mutex<BTreeMap>，wait_rate零本地限速仍创建等待结构。仅为源码事实，尚未profile。建议先VMess下载，再共享路径及SSR；flush计量边界、授权/限速/撤权/Redis故障语义必须保留。
 

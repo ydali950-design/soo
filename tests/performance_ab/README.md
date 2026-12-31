@@ -272,3 +272,13 @@ CPU 使用 `cpu-clock` 99Hz、`dwarf,8192` 调用栈。IO 使用八类调用 `re
 采样窗会包含控制器握手的额外时间，完整 enable/disable/stop 发送/确认时间与负载 CPU 窗口均保留。schedstat 的 before 在 perf 初始化前、after 在 disable 后，范围更宽；观测增量是此线程观测区间的下界，不能视为业务窗口进程 CPU 的下界。perf script 实测打印六位小数秒；`*_ns` 只是单位换算，实际小数位数另行记录，不能据此宣称纳秒精度或亚微秒排序。采样 CPU 或吞吐变化不能直接当产品收益。现有功能回归中的强制短写、Pending、取消后续写及半关闭是正确性证据，与真实 TCP 调用的短写频率分别报告。
 
 纯解析回归也只在 Linux 测试机执行，先进入三个 profile 脚本所在目录：`python3 -m unittest test_profile_parse.py`。本机/CI仅对这些 Python 文件进行 AST/编译检查，不执行负载或解析测试。
+
+## 容量转换与独立因素复算
+
+VMess的`0/64/256/0`、大请求转小请求及反复切换测量见[capacity_transition.md](capacity_transition.md)。运行测试只在授权Linux机器，原始JSON必须按字节保存，不能重新序列化后再宣称哈希一致。
+
+离线`capacity_analyze.py DIRECTORY --csv FILE.csv --json FILE.json`读取完成的`capacity-transition/`目录，核验12试次、原始文件摘要、逐连接序号、每批16条连接屏障、采样及试次时间顺序、CPU/RSS/p95与工作量相等。输出18行逐试次逐档数据和三轮配对摘要；内存数值门槛来自本轮预先声明的工程筛查容差，不是通用产品标准，也不代替功能、吞吐或尾延迟验收。
+
+离线`factor_analyze.py CAPTURE/results.json NEW_OUTPUT --mode full|paced --protocol vmess|ssr --before-sha256 SHA --after-sha256 SHA`处理本轮六次AB/BA/AB独立因素数据。保留同目录`manifest.json`、`status.json`、`tool-identity.json`及每个标签的`result.json`、`server.conf`、`U-samples.json`、`D-samples.json`。工具只读取证据，不启动产品或负载；输出`trials.csv`、`pairs.csv`、`summary.json`。
+
+`groups`包含全部窗口，定速CPU结论须另核`eligibility`的双方合格配对数量和实际速差。三轮各窗p95中位数与合池p95分别保存。四角色RSS可由周期采点复算；采集器未保留全窗首末CPU端点，所以周期样本只证明已观测区间增量下界，不能独立复算全窗CPU秒或精确elapsed。二进制摘要与操作者提供的已验证摘要相连，离线工具不会打开远端ELF路径。本轮因素试验没有direct控制，不用于宣布两倍目标。
