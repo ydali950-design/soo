@@ -770,6 +770,43 @@ async fn cancelled_partial_flush_preserves_full_and_short_downlink_records() {
 }
 
 #[tokio::test]
+async fn cancelled_write_preserves_three_unflushed_downlink_frames() {
+    timeout(Duration::from_secs(5), async {
+        let mut fixture = Fixture::valid(162);
+        fixture.capacity = 7;
+        let (mut channel, mut client, mut cipher) = downlink(&fixture).await;
+        let parts: [&[u8]; 4] = [b"one", b"two", b"three", b"replacement"];
+        // Fill all three pending buffers without flushing or reading from the peer.
+        for part in &parts[..3] {
+            assert_eq!(channel.write(part).await.unwrap(), part.len());
+        }
+        let mut wire = vec![0; fixture.capacity];
+        tokio::select! {
+            biased;
+            result = channel.write(b"cancelled") => panic!("write bypassed backpressure: {result:?}"),
+            result = client.read_exact(&mut wire) => { result.unwrap(); }
+        }
+        // Cancel the blocked write after a partial record reaches the peer.
+        tokio::join!(
+            async {
+                channel.write_all(parts[3]).await.unwrap();
+                channel.shutdown().await.unwrap();
+            },
+            async { client.read_to_end(&mut wire).await.unwrap() }
+        );
+        let mut expected = Vec::new();
+        for (i, part) in parts.into_iter().enumerate() {
+            let mut body = frame(i as u32 + 2, part, false);
+            cipher.apply_keystream(&mut body);
+            expected.extend(record(0x17, &body));
+        }
+        assert_eq!(wire, expected);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn downlink_propagates_zero_write_and_peer_loss() {
     timeout(Duration::from_secs(3), async {
         let fixture = Fixture::valid(161);

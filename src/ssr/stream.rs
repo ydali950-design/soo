@@ -1,7 +1,7 @@
 // Copyright 2015-2015 breakwa11. Rust adaptation: soo contributors.
 // Licensed under Apache-2.0; see LICENSE.
 use super::crypto;
-use crate::{Error, wire::BoxIo};
+use crate::{Error, wire::Io};
 use chacha20::{
     ChaCha20,
     cipher::{KeyIvInit, StreamCipher},
@@ -23,8 +23,8 @@ fn invalid_stage(stage: &'static str) -> io::Error {
 
 /// Stateful exact reads: cancellation of an outer read future does not discard
 /// partially consumed network bytes.
-pub(super) fn fill(
-    inner: &mut BoxIo,
+pub(super) fn fill<R: AsyncRead + Unpin>(
+    inner: &mut R,
     cx: &mut Context<'_>,
     bytes: &mut [u8],
     used: &mut usize,
@@ -55,9 +55,9 @@ pub(super) struct Pending {
     position: usize,
 }
 impl Pending {
-    pub(super) fn drain(
+    pub(super) fn drain<W: AsyncWrite + Unpin>(
         &mut self,
-        inner: &mut BoxIo,
+        inner: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
         while self.position < self.bytes.len() {
@@ -73,15 +73,15 @@ impl Pending {
     }
 }
 
-pub(super) struct CipherStream {
-    inner: BoxIo,
+pub(super) struct CipherStream<S> {
+    inner: S,
     reader: ChaCha20,
     writer: ChaCha20,
     iv: Option<[u8; 12]>,
     output: Pending,
 }
-impl CipherStream {
-    pub(super) fn new(inner: BoxIo, key: &[u8; 32], read_iv: &[u8; 12]) -> Self {
+impl<S: Io> CipherStream<S> {
+    pub(super) fn new(inner: S, key: &[u8; 32], read_iv: &[u8; 12]) -> Self {
         let mut iv = [0; 12];
         rand::rng().fill_bytes(&mut iv);
         Self {
@@ -93,7 +93,7 @@ impl CipherStream {
         }
     }
 }
-impl AsyncRead for CipherStream {
+impl<S: Io> AsyncRead for CipherStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -116,7 +116,7 @@ impl AsyncRead for CipherStream {
         Poll::Ready(Ok(()))
     }
 }
-impl AsyncWrite for CipherStream {
+impl<S: Io> AsyncWrite for CipherStream<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -160,8 +160,8 @@ impl AsyncWrite for CipherStream {
     }
 }
 
-pub(super) struct AuthStream {
-    inner: BoxIo,
+pub(super) struct AuthStream<S> {
+    inner: S,
     key: [u8; 20],
     read_sequence: u32,
     write_sequence: u32,
@@ -176,8 +176,8 @@ pub(super) struct AuthStream {
     output: Pending,
 }
 
-impl AuthStream {
-    pub(super) fn new(inner: BoxIo, key: [u8; 20], plaintext: Vec<u8>) -> Self {
+impl<S: Io> AuthStream<S> {
+    pub(super) fn new(inner: S, key: [u8; 20], plaintext: Vec<u8>) -> Self {
         Self {
             inner,
             key,
@@ -226,7 +226,7 @@ impl AuthStream {
         Poll::Ready(Ok(()))
     }
 }
-impl AsyncRead for AuthStream {
+impl<S: Io> AsyncRead for AuthStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -318,7 +318,7 @@ impl AsyncRead for AuthStream {
         Poll::Pending
     }
 }
-impl AsyncWrite for AuthStream {
+impl<S: Io> AsyncWrite for AuthStream<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

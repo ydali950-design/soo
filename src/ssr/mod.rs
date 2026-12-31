@@ -112,7 +112,7 @@ pub async fn accept(io: BoxIo, auth: &Authenticator) -> Result<Session, Error> {
     let mut tls = tls::accept(io, auth).await?;
     let mut iv = [0; 12];
     tls.read_exact(&mut iv).await?;
-    let mut encrypted = stream::CipherStream::new(Box::new(tls), &auth.key, &iv);
+    let mut encrypted = stream::CipherStream::new(tls, &auth.key, &iv);
     let mut header = [0; 31];
     encrypted.read_exact(&mut header).await?;
     let mut mac_key = iv.to_vec();
@@ -148,11 +148,11 @@ pub async fn accept(io: BoxIo, auth: &Authenticator) -> Result<Session, Error> {
         u32::from_le_bytes(clear[4..8].try_into().map_err(|_| Error::Protocol)?),
         u32::from_le_bytes(clear[8..12].try_into().map_err(|_| Error::Protocol)?),
     )?;
-    let mut stream = stream::AuthStream::new(
-        Box::new(encrypted),
+    let mut stream = Box::new(stream::AuthStream::new(
+        encrypted,
         *key,
         packet[31 + padding..length - 4].to_vec(),
-    );
+    ));
     stream.send_ack().await?;
     let destination = protocol::read_endpoint(&mut stream).await?;
     if destination.port == 0 {
@@ -162,7 +162,7 @@ pub async fn accept(io: BoxIo, auth: &Authenticator) -> Result<Session, Error> {
         user_id: user as u64,
         destination,
         transport: Transport::Tcp,
-        channel: Channel::Tcp(Box::new(stream)),
+        channel: Channel::Tcp(stream),
     })
 }
 

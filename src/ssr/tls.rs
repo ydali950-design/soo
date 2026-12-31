@@ -93,7 +93,7 @@ pub(super) async fn accept(mut io: BoxIo, auth: &Authenticator) -> Result<Record
     Ok(RecordStream {
         // Keep the 16 KiB prefetch buffer through inner user authentication and relay.
         // It is allocated only after the outer handshake has authenticated.
-        inner: Box::new(BufReader::with_capacity(16 * 1024, io)),
+        inner: BufReader::with_capacity(16 * 1024, io),
         header: [0; 5],
         header_used: 0,
         payload: Vec::new(),
@@ -119,7 +119,7 @@ fn queue_record(output: &mut Vec<u8>, kind: u8, payload: &[u8]) {
 }
 
 pub(super) struct RecordStream {
-    inner: BoxIo,
+    inner: BufReader<BoxIo>,
     header: [u8; 5],
     header_used: usize,
     payload: Vec<u8>,
@@ -219,7 +219,7 @@ mod tests {
     #[tokio::test]
     async fn record_writes_reuse_drained_storage_and_keep_the_body_limit() {
         let mut stream = RecordStream {
-            inner: Box::new(tokio::io::empty()),
+            inner: BufReader::with_capacity(16 * 1024, Box::new(tokio::io::empty())),
             header: [0; 5],
             header_used: 0,
             payload: Vec::new(),
