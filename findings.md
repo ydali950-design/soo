@@ -1,5 +1,7 @@
 # 核验事实
 
+- VMess单流实测不支持合入：满载上传吞吐−0.82%，首回显p95窗口中位+17.80%且三对均增加；下载吞吐中位+1.33%但逐对两降一升。同速下载CPU−4.25%同时伴随其他三角色成本下降，不能全部归因于移除split。601文件、48窗、24配对、416比较经两路复算一致，定速12/12对合格、业务零失败；详细结果见docs/PERFORMANCE_STATIC_STREAM_RESULTS.md。
+
 - 当前要求已更新：四向吞吐必须高于soga，同实际吞吐CPU成本允许持平、不高于soga，必要时全部自有代码可Rust重构。现行工程口径见docs/PERFORMANCE_TARGET.md。旧测量数据、因素保留判据及交付包不改写，不因新目标而自动通过；下面的两倍及严格降低CPU要求为历史记录。
 
 - 新重构范围：VMess TCP在mod.rs和server.rs两次通用split，锁定Tokio使用Arc<Mutex>；11db诊断U704样本140栈、D469样本179栈出现双层，属于inclusive而不是锁耗时。SSR内部RecordStream/BufReader/CipherStream/AuthStream可静态组合减少三次内部装箱；不改变复制/三层Pending/预读/协议。两项都是精确源码成本，采样尚不能证明主要瓶颈，独立实验验证后才保留。

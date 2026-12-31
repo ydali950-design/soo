@@ -20,7 +20,7 @@
 ## Next Step
 按用户“开始处理代码”推进Rust数据路径重构：三项独立实现已完成，依次运行SSR静态组合、VMess单一TCP流、下载读取上限的Linux功能及三轮对照。保留flush成功后计量；有可重复收益的因素再决定集成，最终四向吞吐须高于soga，同速CPU允许持平。
 
-SSR静态组合已完成48窗并经两路复核，因吞吐和RSS回退不合入；VMess验收已启动。后续独立实现SSR三阶段拥有缓冲转移，仍保留三帧积压与取消语义，不把复制采样占比当作预期收益。下载读取因素仍独立排队，不能叠加后掩盖回退。
+SSR静态组合与VMess单流各完成48窗并经两路复核，均不合入；下载读取因素已开始独立九阶段Linux验收。SSR三阶段拥有缓冲转移5795942完成静态审查及纯编译，等待下载结束后串行测量，保留三帧积压与取消语义，不把复制采样占比当作预期收益。
 
 ## 当前：吞吐领先、CPU允许持平的代码优化
 - [x] 从现有文件核验并更新现行目标；主仓起点182e46b，原实验分支和历史证据保留。
@@ -40,6 +40,7 @@ SSR静态组合已完成48窗并经两路复核，因吞吐和RSS回退不合入
 - ssr_runtime_udp：同base，branch codex/20261231-171817/ssr_runtime_udp，worktree同运行目录下同名；仅新增tests/performance_ab/ssr_udp_check.py及.md，正常release与独立Mihomo原生UDP、真实上报及进程清理验证，精确参数从现有代码提取；主任务串行执行。不得依赖测试机不存在的rustc/git，不改变现有runner。
 - SSR拥有缓冲版本09b48d5与补强回归5795942均完成静态终审。后者经主任务明确扩展范围，仅改server_tests及SSR的cfg(test)辅助构造，验证真实writer→write_counted的两个flush失败点；产品实现不变。分别纯编译并保留各自构建身份，Linux只运行最终5795942测试包，不将两次release字节一致性预先当作事实。
 - 主仓已集成正式对照复算器、两个内存测量工具及正常release SSR UDP工具；前者6项合成证据测试已在Linux通过，其余等待正式测量空窗。Redis恢复用例已核实：共享server恢复测试使用Trojan TLS，不能扩大称为VMess/SSR真实Redis恢复。
+- runtime_redis_recovery：basebce91a6，branch codex/20261231-183453/runtime_redis_recovery，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-183453/runtime_redis_recovery；仅tests/runtime_mihomo.rs、tests/support_runtime/mod.rs及新增tests/support_runtime/redis_recovery.rs，补独立Mihomo四协议已有/新连接跨Redis故障与真实恢复、精确上报、不重连验收。复用只读support_server/redis_transport.rs，不改产品、依赖和其他测量器；fmt、针对runtime_mihomo的Clippy和--no-run，运行全部交主任务Linux。无其他实现依赖。
 
 ## 当前：新目标首轮代码优化
 - [x] 读取项目要求、现行目标及最近采样/独立因素结论；起点4828d278deb34c9fd4803cd1a0c37adb906e4fed，工作区干净。
