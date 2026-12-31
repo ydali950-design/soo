@@ -197,6 +197,22 @@ async fn independent_runtime_redis_blackhole_preserves_all_protocols_and_billing
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires SOO_TEST_MIHOMO and disposable loopback Redis via SOO_TEST_REDIS_URL"]
+async fn independent_runtime_redis_recovery_preserves_live_tcp_and_billing() {
+    let binary = std::env::var_os("SOO_TEST_MIHOMO").expect("SOO_TEST_MIHOMO is required");
+    let url = std::env::var("SOO_TEST_REDIS_URL").expect("SOO_TEST_REDIS_URL is required");
+    for case in [Case::VmessAes, Case::VmessChacha, Case::Ssr, Case::Trojan] {
+        let result = timeout(
+            Duration::from_secs(120),
+            support_runtime::redis_recovery::run(case, Path::new(&binary), &url),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{} Redis recovery deadline", case.name()));
+        println!("runtime_redis_recovery {result}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires independent SOO_TEST_MIHOMO; direct and PROXY clients share one listener"]
 async fn independent_runtime_optional_proxy_mixed_connections_and_datagrams() {
     let binary = std::env::var_os("SOO_TEST_MIHOMO").expect("SOO_TEST_MIHOMO is required");

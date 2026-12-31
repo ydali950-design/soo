@@ -32,6 +32,8 @@ use tokio::{
     time::timeout,
 };
 
+pub mod redis_recovery;
+
 pub const BYTES_PER_CONNECTION: usize = 8 * 1024 * 1024;
 const UUID: &str = "00112233-4455-4677-8899-aabbccddeeff";
 const USER_ID: u64 = 7;
@@ -477,12 +479,15 @@ database='traffic.sqlite3'
         self.config = Config::load(&self.config_path).unwrap();
     }
     pub fn enable_redis(&mut self, url: String) {
+        self.enable_redis_in_namespace(url, "runtime-redis-fallback");
+    }
+    fn enable_redis_in_namespace(&mut self, url: String, namespace: &str) {
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(&self.config_path)
             .unwrap();
-        writeln!(file, "\n[distributed]\nurl_env='SOO_RUNTIME_REDIS_URL'\nnamespace='runtime-redis-fallback'\nlease_secs=10\ntimeout_secs=2\nmax_connections_per_user=16").unwrap();
+        writeln!(file, "\n[distributed]\nurl_env='SOO_RUNTIME_REDIS_URL'\nnamespace='{namespace}'\nlease_secs=10\ntimeout_secs=2\nmax_connections_per_user=16").unwrap();
         self.config = Config::load(&self.config_path).unwrap();
         self.redis_url = Some(url);
     }
