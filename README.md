@@ -162,4 +162,6 @@ Linux 对应命令为 `SOO_TEST_MIHOMO=/absolute/path/to/mihomo cargo +1.96.0 te
 
 [当前验收目标](docs/PERFORMANCE_TARGET.md)为全面优于soga，已取消吞吐两倍及同速CPU减半要求；允许全部自有代码按需要使用Rust重构。VMess/SSR上传和下载分别验收有效吞吐、同速CPU、内存、尾延迟与稳定性，不能以某项收益抵消其他回退。
 
+最新[运行时与限速心跳独立实验](docs/PERFORMANCE_EVENT_TIMER_EXPERIMENT.md)完成两因素各48窗Linux对照和两路独立复算。两项均有性能代价，未集成产品代码；主线保留CPU端点与复算工具增强。该轮只比较soo相邻版本，没有新测soga，完整逐对与尾延迟双口径见报告。
+
 最近同机VMess/SSR对soga三轮实测见[缓冲优化验收报告](docs/PERFORMANCE_BUFFER_REUSE_ACCEPTANCE.md)。SSR上传满载吞吐比soga高25.24%，其余三个方向仍落后；402Mbps合格等速配对中，VMess上传CPU成本降低6.45%，VMess下载和SSR下载增加4.41%、4.12%，SSR上传此速率没有合格配对。VMess 256连接的RSS增量相对上版增加30.32%，代价与收益一起记录。**此为实验优化包，尚未实现全面领先，不替换测试机既有运行节点。** 最新[11dbab5诊断及独立因素报告](docs/PERFORMANCE_11DB_DIAGNOSIS.md)补充新采样、撤回容量策略及SSR取舍，未代替对soga的正式胜负对照。本轮性能验收的运行测试在指定Linux测试机完成，构建使用纯编译流程；常规CI的测试配置未由本次目标调整修改。此前数据见[上一轮验收](docs/PERFORMANCE_OPTIMIZATION_ACCEPTANCE.md)和[原始A/B报告](docs/PERFORMANCE_AB_ACCEPTANCE.md)，复测方法见[压测夹具](tests/performance_ab/README.md)。

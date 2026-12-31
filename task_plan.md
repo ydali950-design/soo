@@ -25,7 +25,7 @@
 - [x] 依据源码和证据选择可独立验证因素，固定验收口径并实现；实现任务使用独立worktree，主任务独占公共接口、依赖和远程。
 - [x] 静态检查与纯编译，在授权Linux机器运行正确性/互通/计量回归及相邻版本AB/BA/AB对照；每因素48窗完成。runtime默认220项、timer222项，各另2互通、12包release UDP、4组限速守卫通过。
 - [x] 6.3 Astra Ultra及另一独立审查者完成代码/原始数据交叉审计，两因素均不集成；完整逐对及两种p95口径已记录，本轮未新测soga。
-- [ ] 清理本轮隔离进程、核验原服务与文件不变、交付代码证据并同步GitHub。
+- [x] 本轮20测试unit及关联进程退出，原4服务/6文件未变；代码实验分支与报告已同步GitHub。两个worktree均干净但补丁未集成，按要求保留。40项证据包逐项校验通过，报告源提交b581b25；未发布产品升级包。
 - runtime_events：6.3 Astra Ultra，独立worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-153927/runtime_events，branch codex/20261231-153927/runtime_events，base4828d27；仅src/main.rs，Tokio显式builder保持默认配置仅event_interval=8。fmt、bin Clippy与--no-run，本机不运行；无前置依赖。
 - rate_fast_path：独立worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-153927/rate_fast_path，branch codex/20261231-153927/rate_fast_path，同base；仅src/server.rs、src/server_tests.rs。实际选择惰性心跳interval，保留wait_rate的select合作预算和所有本机/共享等待；不实施绕过等待的直接返回。fmt、all-target Clippy与lib --no-run；无前置依赖。
 - C盘余量约1GiB，两任务编译分别使用D:/Codex-builds/soo/20261231-153927下各自同名目录，禁止共享生成物。主任务维护测量端点及计划/远程，子任务只提交[skip ci]，不推送/合并/清理。
