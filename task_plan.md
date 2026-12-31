@@ -24,7 +24,7 @@
 - [x] 纯编译诊断构建、现场快照与11dbab5新采样：16 CPU与8 IO窗均有效零丢样，6.3 Astra独立复核；调度排队等待因内核未启用统计而不可用。
 - [x] VMess容量回收独立因素，0/64/256/0连接、大帧转小流量、持续大帧CPU与小包p95三轮对照；内存及定速下载新连接尾延迟未通过预设门槛，8951bac撤回本轮实验，两路独立复算一致。
 - [x] 下载证据不足以确认可改主因，保留写入/flush/计量；完成SSR直接读取7cbca64→11dbab5的满载和定速CPU/尾延迟单因素及6.3 Astra Ultra独立复算。上传同速2/3、下载3/3；合池满载上传p95+7.28%，未声称完整验收通过。
-- [ ] 最终证据、原节点保护核验、清理及交付；不提前宣称两倍性能。
+- [x] 最终证据、原节点保护核验、进程及Git工作树清理、证据包交付；不提前宣称两倍性能。三个分支保留；最后一个实验目录已空，删除被自动审批策略拦截，保留空目录。
 - 基准9f2257da2ec5974a02298b534e7a443c93d26910，src/Cargo等同11dbab5，主仓开始干净。
 - vmess_capacity：6.3 Astra Ultra；branch codex/20261231-141046/vmess_capacity；worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-141046/vmess_capacity。仅src/vmess/stream.rs、src/vmess/tests.rs、tests/vmess_codec.rs；无前置依赖。静态fmt/Clippy/--no-run，远端执行由主任务负责。
 - profile_measurement：branch codex/20261231-141046/profile_measurement；worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-141046/profile_measurement。仅新增tests/performance_ab/profile_driver.py、profile_collect.py、profile_parse.py及专属解析fixture/test，README.md；不改产品/run.py/auxiliary.py。等待现场tracepoint格式，Python AST检查，远端解析与采样验证由主任务负责。
