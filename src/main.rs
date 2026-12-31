@@ -28,8 +28,20 @@ enum Command {
         config: PathBuf,
     },
 }
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    // Poll I/O and timers more often when busy relays keep the run queue populated.
+    let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .event_interval(8)
+        .build()
+    else {
+        eprintln!("runtime_build_failed");
+        return ExitCode::FAILURE;
+    };
+    runtime.block_on(run_cli())
+}
+
+async fn run_cli() -> ExitCode {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
