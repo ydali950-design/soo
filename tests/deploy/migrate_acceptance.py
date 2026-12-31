@@ -392,13 +392,17 @@ class Scenario:
             finally:
                 self.child = None
         entry.update(exit=child.returncode, finished_ns=time.monotonic_ns(), stderr_bytes=len(err),
-                     stdout_sha256=hashlib.sha256(out).hexdigest())
+                     stdout_sha256=hashlib.sha256(out).hexdigest(), stderr_sha256=hashlib.sha256(err).hexdigest())
+        # Root-private files retain even malformed replies; never echo them to the runner log.
+        for stream, data in (("stdout", out), ("stderr", err)):
+            with (self.directory / f"cli-{label}.{stream}").open("xb") as saved:
+                saved.write(data)
+        self.base.dump(self.directory / "attempt.json", self.record)
         require(len(out.splitlines()) == 1 and self.base.KEY.encode() not in out + err, "cli_output")
         obj = json.loads(out)
+        entry.update(state=obj.get("state"), reason=obj.get("reason"))
+        self.base.dump(self.directory / "attempt.json", self.record)
         require(obj["schema_version"] == 1 and obj["action"] == action, "cli_identity")
-        entry["state"] = obj["state"]
-        if obj["state"] == "failed" and re.fullmatch("[a-z0-9_]+", obj.get("reason", "")):
-            entry["reason"] = obj["reason"]
         if reject:
             require(child.returncode == 1 and obj["state"] == "failed" and entry.get("reason") == reject,
                     "wrong_failure_category")
