@@ -60,6 +60,8 @@ sudo python3 deploy/soo-migrate.py rollback --transaction /var/lib/soo-migrate/T
 
 `state.json` 含 `schema_version,state,events,instances,retained_resources,failure,updated_unix`；准备完成后增加 `plan_sha256`；回滚增加 `rollback_errors`。阶段值为 `preparing/prepare_failed/prepared/applying/applied/rolling_back/rolled_back/rollback_failed`。`events` 每项为 `{action,instance,unix}`，代表操作前已持久化的 intent，**不代表操作已经成功**。实例状态为 `source_touched,target_touched,ready,restored`，就绪后增加 `readiness={process,invocation_id,events,listeners}`。冻结 plan、输入、备份、源文件和已有 release 的指纹在使用前复核。
 
+逐项停旧前源快照精确比较失败时，额外保存 `source_difference={instance,paths}`；`paths` 只含变化的字典键/列表索引路径，不含旧值、新值、配置或环境正文。记录差异后仍按原严格规则失败并回滚，不豁免任何变化。
+
 ## 切换、就绪、回滚边界
 
 全机锁为 `/run/soo-migrate.lock`。prepare 缺少专用用户和同名组时创建 `soo` 系统用户/组以及 `/var/lib/soo 0700`；已有账号/目录只验证，不改 UID/GID/权限。两者不完整或非专用账号直接拒绝。prepare 不安装新实例，不停旧服务。临时 check 目录为 `/opt/soo/checks/<事务ID>`、root:soo `0750`，只清理自己创建的两个文件和该 UUID 目录。共享 `/opt/soo/checks` 在 durable intent 后按需创建并保留；它及 `/opt`、`/opt/soo` 须为可信 root:root `0755`，已有目录不改权限。若所在挂载为 `noexec`，明确返回 `check_directory_noexec`，不修改系统挂载或自动换路径。此位置避免依赖 `/run` 可执行。

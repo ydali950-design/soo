@@ -1191,6 +1191,26 @@ def restored_source(item, process):
     return restored
 
 
+def snapshot_difference_paths(expected, actual, prefix=''):
+    # Source snapshots contain a fixed key structure. Persist only key/index
+    # paths: never values, argv, config text or process environment contents.
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        paths = []
+        for key in sorted(set(expected) | set(actual)):
+            path = prefix + '.' + key if prefix else key
+            if key not in expected or key not in actual:
+                paths.append(path)
+            else:
+                paths.extend(snapshot_difference_paths(expected[key], actual[key], path))
+        return paths
+    if isinstance(expected, list) and isinstance(actual, list):
+        if len(expected) != len(actual):
+            return [prefix]
+        return [path for index, (left, right) in enumerate(zip(expected, actual))
+                for path in snapshot_difference_paths(left, right, prefix + '[' + str(index) + ']')]
+    return [] if expected == actual else [prefix]
+
+
 def apply_transaction(tx, plan):
     require(tx.state['state'] == 'prepared', 'apply_requires_prepared_state')
     require(discover_sources() == [item['source'] for item in sorted(plan['instances'], key=lambda i: i['source']['unit'])],
@@ -1212,8 +1232,12 @@ def apply_transaction(tx, plan):
             name = item['instance']
             progress = tx.state['instances'][name]
             source_files_unchanged(item['source'])
-            require(source_snapshot(item['source']['unit'], item['source']['process']) == item['source'],
-                    'source_changed_before_cutover')
+            current_source = source_snapshot(item['source']['unit'], item['source']['process'])
+            differences = snapshot_difference_paths(item['source'], current_source)
+            if differences:
+                tx.state['source_difference'] = {'instance': name, 'paths': differences}
+                tx.save()
+            require(not differences, 'source_changed_before_cutover')
             target_files_unchanged(item, plan)
             target_unit_unchanged(item)
             for external in item['external_files']:
