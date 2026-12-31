@@ -22,13 +22,14 @@
 
 ## 当前：吞吐领先、CPU允许持平的代码优化
 - [x] 从现有文件核验并更新现行目标；主仓起点182e46b，原实验分支和历史证据保留。
-- [ ] 依据精确代码定义两项独立重构范围，独立worktree实现，6.3 Astra Ultra交叉审查。
+- [x] 依据精确代码定义两项独立重构范围，独立worktree实现，6.3 Astra Ultra交叉审查；4724bd27与dbfce0f2均通过静态检查和测试编译。
 - [ ] 静态检查/纯编译后在Linux执行完整正确性、互通、计量及各因素三轮对照；有保留价值的版本再与soga同场验收。
 - [ ] 完整复算并记录吞吐/同速CPU/尾延迟/RSS，保留基线，核验原服务和隔离进程，交付并同步GitHub。
 - 读取时发现src/vmess/codec.rs不存在；已列出目录确认实现位于src/vmess/stream.rs，未依据不存在路径推断或改动。
 - vmess_single_stream：6.3 Astra Ultra；base4d94f93f233bb25b32b155895ee0cb00050744a5，branch codex/20261231-171817/vmess_single_stream，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-171817/vmess_single_stream。仅src/vmess/stream.rs、mod.rs、tests.rs、tests/vmess_codec.rs；TCP单raw借用读写状态，UDP保留split，禁止改crypto及公共Channel/server。fmt、all-target Clippy、lib和vmess_codec --no-run，无前置依赖。
 - ssr_static_stack：同base，branch codex/20261231-171817/ssr_static_stack，worktree同运行目录下ssr_static_stack。仅src/ssr/stream.rs、tls.rs、mod.rs、tests/ssr_codec.rs；内部泛型静态组合，保留原三Pending、预读、分块、协议及计量。fmt、all-target Clippy、lib和ssr_codec --no-run，无前置依赖。
 - 两任务均仅提交[skip ci]，不合并/推送/清理，编译输出各用D:/Codex-builds/soo/20261231-171817/<task>。主任务独占共享文件、Linux、计划、CI和集成，第三任务只读审查。两个因素先分别对照11db基线，再决定是否合并及与soga最终验收。
+- handshake_memory：base7d3e5f7，branch codex/20261231-171817/handshake_memory，worktree同运行目录下同名；仅新增tests/performance_ab/handshake_memory.py及.md。实现首读在途与真实SOCKS突发两类RSS测量，准确区分内层未观测边界；收益支持保留后才由主任务在Linux运行。子任务仅静态检查及提交，不操作远程。
 
 ## 当前：新目标首轮代码优化
 - [x] 读取项目要求、现行目标及最近采样/独立因素结论；起点4828d278deb34c9fd4803cd1a0c37adb906e4fed，工作区干净。

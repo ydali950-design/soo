@@ -104,3 +104,6 @@
 ## 11dbab5新轮测量边界
 - 产品write_counted在flush成功后才累计流量；此次所有因素必须保留。旧IO无请求长度与FD，返回长度不能直接证明短写。vectored若无法读取总长度必须明确未知，不得把iovcnt当字节。
 - 旧2c3/3eab采样只作线索；11dbab5正常ELF及单独符号诊断ELF必须分别绑定身份，诊断采样吞吐不充当正式性能验收。
+
+- 两项结构重构经固定提交复审无静态阻断；新TCP读写路径已有取消、背压及半关闭测试，SSR增加连续三帧未flush后第四写取消/替换的完整线流核对。收益等待Linux独立实测。
+- 工具目录为tests/performance_ab，归档副本位于opt5-runtime-evidence；没有tools/performance或私有auxiliary.py根文件。复用工具已按原归档字节校验，其中auxiliary.py和run_test_bundle.py本地工作副本与远端仅换行不同，未以归一化字节替代原始摘要。
