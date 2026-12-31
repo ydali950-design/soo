@@ -663,14 +663,23 @@ async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     // Two 8100-byte SSR payloads avoid a third short frame after a full read.
     // This also fits VMess's 16384-byte wire body with its 16-byte tag and
     // at most 63 padding bytes. write_counted still confirms each flush.
-    let mut buf = vec![0; 16_200];
+    const WRITE_CHUNK: usize = 16_200;
     // Both directions share rate queues. Larger combined reads can delay a
     // small reply behind the upload's next reservation, so retain the original
     // read boundaries whenever local or shared rate limiting may apply.
-    let coalesce_upload = upload
-        && lease.user.limiter.is_unlimited()
+    let unlimited = lease.user.limiter.is_unlimited()
         && lease.node_limiter.is_unlimited()
         && !(lease.distributed.is_some() && lease.distributed_speed_limit);
+    let coalesce_upload = upload && unlimited;
+    // A single ready read can cover four writes; never wait to fill this buffer.
+    // This requests 48,600 extra buffer bytes per unlimited download connection.
+    // Actual RSS also depends on the allocator and must be measured separately.
+    let read_capacity = if !upload && unlimited {
+        4 * WRITE_CHUNK
+    } else {
+        WRITE_CHUNK
+    };
+    let mut buf = vec![0; read_capacity];
     loop {
         let (n, end) = if coalesce_upload {
             read_upload_batch(r, &mut buf).await
@@ -679,7 +688,11 @@ async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         };
         if n != 0 {
             activity.touch();
-            write_counted(w, &buf[..n], upload, lease, meter, activity).await?;
+            // Keep the established frame boundaries before the limiter's 16 KiB
+            // splitting, which would otherwise add 184-byte VMess tails to a batch.
+            for chunk in buf[..n].chunks(WRITE_CHUNK) {
+                write_counted(w, chunk, upload, lease, meter, activity).await?;
+            }
         }
         let finished = n == 0 || end.is_some();
         if let Some(end) = end {

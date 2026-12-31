@@ -78,6 +78,7 @@ async fn udp_target_reaping_honors_the_selected_idle_timeout_and_releases_capaci
 struct BufferedFailure {
     accepted: usize,
     fail_at: usize,
+    write_limit: usize,
 }
 impl AsyncWrite for BufferedFailure {
     fn poll_write(
@@ -85,7 +86,7 @@ impl AsyncWrite for BufferedFailure {
         _: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        let size = data.len().min(3);
+        let size = data.len().min(self.write_limit);
         self.accepted += size;
         Poll::Ready(Ok(size))
     }
@@ -126,6 +127,7 @@ async fn buffered_bytes_are_billed_only_after_each_successful_flush() {
         let mut writer = BufferedFailure {
             accepted: 0,
             fail_at,
+            write_limit: 3,
         };
         let meter = Meter::default();
         assert!(
@@ -145,6 +147,7 @@ async fn buffered_bytes_are_billed_only_after_each_successful_flush() {
     let mut writer = BufferedFailure {
         accepted: 0,
         fail_at: 0,
+        write_limit: 3,
     };
     assert!(
         write_counted(
@@ -169,6 +172,7 @@ enum ReadStep {
 struct ScriptedReader {
     steps: VecDeque<ReadStep>,
     polls: Arc<AtomicUsize>,
+    capacities: Vec<usize>,
     terminated: bool,
 }
 impl ScriptedReader {
@@ -176,6 +180,7 @@ impl ScriptedReader {
         Self {
             steps: steps.into_iter().collect(),
             polls: Arc::new(AtomicUsize::new(0)),
+            capacities: Vec::new(),
             terminated: false,
         }
     }
@@ -188,6 +193,7 @@ impl AsyncRead for ScriptedReader {
     ) -> Poll<std::io::Result<()>> {
         assert!(!self.terminated, "read again after EOF/error");
         self.polls.fetch_add(1, Ordering::Relaxed);
+        self.capacities.push(buf.remaining());
         match self.steps.pop_front().expect("unexpected extra read") {
             ReadStep::Data(mut bytes) => {
                 let n = bytes.len().min(buf.remaining());
@@ -413,6 +419,7 @@ async fn upload_batch_flush_failure_bills_only_successful_prefix() {
         let mut writer = BufferedFailure {
             accepted: 0,
             fail_at,
+            write_limit: 3,
         };
         let meter = Meter::default();
         assert!(
@@ -538,6 +545,27 @@ async fn shared_rate_setting_preserves_read_boundaries_during_redis_fallback() {
         );
         assert_eq!(writer.shutdowns, 1);
         assert_eq!(meter.take(&[]).iter().map(|v| v.u).sum::<u64>(), 16_426);
+
+        let mut reader = ScriptedReader::new([ReadStep::Data(vec![5; 64_801]), ReadStep::Eof]);
+        let mut writer = RecordingWriter::default();
+        pump(
+            &mut reader,
+            &mut writer,
+            false,
+            &lease,
+            &meter,
+            &Activity::new(),
+        )
+        .await
+        .unwrap();
+        let (capacity, reads) = if enabled { (16_200, 6) } else { (64_800, 3) };
+        assert_eq!(reader.capacities, vec![capacity; reads]);
+        assert_eq!(
+            writer.writes.iter().map(Vec::len).collect::<Vec<_>>(),
+            [16_200, 16_200, 16_200, 16_200, 1]
+        );
+        assert_eq!(writer.shutdowns, 1);
+        assert_eq!(meter.take(&[]).iter().map(|v| v.d).sum::<u64>(), 64_801);
     }
     lease.distributed.as_ref().unwrap().close().await.unwrap();
 }
@@ -574,22 +602,211 @@ async fn continuously_ready_upload_cooperates_with_revocation() {
 async fn download_still_forwards_each_read_without_coalescing() {
     let mut reader = ScriptedReader::new([
         ReadStep::Data(b"ab".to_vec()),
+        ReadStep::Pending,
         ReadStep::Data(b"cd".to_vec()),
         ReadStep::Eof,
     ]);
     let mut writer = RecordingWriter::default();
     let meter = Meter::default();
-    pump(
-        &mut reader,
-        &mut writer,
-        false,
-        &relay_lease(0.0, 0.0),
-        &meter,
-        &Activity::new(),
-    )
-    .await
-    .unwrap();
+    let lease = relay_lease(0.0, 0.0);
+    let activity = Activity::new();
+    {
+        let mut transfer = std::pin::pin!(pump(
+            &mut reader,
+            &mut writer,
+            false,
+            &lease,
+            &meter,
+            &activity,
+        ));
+        assert!(poll_once(transfer.as_mut()).is_pending());
+        // The first short read has already been flushed while the next read waits.
+        assert_eq!(meter.take(&[]).iter().map(|v| v.d).sum::<u64>(), 2);
+        transfer.await.unwrap();
+    }
     assert_eq!(writer.writes, [b"ab".to_vec(), b"cd".to_vec()]);
     assert_eq!(writer.shutdowns, 1);
-    assert_eq!(meter.take(&[]).iter().map(|v| v.d).sum::<u64>(), 4);
+    assert_eq!(reader.capacities, [64_800; 4]);
+    assert_eq!(meter.take(&[]).iter().map(|v| v.d).sum::<u64>(), 2);
+}
+
+#[tokio::test]
+async fn unlimited_download_bounds_reads_and_preserves_write_segments() {
+    for (length, sizes, reads) in [
+        (16_200, vec![16_200], 2),
+        (16_201, vec![16_200, 1], 2),
+        (16_384, vec![16_200, 184], 2),
+        (64_800, vec![16_200; 4], 2),
+        (64_801, vec![16_200, 16_200, 16_200, 16_200, 1], 3),
+    ] {
+        let payload: Vec<_> = (0..length).map(|i| (i % 251) as u8).collect();
+        let mut reader = ScriptedReader::new([ReadStep::Data(payload.clone()), ReadStep::Eof]);
+        let mut writer = RecordingWriter::default();
+        let meter = Meter::default();
+        pump(
+            &mut reader,
+            &mut writer,
+            false,
+            &relay_lease(0.0, 0.0),
+            &meter,
+            &Activity::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reader.capacities, vec![64_800; reads]);
+        assert_eq!(
+            writer.writes.iter().map(Vec::len).collect::<Vec<_>>(),
+            sizes
+        );
+        assert_eq!(writer.writes.concat(), payload);
+        assert_eq!(writer.shutdowns, 1);
+        let traffic = meter.take(&[]);
+        assert_eq!(traffic.iter().map(|v| v.d).sum::<u64>(), length as u64);
+        assert_eq!(traffic.iter().map(|v| v.u).sum::<u64>(), 0);
+    }
+}
+
+#[tokio::test]
+async fn download_flush_failure_bills_only_confirmed_segments() {
+    for (fail_at, expected) in [
+        (8100, 0),
+        (16_200, 8100),
+        (24_300, 16_200),
+        (32_400, 24_300),
+        (40_500, 32_400),
+    ] {
+        let mut reader = ScriptedReader::new([
+            ReadStep::Data(vec![7; 64_800]),
+            ReadStep::Data(vec![8]),
+            ReadStep::Eof,
+        ]);
+        let mut writer = BufferedFailure {
+            accepted: 0,
+            fail_at,
+            write_limit: 8100,
+        };
+        let meter = Meter::default();
+        assert!(
+            pump(
+                &mut reader,
+                &mut writer,
+                false,
+                &relay_lease(0.0, 0.0),
+                &meter,
+                &Activity::new(),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(reader.polls.load(Ordering::Relaxed), 1);
+        assert_eq!(writer.accepted, fail_at);
+        assert_eq!(meter.take(&[]).iter().map(|v| v.d).sum::<u64>(), expected);
+    }
+}
+
+#[tokio::test]
+async fn limited_download_preserves_read_and_rate_boundaries() {
+    for (user_speed, node_speed, sizes) in [
+        (1.0, 0.0, vec![12_500, 3700, 3800]),
+        (0.0, 1.0, vec![12_500, 3700, 3800]),
+        (1000.0, 0.0, vec![16_200, 3800]),
+        (0.0, 1000.0, vec![16_200, 3800]),
+    ] {
+        let mut reader = ScriptedReader::new([ReadStep::Data(vec![3; 20_000]), ReadStep::Eof]);
+        let mut writer = RecordingWriter::default();
+        let meter = Meter::default();
+        pump(
+            &mut reader,
+            &mut writer,
+            false,
+            &relay_lease(user_speed, node_speed),
+            &meter,
+            &Activity::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reader.capacities, [16_200; 3]);
+        assert_eq!(
+            writer.writes.iter().map(Vec::len).collect::<Vec<_>>(),
+            sizes
+        );
+        assert_eq!(writer.writes.concat(), vec![3; 20_000]);
+        assert_eq!(writer.shutdowns, 1);
+        assert_eq!(meter.take(&[]).iter().map(|v| v.d).sum::<u64>(), 20_000);
+    }
+}
+
+#[tokio::test]
+async fn download_backpressure_and_revocation_keep_only_confirmed_bytes() {
+    let payload: Vec<_> = (0..64_800).map(|i| (i % 251) as u8).collect();
+    let mut reader = ScriptedReader::new([
+        ReadStep::Data(payload.clone()),
+        ReadStep::Data(vec![9]),
+        ReadStep::Eof,
+    ]);
+    let reads = reader.polls.clone();
+    let (mut writer, mut receiving) = tokio::io::duplex(16_201);
+    let lease = relay_lease(0.0, 0.0);
+    let meter = Meter::default();
+    let activity = Activity::new();
+    {
+        let transfer = async {
+            tokio::select! {biased;
+                _ = lease.user.cancel.cancelled() => Err(Error::Revoked),
+                result = pump(&mut reader, &mut writer, false, &lease, &meter, &activity) => result,
+            }
+        };
+        tokio::pin!(transfer);
+        assert!(poll_once(transfer.as_mut()).is_pending());
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        lease.user.cancel.cancel();
+        assert!(matches!(transfer.await, Err(Error::Revoked)));
+    }
+    drop(writer);
+    let mut confirmed = vec![0; 16_201];
+    receiving.read_exact(&mut confirmed).await.unwrap();
+    assert_eq!(confirmed, payload[..16_201]);
+    assert_eq!(meter.take(&[]).iter().map(|v| v.d).sum::<u64>(), 16_201);
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn download_batch_keeps_reverse_flow_after_half_close() {
+    let (mut upstream, server) = tokio::io::duplex(64_800);
+    let (client_side, mut client) = tokio::io::duplex(512);
+    let (mut sr, mut sw) = tokio::io::split(server);
+    let (mut cr, mut cw) = tokio::io::split(client_side);
+    let payload: Vec<_> = (0..64_801).map(|i| (i % 251) as u8).collect();
+    let lease = relay_lease(0.0, 0.0);
+    let meter = Meter::default();
+    let activity = Activity::new();
+    timeout(Duration::from_secs(5), async {
+        let transfer = async {
+            tokio::try_join!(
+                pump(&mut cr, &mut sw, true, &lease, &meter, &activity),
+                pump(&mut sr, &mut cw, false, &lease, &meter, &activity),
+            )
+            .unwrap();
+        };
+        let source = async {
+            upstream.write_all(&payload).await.unwrap();
+            upstream.shutdown().await.unwrap();
+            let mut reply = Vec::new();
+            upstream.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"after-download");
+        };
+        let destination = async {
+            let mut received = Vec::new();
+            client.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, payload);
+            client.write_all(b"after-download").await.unwrap();
+            client.shutdown().await.unwrap();
+        };
+        tokio::join!(transfer, source, destination);
+    })
+    .await
+    .unwrap();
+    let traffic = meter.take(&[]);
+    assert_eq!(traffic.iter().map(|v| v.d).sum::<u64>(), 64_801);
+    assert_eq!(traffic.iter().map(|v| v.u).sum::<u64>(), 14);
 }
