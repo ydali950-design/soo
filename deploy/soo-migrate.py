@@ -435,6 +435,50 @@ def unit_file_compatible(data, unit, argv):
                                   for v in tokens), 'source_execstart_not_direct')
 
 
+def source_start_declaration(properties):
+    # systemd 252 reload clears ExecStart's execution record without changing
+    # the running process. Parse the entire single-command representation;
+    # never accept a command prefix while ignoring unknown trailing fields.
+    raw = properties['ExecStart']
+    require(raw.startswith('{ ') and raw.endswith(' }'), 'source_execstart_format_unsupported')
+    names = ('path', 'argv[]', 'ignore_errors', 'start_time', 'stop_time', 'pid', 'code', 'status')
+    parts = raw[2:-2].split(' ; ')
+    require(len(parts) == len(names), 'source_execstart_format_unsupported')
+    fields = {}
+    for name, part in zip(names, parts):
+        require(part.startswith(name + '='), 'source_execstart_format_unsupported')
+        fields[name] = part[len(name) + 1:]
+    require(fields['ignore_errors'] == 'no' and fields['stop_time'] == '[n/a]'
+            and fields['code'] == '(null)' and fields['status'] == '0/0',
+            'source_execstart_execution_state_unsupported')
+    require(bool(re.fullmatch(r'\[[^\x00-\x1f\x7f\[\];{}]+\]', fields['start_time']))
+            and bool(re.fullmatch(r'[1-9][0-9]*', properties['MainPID']))
+            and fields['pid'] in ('0', properties['MainPID']),
+            'source_execstart_execution_state_unsupported')
+    argv = fields['argv[]'].split(' ')
+    require(argv[0] == fields['path'] and bool(SAFE_PATH.fullmatch(fields['path'])),
+            'source_execstart_not_direct')
+    source_arguments(argv)
+    return {name: fields[name] for name in ('path', 'argv[]', 'ignore_errors')}
+
+
+def comparable_source_properties(properties):
+    return {**properties, 'ExecStart': source_start_declaration(properties)}
+
+
+def comparable_source(source):
+    properties = comparable_source_properties(source['properties'])
+    declaration = properties['ExecStart']
+    require(declaration['path'] == source['process']['exe']
+            and sha(encoded(declaration['argv[]'].split(' '))) == source['arguments_sha256'],
+            'source_execstart_process_mismatch')
+    return {**source, 'properties': properties}
+
+
+def sources_equal(expected, actual):
+    return [comparable_source(s) for s in expected] == [comparable_source(s) for s in actual]
+
+
 def source_snapshot(unit, process):
     require(bool(UNIT_NAME.fullmatch(unit)), 'source_unit_name_unsupported')
     properties = systemd(unit)
@@ -455,6 +499,9 @@ def source_snapshot(unit, process):
     argv = arguments(process['pid'])
     require(argv[0] == process['exe'], 'source_executable_mismatch')
     flags = source_arguments(argv)
+    declaration = source_start_declaration(properties)
+    require(declaration['path'] == process['exe'] and declaration['argv[]'] == ' '.join(argv),
+            'source_execstart_process_mismatch')
     env = (PROC / str(process['pid']) / 'environ').read_bytes()
     names = {entry.split(b'=', 1)[0].decode('ascii') for entry in env.split(b'\0') if entry}
     require(names <= STANDARD_ENV, 'source_application_environment_unsupported')
@@ -472,7 +519,8 @@ def source_snapshot(unit, process):
         require(not data, 'source_auxiliary_file_nonempty')
         extras.append({'flag': flag, 'file': record})
     listeners = inbound_sockets(process['pid'], node['protocol'])
-    require(proc_identity(process['pid']) == process and systemd(unit) == properties,
+    require(proc_identity(process['pid']) == process
+            and comparable_source_properties(systemd(unit)) == comparable_source_properties(properties),
             'source_changed_during_inspection')
     return {'unit': unit, 'process': process, 'properties': properties, 'binary': binary_record,
             'config': config_record, 'unit_file': unit_record, 'auxiliary_files': extras,
@@ -903,7 +951,7 @@ def prepare(binary, binary_sha, mapping_path):
             local_check(tx, binary_data, config_data, account)
             tx.state['instances'][name] = {'source_touched': False, 'target_touched': False,
                                            'ready': False, 'restored': False}
-        require(discover_sources() == sources, 'sources_changed_during_prepare')
+        require(sources_equal(sources, discover_sources()), 'sources_changed_during_prepare')
         for item in instances:
             absent_ledgers(item['ledger_guards'])
         plan = {'schema_version': 1, 'transaction_id': directory.name, 'prepared_unix': time.time(),
@@ -1213,7 +1261,8 @@ def snapshot_difference_paths(expected, actual, prefix=''):
 
 def apply_transaction(tx, plan):
     require(tx.state['state'] == 'prepared', 'apply_requires_prepared_state')
-    require(discover_sources() == [item['source'] for item in sorted(plan['instances'], key=lambda i: i['source']['unit'])],
+    require(sources_equal([item['source'] for item in sorted(plan['instances'], key=lambda i: i['source']['unit'])],
+                          discover_sources()),
             'sources_changed_since_prepare')
     require(release_record(Path(plan['release_directory']), plan['binary']['sha256'])
             == plan['existing_release'], 'release_changed_since_prepare')
@@ -1233,7 +1282,8 @@ def apply_transaction(tx, plan):
             progress = tx.state['instances'][name]
             source_files_unchanged(item['source'])
             current_source = source_snapshot(item['source']['unit'], item['source']['process'])
-            differences = snapshot_difference_paths(item['source'], current_source)
+            differences = snapshot_difference_paths(comparable_source(item['source']),
+                                                    comparable_source(current_source))
             if differences:
                 tx.state['source_difference'] = {'instance': name, 'paths': differences}
                 tx.save()

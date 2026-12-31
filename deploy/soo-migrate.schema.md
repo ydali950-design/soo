@@ -4,6 +4,8 @@
 
 兼容 systemd 252 的空数组输出：`EnvironmentFiles`（D-Bus `a(sb)`）和 `ExecCondition/ExecReload/ExecStart/ExecStartPre/ExecStartPost/ExecStop/ExecStopPost`（`a(sasbttttuii)`）可能在 `systemctl show --all` 中省略，仅这八项按空值处理，已有非空值原样保留。全部标量属性仍须返回。实际源服务的 `ExecStart`、已加载新服务的 `ExecStart` 和 `ExecStartPre` 必须非空，并继续验证原始 unit、有效启动钩子及运行 argv；不存在的目标 unit 不会被误判为运行服务。
 
+保留 enable/disable 的默认 daemon-reload，以便 `UnitFileState` 及时刷新。systemd 252 的 reload 会将仍在运行的其他服务的 `ExecStart` 执行记录清为 `start_time=[n/a]`、`pid=0`。源快照比较完整解析唯一命令的八字段 `path,argv[],ignore_errors,start_time,stop_time,pid,code,status`，未知结构拒绝；比较启动声明 `path/argv[]/ignore_errors`，并与真实 `/proc` 路径及 argv 交叉核对。运行记录必须满足 `ignore_errors=no`、`stop_time=[n/a]`、`code=(null)`、`status=0/0`，pid 只允许 0 或当前 MainPID，start_time 必须为完整方括号字段。只容许这类执行记录重置；原始 `ExecStart` 仍完整保存在 plan。MainPID、start_ticks、InvocationID、NRestarts、实际 ELF/文件指纹及其他全部快照字段继续严格比较，不因 reload 放宽。
+
 ## CLI 与映射
 
 ```sh
@@ -60,7 +62,7 @@ sudo python3 deploy/soo-migrate.py rollback --transaction /var/lib/soo-migrate/T
 
 `state.json` 含 `schema_version,state,events,instances,retained_resources,failure,updated_unix`；准备完成后增加 `plan_sha256`；回滚增加 `rollback_errors`。阶段值为 `preparing/prepare_failed/prepared/applying/applied/rolling_back/rolled_back/rollback_failed`。`events` 每项为 `{action,instance,unix}`，代表操作前已持久化的 intent，**不代表操作已经成功**。实例状态为 `source_touched,target_touched,ready,restored`，就绪后增加 `readiness={process,invocation_id,events,listeners}`。冻结 plan、输入、备份、源文件和已有 release 的指纹在使用前复核。
 
-逐项停旧前源快照精确比较失败时，额外保存 `source_difference={instance,paths}`；`paths` 只含变化的字典键/列表索引路径，不含旧值、新值、配置或环境正文。记录差异后仍按原严格规则失败并回滚，不豁免任何变化。
+逐项停旧前源快照按上述规则比较失败时，额外保存 `source_difference={instance,paths}`；`paths` 只含变化的字典键/列表索引路径，不含旧值、新值、配置或环境正文。记录差异后仍失败并回滚；命令声明及独立进程身份的变化均不豁免。
 
 ## 切换、就绪、回滚边界
 
