@@ -485,9 +485,7 @@ def rate_workload(base, directory, binaries, limited_socks, target):
     child = None
     with (secondary / "client.log").open("w") as log:
         try:
-            child = base.spawn([binaries["mihomo"], "-d", str(secondary), "-f", str(client_conf)],
-                               secondary, log, log)
-            base.wait_port(child, number)
+            child = base.start_mihomo(binaries["mihomo"], secondary, client_conf, log, number)
             result = rate_sessions(base, directory, limited_socks, ("127.0.0.1", number), target)
             result["unlimited_mihomo_pid"] = child.pid
             return result

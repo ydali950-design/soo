@@ -22,6 +22,13 @@ UUID = "00112233-4455-4677-8899-aabbccddeeff"
 KEY = "synthetic-runtime-key"
 HZ = os.sysconf("SC_CLK_TCK")
 CHILDREN = []
+MIHOMO_READY = b"soo-test-mihomo-post-up-v1\n"
+# The Linux post-up shell inherits the client's private cwd. No path is
+# interpolated into shell text or exported through the Python process.
+MIHOMO_POST_UP = (
+    "umask 077; set -C; export SOO_TEST_MIHOMO_READY_FILE=./post-up.ready; "
+    "printf '%s\\n' 'soo-test-mihomo-post-up-v1' > \"$SOO_TEST_MIHOMO_READY_FILE\""
+)
 
 
 def dump(path, data):
@@ -189,6 +196,87 @@ def wait_port(child, number):
     raise RuntimeError("readiness_timeout")
 
 
+def marker_state(marker):
+    try:
+        with marker.open("rb") as handle:
+            content = handle.read(len(MIHOMO_READY) + 1)
+    except FileNotFoundError:
+        return "missing"
+    if content == MIHOMO_READY:
+        return "complete"
+    if not content:
+        return "empty"
+    return "partial" if MIHOMO_READY.startswith(content) else "invalid"
+
+
+def wait_mihomo(child, marker, number, report):
+    # One shared budget, including the TCP probes. Never combine successes
+    # from different polls or accept a connection completed past the deadline.
+    start = time.monotonic_ns()
+    deadline = start + 25_000_000_000
+    report.update(wait_started_ns=start, deadline_ns=deadline, polls=[])
+    while time.monotonic_ns() < deadline:
+        report["stage"] = "poll_before"
+        if child.poll() is not None:
+            raise RuntimeError("process_exited_before_ready")
+        report["stage"] = "post_up"
+        row = {"post_up": marker_state(marker), "post_up_checked_ns": time.monotonic_ns()}
+        report["polls"].append(row)
+        report["stage"] = "mixed_tcp"
+        with socket.socket() as probe:
+            remaining = (deadline - time.monotonic_ns()) / 1e9
+            if remaining <= 0:
+                break
+            probe.settimeout(min(0.2, remaining))
+            row["tcp_errno"] = probe.connect_ex(("127.0.0.1", number))
+            row["tcp_checked_ns"] = time.monotonic_ns()
+        report["stage"] = "poll_after"
+        if child.poll() is not None:
+            raise RuntimeError("process_exited_before_ready")
+        checked = time.monotonic_ns()
+        row["alive_checked_ns"] = checked
+        if checked >= deadline:
+            break
+        if row["post_up"] == "complete" and row["tcp_errno"] == 0:
+            report.update(stage="ready", ready_ns=checked)
+            return
+        report["stage"] = "wait"
+        time.sleep(min(0.1, (deadline - checked) / 1e9))
+    raise RuntimeError("readiness_timeout")
+
+
+def start_mihomo(binary, directory, config, log, number):
+    marker = directory / "post-up.ready"
+    path = directory / "mihomo-readiness.json"
+    report = {"stage": "preflight", "started_ns": time.monotonic_ns(), "mixed_port": number}
+    child = None
+    try:
+        if os.path.lexists(marker):
+            raise RuntimeError("stale_post_up_marker")
+        report["stage"] = "spawn"
+        child = spawn([binary, "-d", str(directory), "-f", str(config), "-post-up", MIHOMO_POST_UP],
+                      directory, log, log)
+        report["pid"] = child.pid
+        wait_mihomo(child, marker, number, report)
+        dump(path, report)
+        if child.poll() is not None:
+            report["stage"] = "before_workload"
+            raise RuntimeError("process_exited_before_ready")
+        return child
+    except BaseException as error:
+        if str(error) in ("readiness_timeout", "process_exited_before_ready", "stale_post_up_marker"):
+            report["reason"] = str(error)
+        report.update(failed_ns=time.monotonic_ns(), error_type=type(error).__name__,
+                      errno=getattr(error, "errno", None), returncode=child.returncode if child else None)
+        try:
+            dump(path, report)
+        finally:
+            # The caller's finally owns the process only after a successful return.
+            if child is not None:
+                stop(child)
+        raise
+
+
 def workload(directory, binaries, socks, target, pids, duration):
     result = {"phases": []}
     with (directory / "load.stderr").open("w") as error:
@@ -298,8 +386,7 @@ def run_case(root, binaries, case, implementation, label, duration, target, targ
                       "log-level": "warning", "ipv6": False, "proxies": [proxy], "rules": ["MATCH,test"]}
             client_conf = directory / "client.json"
             client_conf.write_text(json.dumps(config))
-            client = spawn([binaries["mihomo"], "-d", str(directory), "-f", str(client_conf)], directory, client_log, client_log)
-            wait_port(client, socks_port)
+            client = start_mihomo(binaries["mihomo"], directory, client_conf, client_log, socks_port)
             result = workload(directory, binaries, f"127.0.0.1:{socks_port}", target,
                               {"server": server.pid, "mihomo": client.pid, "target": target_pid}, duration)
             result.update(protocol=case, implementation=implementation, label=label,
