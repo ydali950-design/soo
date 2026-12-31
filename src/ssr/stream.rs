@@ -269,7 +269,10 @@ impl AsyncRead for AuthStream {
                 if !(9..8192).contains(&length) {
                     return Poll::Ready(Err(invalid_stage("ssr_frame_length")));
                 }
-                this.frame = this.header.to_vec();
+                // Reuse the previous frame's allocation only after validating this length.
+                this.frame.clear();
+                this.frame.reserve_exact(length);
+                this.frame.extend_from_slice(&this.header);
                 this.frame.resize(length, 0);
                 this.frame_used = 4;
             }
@@ -349,8 +352,229 @@ impl AsyncWrite for AuthStream {
 mod tests {
     use super::*;
     use chacha20::cipher::StreamCipherSeek;
-    use std::{future::poll_fn, mem::MaybeUninit};
+    use hmac::{Hmac, Mac};
+    use sha1::Sha1;
+    use std::{
+        future::{Future, poll_fn},
+        mem::MaybeUninit,
+    };
     use tokio::io::AsyncReadExt;
+
+    const AUTH_READ_KEY: [u8; 20] = [7; 20];
+
+    // Construct peer input independently of AuthStream::queue_frame, including
+    // long padding and the largest accepted frame, which the writer does not emit.
+    fn auth_read_mac(sequence: u32, bytes: &[u8]) -> [u8; 20] {
+        let key = [AUTH_READ_KEY.as_slice(), &sequence.to_le_bytes()].concat();
+        let mut mac = Hmac::<Sha1>::new_from_slice(&key).unwrap();
+        mac.update(bytes);
+        mac.finalize().into_bytes().into()
+    }
+
+    fn auth_read_frame(sequence: u32, payload: &[u8], long_padding: bool) -> Vec<u8> {
+        let padding = if long_padding { 300 } else { 1 };
+        let mut frame = ((payload.len() + padding + 8) as u16)
+            .to_le_bytes()
+            .to_vec();
+        frame.extend_from_slice(&auth_read_mac(sequence, &frame)[..2]);
+        if long_padding {
+            frame.push(255);
+            frame.extend_from_slice(&(padding as u16).to_le_bytes());
+            frame.extend(std::iter::repeat_n(91, padding - 3));
+        } else {
+            frame.push(1);
+        }
+        frame.extend_from_slice(payload);
+        frame.extend_from_slice(&auth_read_mac(sequence, &frame)[..4]);
+        frame
+    }
+
+    async fn warmed_auth_reader() -> (AuthStream, tokio::io::DuplexStream) {
+        let (mut peer, socket) = tokio::io::duplex(8192);
+        let mut stream = AuthStream::new(Box::new(socket), AUTH_READ_KEY, vec![]);
+        let payload = vec![173; 8182];
+        peer.write_all(&auth_read_frame(1, &payload, false))
+            .await
+            .unwrap();
+        let mut returned = vec![0; payload.len()];
+        stream.read_exact(&mut returned).await.unwrap();
+        assert_eq!(returned, payload);
+        assert_eq!(stream.frame.len(), 8191);
+        assert_eq!(stream.read_sequence, 2);
+        (stream, peer)
+    }
+
+    #[tokio::test]
+    async fn auth_read_reuses_frame_storage_for_small_large_and_padded_frames() {
+        let (mut peer, socket) = tokio::io::duplex(8192);
+        let mut stream = AuthStream::new(Box::new(socket), AUTH_READ_KEY, vec![]);
+        assert_eq!(stream.frame.capacity(), 0);
+        let mut previous = None;
+        for (index, (size, long_padding)) in [
+            (1, false),
+            (8182, false),
+            (1, false),
+            (7883, true),
+            (1, true),
+            (8182, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let payload: Vec<_> = (0..size).map(|n| ((n + index * 17) % 251) as u8).collect();
+            let wire = auth_read_frame(index as u32 + 1, &payload, long_padding);
+            peer.write_all(&wire).await.unwrap();
+            // A one-byte read must leave the rest of this plaintext available;
+            // it must not parse another header or advance the sequence again.
+            assert_eq!(stream.read_u8().await.unwrap(), payload[0]);
+            assert_eq!(stream.frame, wire);
+            assert_eq!(stream.frame_used, wire.len());
+            assert_eq!(stream.read_sequence, index as u32 + 2);
+            let storage = (stream.frame.as_ptr(), stream.frame.capacity());
+            if let Some((ptr, capacity)) = previous
+                && wire.len() <= capacity
+            {
+                assert_eq!(storage, (ptr, capacity));
+            }
+            previous = Some(storage);
+            let mut rest = vec![0; payload.len() - 1];
+            stream.read_exact(&mut rest).await.unwrap();
+            assert_eq!(rest, payload[1..]);
+            assert_eq!(stream.read_sequence, index as u32 + 2);
+            assert_eq!((stream.frame.as_ptr(), stream.frame.capacity()), storage);
+        }
+        peer.shutdown().await.unwrap();
+        assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn auth_read_cancelled_partial_header_and_body_keep_reused_state() {
+        let (mut stream, mut peer) = warmed_auth_reader().await;
+        let storage = (stream.frame.as_ptr(), stream.frame.capacity());
+        let payload = b"new frame after a large frame";
+        let wire = auth_read_frame(2, payload, false);
+        let mut sent = 0;
+        for end in [2, 7, wire.len() - 1] {
+            peer.write_all(&wire[sent..end]).await.unwrap();
+            sent = end;
+            // Poll a real read future to Pending, then drop it. A second read
+            // with no more peer bytes must preserve exactly the same progress.
+            for _ in 0..2 {
+                let mut out = [0xa5; 8];
+                {
+                    let read = stream.read(&mut out);
+                    tokio::pin!(read);
+                    poll_fn(|cx| {
+                        assert!(read.as_mut().poll(cx).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                }
+                assert_eq!(out, [0xa5; 8]);
+                assert_eq!(stream.header_used, end.min(4));
+                assert_eq!(stream.read_sequence, 2);
+                assert_eq!((stream.frame.as_ptr(), stream.frame.capacity()), storage);
+                if end >= 4 {
+                    assert_eq!(stream.frame.len(), wire.len());
+                    assert_eq!(stream.frame_used, end);
+                    assert_eq!(stream.frame[..end], wire[..end]);
+                } else {
+                    assert_eq!(stream.frame.len(), 8191);
+                    assert_eq!(stream.frame_used, 8191);
+                }
+            }
+        }
+        peer.write_all(&wire[sent..]).await.unwrap();
+        let mut returned = vec![0; payload.len()];
+        stream.read_exact(&mut returned).await.unwrap();
+        assert_eq!(returned, payload);
+        assert_eq!(stream.read_sequence, 3);
+        assert_eq!((stream.frame.as_ptr(), stream.frame.capacity()), storage);
+    }
+
+    #[tokio::test]
+    async fn auth_read_reused_frame_rejects_invalid_input_without_delivery() {
+        for case in 0..7 {
+            let (mut stream, mut peer) = warmed_auth_reader().await;
+            let old_frame = stream.frame.clone();
+            let storage = (stream.frame.as_ptr(), stream.frame.capacity());
+            let mut wire = auth_read_frame(2, b"new", case == 5);
+            let expected = match case {
+                0 => {
+                    wire[2] ^= 1;
+                    "ssr_header_mac"
+                }
+                1 | 2 => {
+                    let length: u16 = if case == 1 { 8 } else { 8192 };
+                    wire[..2].copy_from_slice(&length.to_le_bytes());
+                    let mac = auth_read_mac(2, &wire[..2]);
+                    wire[2..4].copy_from_slice(&mac[..2]);
+                    "ssr_frame_length"
+                }
+                3 => {
+                    *wire.last_mut().unwrap() ^= 1;
+                    "ssr_frame_mac"
+                }
+                4 => {
+                    wire[4] = 0;
+                    "ssr_padding_marker"
+                }
+                5 => {
+                    wire[5..7].copy_from_slice(&2u16.to_le_bytes());
+                    "ssr_padding_length"
+                }
+                6 => {
+                    wire[4] = 250;
+                    "ssr_padding_range"
+                }
+                _ => unreachable!(),
+            };
+            if case >= 4 {
+                let end = wire.len() - 4;
+                let mac = auth_read_mac(2, &wire[..end]);
+                wire[end..].copy_from_slice(&mac[..4]);
+            }
+            peer.write_all(&wire).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut bytes = [0; 16];
+            let mut out = ReadBuf::new(&mut bytes);
+            out.put_slice(b"head");
+            let error = poll_fn(|cx| Pin::new(&mut stream).poll_read(cx, &mut out))
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(out.filled(), b"head");
+            assert_eq!(stream.read_sequence, 2);
+            assert_eq!((stream.frame.as_ptr(), stream.frame.capacity()), storage);
+            if case <= 2 {
+                assert_eq!(stream.frame, old_frame);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_read_reused_frame_distinguishes_clean_and_truncated_eof() {
+        let wire = auth_read_frame(2, b"next", false);
+        for end in [0, 2, 4, 7, wire.len() - 1] {
+            let (mut stream, mut peer) = warmed_auth_reader().await;
+            peer.write_all(&wire[..end]).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut bytes = [0; 16];
+            let mut out = ReadBuf::new(&mut bytes);
+            out.put_slice(b"head");
+            let result = poll_fn(|cx| Pin::new(&mut stream).poll_read(cx, &mut out)).await;
+            if end == 0 {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+                assert_eq!(error.to_string(), "ssr_frame_truncated");
+            }
+            assert_eq!(out.filled(), b"head");
+            assert_eq!(stream.read_sequence, 2);
+        }
+    }
 
     #[tokio::test]
     async fn cipher_read_preserves_prefix_across_pending_short_reads_and_eof() {
