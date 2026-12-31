@@ -1,4 +1,4 @@
-"""Linux soo download working-set comparison. See download_memory.md."""
+"""Linux download working-set comparison against soo or soga. See download_memory.md."""
 import argparse
 import concurrent.futures
 import importlib.util
@@ -222,6 +222,7 @@ def measure(base, directory, driver, pids, port, target, check):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--before-implementation", choices=("soo", "soga"), default="soo")
     parser.add_argument("--timeout", type=int, default=900)
     args = parser.parse_args()
     if sys.platform != "linux" or not 60 <= args.timeout <= 7200:
@@ -276,19 +277,12 @@ def main():
         return service
 
     def workload(directory, binaries, socks, address, pids, _duration):
-        config = json.loads((directory / "client.json").read_bytes())
-        proxy = config["proxies"][0]
         port = panels[-1].proxy_port
-        require(proxy["server"] == LOOPBACK and proxy["port"] == port and proxy["type"] == protocol
-                and socks == f"{LOOPBACK}:{config['mixed-port']}"
-                and address == f"{LOOPBACK}:{target.server_address[1]}", "proxy_mismatch")
-        options = dict(line.split("=", 1) for line in (directory / "server.conf").read_text().splitlines())
-        require(options["listen"] == LOOPBACK and options["proxy_protocol"] == "false", "server_options")
-        for role, path in (("server", binaries["soo"]), ("mihomo", binaries["mihomo"])):
-            require(Path(f"/proc/{pids[role]}/exe").samefile(path), "binary_identity_mismatch")
+        socks_port = handshake.verify_trial(directory, binaries, implementation, protocol, pids, port, socks)
+        require(address == f"{LOOPBACK}:{target.server_address[1]}", "target_mismatch")
         with (directory / "driver.log").open("wb") as log:
             driver = spawn([sys.executable, "-B", str(Path(__file__).resolve()), "--drive",
-                            str(config["mixed-port"]), str(target.server_address[1])],
+                            str(socks_port), str(target.server_address[1])],
                            directory, subprocess.PIPE, log, stdin=subprocess.PIPE)
             finished = False
             try:
@@ -321,6 +315,7 @@ def main():
         base.http = types.SimpleNamespace(server=types.SimpleNamespace(ThreadingHTTPServer=panel))
         base.dump(output / "manifest.json", {
             **manifest, "scripts": scripts, "workers": WORKERS, "clock_ticks_per_second": base.HZ,
+            "before_implementation": args.before_implementation, "after_implementation": "soo",
             "timeout_seconds": args.timeout, "command_limit_seconds": COMMAND_LIMIT,
             "window_seconds": WINDOW, "sample_interval_seconds": INTERVAL, "small_waves": SMALL_WAVES,
             "large_payload_bytes": LARGE, "small_payload_bytes": SMALL})
@@ -333,10 +328,11 @@ def main():
                     status["label"] = label
                     base.dump(output / "status.json", status)
                     require(aux.verified_manifest(root) == manifest and hashes() == scripts, "input_changed")
-                    binaries = {"soo": manifest[version]["path"], "mihomo": manifest["mihomo"]["path"]}
+                    implementation, binaries = handshake.trial_binaries(manifest, version, args.before_implementation)
                     target = aux.Target()
-                    result = base.run_case(output, binaries, protocol, "soo", label, 0,
+                    result = base.run_case(output, binaries, protocol, implementation, label, 0,
                                            "%s:%d" % target.server_address, os.getpid())
+                    require(result["implementation"] == implementation, "implementation_mismatch")
                     target.close()
                     base.dump(output / label / "target-errors.json", target.errors)
                     require(not (target.errors or target.sockets or errors or base.CHILDREN
