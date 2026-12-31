@@ -23,7 +23,7 @@ python3 -B tests/performance_ab/ssr_udp_check.py DIRECTORY --timeout 120
 
 ## 上报与证据
 
-按 `src/daemon.rs::report_once` 和 `src/journal.rs`，每个非空批次在发请求前已提交为 `sending`。面板在返回确认前以 `mode=ro` 读取同一 SQLite 文件，逐项核对该批次的 `user_id`、`u`、`d`。仅接受用户 7。保存原请求正文及摘要，非空批次号须依次对应唯一的 `traffic_acknowledged` 日志。允许周期和停机期间分批，按所有批次精确求和。空心跳 `data=[]` 单列，不要求其有批次号。确认正常停机且同一账本的 `batches` 和 `traffic` 两表均空。
+按 `src/daemon.rs::report_once` 和 `src/journal.rs`，每个非空批次在发请求前已提交为 `sending`。面板在返回确认前以 `mode=ro` 读取同一 SQLite 文件，逐项核对该批次的 `user_id`、`u`、`d`。仅接受用户 7。保存解析后的 `data`、原始正文的UTF-8字符串 `body_json`、字节长度和SHA256，不另外写正文文件；非空批次号须依次对应唯一的 `traffic_acknowledged` 日志。允许周期和停机期间分批，按所有批次精确求和。空心跳 `data=[]` 单列，不要求其有批次号。确认正常停机且同一账本的 `batches` 和 `traffic` 两表均空。
 
 - `verified-manifest.json` 保存已验证的三项输入和四份脚本的身份。运行结束复查输入。根目录 `result.json` 和 `status.json` 记录逐包状态、摘要、套接字来源、进程和监听快照、面板请求、发送中批次、确认批次号、关闭后账本统计及清理结果。
 - `ssr-native-udp/` 保存独立配置、客户端和服务日志、面板请求摘要、原始运行器结果和账本。根结果的 `artifacts` 给出对应文件摘要。含合成配置的证据仅用于内部验收。

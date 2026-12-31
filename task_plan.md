@@ -38,6 +38,8 @@ SSR静态组合已完成48窗并经两路复核，因吞吐和RSS回退不合入
 - final_comparison：6.3 Astra Ultra，base9d97228，branch codex/20261231-171817/final_comparison，worktree同运行目录下同名。仅新增tests/performance_ab/final_analyze.py及专属说明/测试；为真实soga/soo正式全量对照补离线复算，不伪装为两个soo，不改共享测量器。本地仅静态及既有证据离线复算，测试运行交主任务Linux。与内存工具无共享写入。
 - ssr_owned_frames：baseffd0ad1，branch codex/20261231-171817/ssr_owned_frames，worktree同运行目录下同名；仅SSR内部mod/stream/tls及ssr_codec。三逻辑发送阶段之间转移拥有缓冲，保留16KiB预读、IV/序号、ACK/control_flush、部分写及WriteZero恢复。设计核验后使用SSR私有FrameIo对象安全接口，保留动态边界，不叠加已回退的静态组合；缓冲池和虚调用变化仍需完整实测。profiling_build实现，6.3 Astra Ultra设计及代码审查，主任务独占公共计量集成测试与Linux。
 - ssr_runtime_udp：同base，branch codex/20261231-171817/ssr_runtime_udp，worktree同运行目录下同名；仅新增tests/performance_ab/ssr_udp_check.py及.md，正常release与独立Mihomo原生UDP、真实上报及进程清理验证，精确参数从现有代码提取；主任务串行执行。不得依赖测试机不存在的rustc/git，不改变现有runner。
+- SSR拥有缓冲版本09b48d5与补强回归5795942均完成静态终审。后者经主任务明确扩展范围，仅改server_tests及SSR的cfg(test)辅助构造，验证真实writer→write_counted的两个flush失败点；产品实现不变。分别纯编译并保留各自构建身份，Linux只运行最终5795942测试包，不将两次release字节一致性预先当作事实。
+- 主仓已集成正式对照复算器、两个内存测量工具及正常release SSR UDP工具；前者6项合成证据测试已在Linux通过，其余等待正式测量空窗。Redis恢复用例已核实：共享server恢复测试使用Trojan TLS，不能扩大称为VMess/SSR真实Redis恢复。
 
 ## 当前：新目标首轮代码优化
 - [x] 读取项目要求、现行目标及最近采样/独立因素结论；起点4828d278deb34c9fd4803cd1a0c37adb906e4fed，工作区干净。

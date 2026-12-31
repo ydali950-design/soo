@@ -110,3 +110,5 @@
 - 11db对应的SSR下载诊断栈中，582个server样本有189个包含sha1::compress::x86::digest_blocks、196个包含crypto::mac，三个_mm_sha1叶指令共161个；HMAC初始化包含9个。重叠栈不能相加，硬件SHA路径已实际出现，不是soft路径缺硬件加速。该诊断不替代正式吞吐与CPU验收。
 - Cargo锁定sha1 0.10.7、hmac 0.12.1、aws-lc-rs 1.20.0。RustCrypto HMAC状态内嵌，初始化/Clone本身不分配；现SSR queue_frame确有两次同key初始化。已有AWS-LC Key::new和Context克隆会分配，sign内部在栈上复制context；改后端不能宣传为消除当前HMAC堆分配。本轮尚未实施该因素，认证算法、输入、截断及比较均未改。
 - 正式对照工具需要真实soga/soo实现标识。原factor_analyze只适用两个soo因素，新增final_analyze负责正式12实例/模式及直连复算；内存工具通过显式before-implementation选择真实启动分支，不将soga二进制作为soo别名。
+- 新SSR真实writer计量回归使用8101字节载荷，AuthStream分成8100和1。首次数据flush失败即中止，不再发送尾段；因此wire应为26字节ACK加8114字节首段，只有第二次失败分支才另有15字节尾段。必须等底层探针真正进入目标Pending后核账，Tokio合作调度的Pending不能代替此边界证据。
+- 已核实四个可在无rustc/git测试机运行的Redis可选入口：runtime_mihomo黑洞覆盖四协议TCP/UDP与最终计费，两个server恢复用例覆盖Trojan TLS业务和协调器，distributed_redis覆盖协调器计数。黑洞成功不能当成真正Redis恢复，Trojan TLS恢复不能当成VMess/SSR同链路恢复。
