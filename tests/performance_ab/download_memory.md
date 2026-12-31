@@ -1,18 +1,23 @@
 # Linux 大回显后下载路径的 RSS 对照
 
-本实验比较两个 soo 可执行文件。它向每条会话实际回传大块数据，观察大回显和后续小回显完成后的进程 RSS。单次 P65536 同时产生 65,536 字节上传、5 字节请求头和 65,536 字节回传。不能把结果归因于单向下载，不能由应用层字节数推断底层某次 read 读到 64,800 字节、发生多少次系统调用、拆成几个协议帧，或指定缓冲区实际触碰了多少页。
+本实验默认比较两个 soo 版本，也可选择 soga 作为基线。每条会话实际回传大块数据，用于观察大回显和后续小回显完成后的进程 RSS。单次 P65536 同时产生 65,536 字节上传、5 字节请求头和 65,536 字节回传。不能把结果归因于单向下载，不能由应用层字节数推断底层某次 read 读到 64,800 字节、发生多少次系统调用、拆成几个协议帧，或指定缓冲区实际触碰了多少页。
 
 ## 运行方式
 
 在 Linux 测试机上串行执行，与吞吐、同速 CPU 和其他内存实验错开。将 `download_memory.py`、`auxiliary.py`、`handshake_memory.py`、`run_test_bundle.py` 放在同一目录。需要能读取同一网络命名空间的 `/proc/net/tcp`、四进程的 `/proc/PID/{stat,status}` 和子进程的 `/proc/PID/{exe,fd}`。为目标的 256 条连接线程、驱动的 16 个工作线程及代理和采样进程预留足够的线程数和文件描述符。
 
-`DIRECTORY/manifest.json` 沿用 `auxiliary.verified_manifest`。四个键恰为 `before`、`after`、`mihomo`、`runner`，每项含绝对文件路径 `path` 和 `sha256`。前两项分别为待对照的 soo 版本，`runner` 为经审查的 `tests/performance_ab/run.py`，工具会导入它。每试次前和整组结束时复核输入及四份脚本的 SHA256。
+`DIRECTORY/manifest.json` 沿用 `auxiliary.verified_manifest`。四个键恰为 `before`、`after`、`mihomo`、`runner`，每项含绝对文件路径 `path` 和 `sha256`。`runner` 为经审查的 `tests/performance_ab/run.py`，工具会导入它。每试次前和整组结束时复核输入及四份脚本的 SHA256。
+
+`--before-implementation` 可选 `soo` 或 `soga`，默认 `soo`。`before` 必须指向所选实现，`after` 固定为 soo。两种实现对照时不接受相同的二进制 SHA256。输出 `manifest.json` 记录 `before_implementation` 和 `after_implementation`。每试次由 `run_case` 按真实实现启动，核对回环端点、协议、服务配置以及 `/proc/PID/exe` 与清单路径的对应关系。结果中的 `version` 表示 `before` 或 `after`，`implementation` 表示真实启动分支，`server_sha256` 来自对应输入。
+
+两个 soo 版本对照与 soga 基线对照分别使用匹配的输入目录，每次选用下列一条命令。
 
 ```sh
 python3 -B tests/performance_ab/download_memory.py DIRECTORY --timeout 900
+python3 -B tests/performance_ab/download_memory.py DIRECTORY --before-implementation soga --timeout 900
 ```
 
-输出到新目录 `DIRECTORY/download-memory`，已存在则拒绝覆盖。使用 `run_case` 的回环配置、合成面板和独立数据库。每次试验都重新启动 soo、Mihomo 和单独的 Python 客户端驱动，并建立新的目标监听。先 VMess 后 SSR，分别三轮 before/after、after/before、before/after。每种协议六个试次，合计 12 个。控制进程同时承担目标、面板和采样，其 RSS、CPU 和跨试次留存均包含这些开销。
+输出到新目录 `DIRECTORY/download-memory`，已存在则拒绝覆盖。使用 `run_case` 的回环配置和合成面板，soo 试次另有独立数据库。每次试验都重新启动所选服务端、Mihomo 和单独的 Python 客户端驱动，并建立新的目标监听。先 VMess 后 SSR，分别三轮 before/after、after/before、before/after。每种协议六个试次，合计 12 个。控制进程同时承担目标、面板和采样，其 RSS、CPU 和跨试次留存均包含这些开销。
 
 ## 固定时序
 
@@ -27,7 +32,7 @@ python3 -B tests/performance_ab/download_memory.py DIRECTORY --timeout 900
 
 最后关闭 256 条会话，核验关闭后取零连接窗。每试次共 576 个 P65536、1,280 个 P32。首批的序号从 1 连续到 11，新增批从 1 到 6。目标校验每条连接身份、递增序号和请求全部正文，回显完整正文，驱动逐字节比对。控制端再次核对槽位、连接身份、序号、类型、长度和时间顺序。
 
-每窗 5 秒，每 250 ms 采一次，共 20 点。12 个试次合计 72 窗、1,440 个四进程采点，纯取样时间 360 秒。窗口前后复用 `handshake_memory.prove` 的 `burst` 端点检查，核对两份连续一致的监听和已建立连接快照。须确认 Mihomo 与 soo 各自持有匹配的 TCP 两端 FD 和 inode，收发队列和监听队列为空，保留连接持续存在。同步核目标端的当前连接数及累计身份集合。初始和关闭窗口要求实际连接数为零。双快照摘要的复算见 [握手测量说明](handshake_memory.md)。
+每窗 5 秒，每 250 ms 采一次，共 20 点。12 个试次合计 72 窗、1,440 个四进程采点，纯取样时间 360 秒。窗口前后复用 `handshake_memory.prove` 的 `burst` 端点检查，核对两份连续一致的监听和已建立连接快照。须确认 Mihomo 与所选服务端各自持有匹配的 TCP 两端 FD 和 inode，收发队列和监听队列为空，保留连接持续存在。同步核目标端的当前连接数及累计身份集合。初始和关闭窗口要求实际连接数为零。双快照摘要的复算见 [握手测量说明](handshake_memory.md)。
 
 ## 输出与复算
 
