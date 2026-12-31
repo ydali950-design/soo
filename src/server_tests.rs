@@ -257,6 +257,46 @@ fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
     future.poll(&mut Context::from_waker(std::task::Waker::noop()))
 }
 
+#[test]
+fn ready_rate_wait_needs_no_timer_driver() {
+    let lease = relay_lease(0.0, 0.0);
+    let activity = Activity::new();
+    let initial = *activity.0.lock().unwrap();
+    // Poll across the chunk boundary without entering a Tokio runtime.
+    let mut wait = std::pin::pin!(wait_rate(&lease, 16_385, &activity));
+    assert!(matches!(poll_once(wait.as_mut()), Poll::Ready(Ok(()))));
+    assert_eq!(*activity.0.lock().unwrap(), initial);
+}
+
+#[tokio::test]
+async fn pending_rate_wait_refreshes_activity_until_the_limiter_is_released() {
+    let lease = relay_lease(1.0, 0.0);
+    // Hold the user's rate queue by parking an earlier reservation mid-wait.
+    let mut blocker = Box::pin(lease.user.limiter.wait_one(16_384));
+    assert!(poll_once(blocker.as_mut()).is_pending());
+    let activity = Activity::new();
+    let mut wait = std::pin::pin!(wait_rate(&lease, 1, &activity));
+    timeout(Duration::from_secs(3), async {
+        for _ in 0..2 {
+            let previous = *activity.0.lock().unwrap();
+            poll_fn(|cx| {
+                assert!(wait.as_mut().poll(cx).is_pending());
+                if *activity.0.lock().unwrap() > previous {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+        }
+        drop(blocker);
+        wait.await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+}
+
 #[tokio::test]
 async fn upload_ready_prefix_does_not_wait_for_more_data() {
     for chunks in [vec![b"a".to_vec()], vec![b"ab".to_vec(), b"cd".to_vec()]] {
@@ -540,6 +580,13 @@ async fn shared_rate_setting_preserves_read_boundaries_during_redis_fallback() {
         assert_eq!(meter.take(&[]).iter().map(|v| v.u).sum::<u64>(), 16_426);
     }
     lease.distributed.as_ref().unwrap().close().await.unwrap();
+    lease.distributed_speed_limit = true;
+    assert!(matches!(
+        wait_rate(&lease, 1, &Activity::new()).await,
+        Err(Error::Distributed(
+            crate::distributed::LimitError::Cancelled
+        ))
+    ));
 }
 
 #[tokio::test]

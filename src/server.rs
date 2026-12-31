@@ -614,9 +614,20 @@ async fn wait_rate(lease: &Lease, bytes: usize, activity: &Activity) -> Result<(
             Ok::<(), Error>(())
         };
         tokio::pin!(wait);
-        let mut ticks = tokio::time::interval(Duration::from_millis(250));
+        let mut ticks = None;
         loop {
-            tokio::select! {biased;result= &mut wait=>{result?;break},_=ticks.tick()=>activity.touch()}
+            tokio::select! {
+                biased;
+                result = &mut wait => {
+                    result?;
+                    break;
+                }
+                // Only allocate the heartbeat timer if the rate wait is pending.
+                _ = async {
+                    ticks.get_or_insert_with(|| tokio::time::interval(Duration::from_millis(250)))
+                        .tick().await
+                } => activity.touch(),
+            }
         }
         remaining -= n;
     }
