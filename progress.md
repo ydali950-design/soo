@@ -274,3 +274,11 @@
 - 16种syscall进入/退出tracepoint及3种调度格式已保存。合成pipe/socket探针134事件成功，提供新解析器精确样本；尚未把它记为产品采样。
 - 容量回收dd033eac已审查集成为3679867，只有VMess读侧和3项测试；fmt/all-target Clippy通过，运行测试0。连续3个小帧后缩容策略仍待测试机验收。
 - capacity_measurement：branch codex/20261231-141046/capacity_measurement，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-141046/capacity_measurement，base9f2257d。仅新增tests/performance_ab/capacity_transition.py及专属说明/测试，不改其他共享文件；静态AST检查，真实运行交主任务。三轮主序列0/64/256/0与独立64关闭试次，逐段记录小请求转换和大小交替。
+
+- 新测量工具b3a36a4/736f791经6.3复核后集成为56aab7a/5033bf8；Linux6项解析测试通过，normal VMess CPU四窗口质量通过，继续SSR、诊断符号及IO。全部是诊断样本，不计正式性能。
+- 容量测量工具1341f78集成为124671a，静态复核通过；最终代码3679867的独立只读交叉审查无阻断，测试包ec41e14编译中。
+- 新查找中引用不存在本地namespace_runner.py和src/meter.rs，已用文件列表及远端已核验脚本取证，分别确认远端namespace_runner.py、src/users.rs::Meter；未对未知内容实施改动。
+
+- 本轮24诊断窗全部通过，CPU26217样本、IO1841809完整配对；服务器sendto短写10/116008。6.3 Astra复核同意暂不改下载写路径。排队等待字段不可解释，未改系统开关。
+- 容量Linux包CI52914711912完成，SHA及全部产品源码核验通过；功能→互通→容量转换→30秒满载→402.653184Mbps定速依次执行中，已在读取结果前固定保留容差。
+- 已集成测量工具提交124671a、56aab7a、5033bf8；执行仍仅在授权Linux，原节点身份及文件每阶段核验。

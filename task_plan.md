@@ -21,9 +21,9 @@
 以11dbab5产品源码为本轮基线，重新取得四进程CPU、真实读写请求/返回长度、短写与调度证据，随后依据证据选择转发/写入单因素；保留flush成功后计量。全部运行测试仍只在现有Linux测试机。
 
 ## 进行中：最终源码下载定位、容量回收及SSR尾延迟
-- [ ] 纯编译诊断构建、现场快照与11dbab5新采样，质量门禁排除丢样/解析不全。
+- [x] 纯编译诊断构建、现场快照与11dbab5新采样：16 CPU与8 IO窗均有效零丢样，6.3 Astra独立复核；调度排队等待因内核未启用统计而不可用。
 - [ ] VMess容量回收独立因素，0/64/256/0连接、大帧转小流量、持续大帧CPU与小包p95三轮对照。
-- [ ] 下载证据驱动改动与SSR上传CPU/尾延迟单因素对照，功能回归与6.3 Astra Ultra审计。
+- [ ] 下载证据不足以确认可改主因，保留写入/flush/计量；复验SSR直接读取7cbca64→11dbab5的满载和定速CPU/尾延迟单因素，功能回归与6.3 Astra Ultra审计。
 - [ ] 最终证据、原节点保护核验、清理及交付；不提前宣称两倍性能。
 - 基准9f2257da2ec5974a02298b534e7a443c93d26910，src/Cargo等同11dbab5，主仓开始干净。
 - vmess_capacity：6.3 Astra Ultra；branch codex/20261231-141046/vmess_capacity；worktree C:/Users/barne/.codex/worktrees/parallel/soo/20261231-141046/vmess_capacity。仅src/vmess/stream.rs、src/vmess/tests.rs、tests/vmess_codec.rs；无前置依赖。静态fmt/Clippy/--no-run，远端执行由主任务负责。
