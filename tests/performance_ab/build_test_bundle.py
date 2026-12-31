@@ -12,6 +12,7 @@ import shutil
 import struct
 import subprocess
 import tarfile
+import time
 
 
 TARGET = "x86_64-unknown-linux-gnu"
@@ -114,6 +115,13 @@ def main():
                         "AWS_LC_SYS_USE_SYSTEM": "0", "RUSTFLAGS": ""})
     cargo = ["cargo", f"+{TOOLCHAIN}"]
     commands = []
+    stage_resources = {}
+    jobs = environment.get("CARGO_BUILD_JOBS")
+    parallelism = {
+        "CARGO_BUILD_JOBS": jobs if jobs is None or re.fullmatch(r"-?[0-9]{1,10}", jobs) else "redacted",
+        "cpu_count": os.cpu_count(),
+        "affinity_cpu_count": len(os.sched_getaffinity(0)),
+    }
 
     def capture(name, command):
         commands.append({"argv": command, "cwd": str(source),
@@ -121,7 +129,21 @@ def main():
         stdout = evidence / f"{name}.jsonl"
         stderr = evidence / f"{name}.stderr.txt"
         with stdout.open("wb") as out, stderr.open("wb") as err:
-            subprocess.run(command, cwd=source, env=environment, stdout=out, stderr=err, check=True)
+            started = time.monotonic_ns()
+            with subprocess.Popen(command, cwd=source, env=environment, stdout=out, stderr=err) as child:
+                try:
+                    _, status, usage = os.wait4(child.pid, 0)
+                except BaseException:
+                    child.kill()
+                    raise
+                # wait4 already reaped this command. Popen must not wait for it again.
+                child.returncode = os.waitstatus_to_exitcode(status)
+                elapsed_ns = time.monotonic_ns() - started
+                if child.returncode:
+                    raise subprocess.CalledProcessError(child.returncode, command)
+        stage_resources[name] = {"command_index": len(commands) - 1, "elapsed_ns": elapsed_ns,
+                                 "user_cpu_seconds": usage.ru_utime, "system_cpu_seconds": usage.ru_stime,
+                                 "max_rss_kib": usage.ru_maxrss}
         paths.extend((stdout, stderr))
         return stdout
 
@@ -187,6 +209,7 @@ def main():
         elf_metadata[relative] = output(["readelf", "--wide", "-h", "-l", "-d", "-V", str(path)], source)
     build = {"source_sha": args.source_sha, "source_tree": output(["git", "rev-parse", "HEAD^{tree}"], checkout),
              "commands": commands, "toolchain": toolchain,
+             "resources": {"parallelism": parallelism, "stages": stage_resources},
              "environment": {key: environment[key] for key in ("CARGO_TARGET_DIR", "CARGO_TERM_COLOR", "AWS_LC_SYS_USE_SYSTEM", "RUSTFLAGS")},
              "profile_source": "source/Cargo.toml", "target": TARGET,
              "product_artifact": release_artifacts[0], "test_product_artifact": test_products[0],
