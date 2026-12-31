@@ -219,6 +219,8 @@ struct ReadTrace {
     requests: Vec<(usize, usize)>,
     dropped: bool,
     zero_write_once: bool,
+    flush_pending_once: bool,
+    flush_error_once: bool,
 }
 struct TracedIo {
     inner: DuplexStream,
@@ -255,7 +257,18 @@ impl AsyncWrite for TracedIo {
         Pin::new(&mut this.inner).poll_write(cx, bytes)
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        let this = self.get_mut();
+        {
+            let mut trace = this.trace.lock().unwrap();
+            if std::mem::take(&mut trace.flush_pending_once) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if std::mem::take(&mut trace.flush_error_once) {
+                return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+            }
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
@@ -764,6 +777,171 @@ async fn cancelled_partial_flush_preserves_full_and_short_downlink_records() {
         }
         assert_eq!(wire.len(), expected.len());
         assert!(wire == expected);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_write_preserves_three_unflushed_downlink_frames() {
+    timeout(Duration::from_secs(5), async {
+        let mut fixture = Fixture::valid(162);
+        fixture.capacity = 7;
+        let (mut channel, mut client, mut cipher) = downlink(&fixture).await;
+        let parts: [&[u8]; 4] = [b"one", b"two", b"three", b"replacement"];
+        // Fill all three pending buffers without flushing or reading from the peer.
+        for part in &parts[..3] {
+            assert_eq!(channel.write(part).await.unwrap(), part.len());
+        }
+        let mut wire = vec![0; fixture.capacity];
+        tokio::select! {
+            biased;
+            result = channel.write(b"cancelled") => panic!("write bypassed backpressure: {result:?}"),
+            result = client.read_exact(&mut wire) => { result.unwrap(); }
+        }
+        // Cancel the blocked write after a partial record reaches the peer.
+        tokio::join!(
+            async {
+                channel.write_all(parts[3]).await.unwrap();
+                channel.shutdown().await.unwrap();
+            },
+            async { client.read_to_end(&mut wire).await.unwrap() }
+        );
+        let mut expected = Vec::new();
+        for (i, part) in parts.into_iter().enumerate() {
+            let mut body = frame(i as u32 + 2, part, false);
+            cipher.apply_keystream(&mut body);
+            expected.extend(record(0x17, &body));
+        }
+        assert_eq!(wire, expected);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn read_control_ack_follows_three_queued_data_frames_after_cancellation() {
+    timeout(Duration::from_secs(5), async {
+        let mut fixture = Fixture::valid(163);
+        fixture.capacity = 7;
+        let (mut channel, mut client, mut cipher) = downlink(&fixture).await;
+        let parts: [&[u8]; 3] = [b"first", b"second", b"third"];
+        for part in parts {
+            assert_eq!(channel.write(part).await.unwrap(), part.len());
+        }
+        let mut incoming_cipher = ChaCha20::new((&carrier_key()).into(), (&[5; 12]).into());
+        incoming_cipher.seek((35 + 7) as u64);
+        let mut incoming = [frame(1, &[], false), frame(2, b"one", false)].concat();
+        incoming_cipher.apply_keystream(&mut incoming);
+        // One record lets the read side reach the control ACK before blocking
+        // on the opposite direction, even with a seven-byte raw capacity.
+        let encoded = record(0x17, &incoming);
+        let mut expected = Vec::new();
+        for (index, part) in parts.into_iter().chain([&[][..]]).enumerate() {
+            let mut body = frame(index as u32 + 2, part, false);
+            cipher.apply_keystream(&mut body);
+            expected.extend(record(0x17, &body));
+        }
+        let mut wire = vec![0; expected.len()];
+        // Cancel only after the control read has emitted an observed raw
+        // prefix; do not infer progress from a wall-clock timeout.
+        tokio::select! {
+            biased;
+            result = channel.read_u8() => panic!("read bypassed ACK backpressure: {result:?}"),
+            _ = async {
+                client.write_all(&encoded).await.unwrap();
+                client.read_exact(&mut wire[..fixture.capacity]).await.unwrap();
+            } => {}
+        }
+        let mut payload = [0; 3];
+        let (read, received) = tokio::join!(
+            channel.read_exact(&mut payload),
+            client.read_exact(&mut wire[fixture.capacity..])
+        );
+        read.unwrap();
+        received.unwrap();
+        assert_eq!(&payload, b"one");
+        assert_eq!(wire, expected);
+        tokio::join!(
+            async {
+                channel.write_all(b"reply").await.unwrap();
+                channel.shutdown().await.unwrap();
+            },
+            async {
+                let (kind, mut body) = read_record(&mut client).await;
+                assert_eq!(kind, 0x17);
+                cipher.apply_keystream(&mut body);
+                assert_eq!(body, frame(6, b"reply", false));
+                assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+            }
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn raw_flush_pending_and_error_are_propagated_without_replaying_wire() {
+    timeout(Duration::from_secs(3), async {
+        let fixture = Fixture::valid(164);
+        let (mut channel, mut client, mut cipher) = downlink(&fixture).await;
+        channel.write_all(b"one").await.unwrap();
+        {
+            let mut trace = fixture.trace.lock().unwrap();
+            trace.flush_pending_once = true;
+            trace.flush_error_once = true;
+        }
+        std::future::poll_fn(|cx| {
+            assert!(Pin::new(&mut channel).poll_flush(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(
+            channel.flush().await.unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        channel.flush().await.unwrap();
+        channel.write_all(b"two").await.unwrap();
+        channel.shutdown().await.unwrap();
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).await.unwrap();
+        let mut expected = Vec::new();
+        for (sequence, payload) in [(2, b"one"), (3, b"two")] {
+            let mut body = frame(sequence, payload, false);
+            cipher.apply_keystream(&mut body);
+            expected.extend(record(0x17, &body));
+        }
+        assert_eq!(wire, expected);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_flush_at_record_header_frame_body_and_tag_boundaries_resumes() {
+    timeout(Duration::from_secs(5), async {
+        for (index, capacity) in [1, 4, 5, 6, 10, 77].into_iter().enumerate() {
+            let mut fixture = Fixture::valid(180 + index as u32);
+            fixture.capacity = capacity;
+            let (mut channel, mut client, mut cipher) = downlink(&fixture).await;
+            let payload = [37; 64];
+            channel.write_all(&payload).await.unwrap();
+            let mut wire = vec![0; capacity];
+            tokio::select! {
+                result = channel.flush() => panic!("flush bypassed partial write: {result:?}"),
+                result = client.read_exact(&mut wire) => { result.unwrap(); }
+            }
+            tokio::join!(
+                async {
+                    channel.flush().await.unwrap();
+                    channel.shutdown().await.unwrap();
+                },
+                async { client.read_to_end(&mut wire).await.unwrap() }
+            );
+            let mut body = frame(2, &payload, false);
+            cipher.apply_keystream(&mut body);
+            assert_eq!(wire, record(0x17, &body));
+        }
     })
     .await
     .unwrap();

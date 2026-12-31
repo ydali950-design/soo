@@ -4,7 +4,7 @@
 //! follows tls1.2_ticket_auth; cryptographic primitives are supplied by libraries.
 use super::{
     Authenticator, check_timestamp, crypto, now,
-    stream::{Pending, fill, invalid},
+    stream::{FrameIo, Pending, fill, invalid},
 };
 use crate::{Error, wire::BoxIo};
 use rand::RngCore;
@@ -129,6 +129,29 @@ pub(super) struct RecordStream {
     output: Pending,
 }
 
+impl FrameIo for RecordStream {
+    fn poll_frame(&mut self, cx: &mut Context<'_>, frame: &mut Pending) -> Poll<io::Result<()>> {
+        if frame.bytes.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        let size = frame.bytes.len() - frame.position;
+        if size > 16_384 {
+            // CipherStream's standalone slice API can produce 16 KiB + IV.
+            // Preserve its original record splitting. Auth's <= 8109-byte
+            // frames always fit the ownership-transfer path, even with the IV.
+            return frame.drain(self, cx);
+        }
+        ready!(self.output.drain(&mut self.inner, cx))?;
+        debug_assert!(frame.position >= 5);
+        frame.position -= 5;
+        let header = &mut frame.bytes[frame.position..frame.position + 5];
+        header[..3].copy_from_slice(&[0x17, 3, 3]);
+        header[3..].copy_from_slice(&(size as u16).to_be_bytes());
+        std::mem::swap(&mut self.output, frame);
+        Poll::Ready(Ok(()))
+    }
+}
+
 impl AsyncRead for RecordStream {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -216,10 +239,9 @@ impl AsyncWrite for RecordStream {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn record_writes_reuse_drained_storage_and_keep_the_body_limit() {
-        let mut stream = RecordStream {
-            inner: Box::new(tokio::io::empty()),
+    fn stream(inner: BoxIo) -> RecordStream {
+        RecordStream {
+            inner,
             header: [0; 5],
             header_used: 0,
             payload: Vec::new(),
@@ -227,7 +249,12 @@ mod tests {
             position: 0,
             closed: false,
             output: Pending::default(),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn record_writes_reuse_drained_storage_and_keep_the_body_limit() {
+        let mut stream = stream(Box::new(tokio::io::empty()));
         stream.write_all(&[0; 21]).await.unwrap();
         assert!(stream.output.bytes.capacity() < 16_384);
         stream.flush().await.unwrap();
@@ -243,5 +270,73 @@ mod tests {
             stream.flush().await.unwrap();
             assert!(stream.output.bytes.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn owned_records_keep_allocation_and_rotate_drained_slots() {
+        let mut stream = stream(Box::new(tokio::io::empty()));
+        let mut frame = Pending::default();
+        let mut allocations = std::collections::BTreeSet::new();
+        for (round, size) in [8109, 8109, 1, 32, 8109, 1, 8109].into_iter().enumerate() {
+            frame.bytes.resize(17, 0);
+            frame.bytes.extend(std::iter::repeat_n(7, size));
+            frame.position = 17;
+            let pointer = frame.bytes.as_ptr();
+            let capacity = frame.bytes.capacity();
+            std::future::poll_fn(|cx| stream.poll_frame(cx, &mut frame))
+                .await
+                .unwrap();
+            assert!(frame.bytes.is_empty());
+            assert_eq!(stream.output.bytes.as_ptr(), pointer);
+            assert_eq!(stream.output.bytes.capacity(), capacity);
+            assert_eq!(
+                &stream.output.bytes[stream.output.position..],
+                record(0x17, &vec![7; size])
+            );
+            allocations.insert(pointer as usize);
+            stream.flush().await.unwrap();
+            if round >= 2 {
+                assert_eq!(allocations.len(), 2);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_owned_cipher_frame_keeps_record_split_across_pending() {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let (socket, mut peer) = tokio::io::duplex(7);
+            let mut stream = stream(Box::new(socket));
+            let payload: Vec<_> = (0..16_396).map(|i| (i % 251) as u8).collect();
+            let mut frame = Pending {
+                bytes: vec![0; 5],
+                position: 5,
+            };
+            frame.bytes.extend_from_slice(&payload);
+            std::future::poll_fn(|cx| {
+                assert!(stream.poll_frame(cx, &mut frame).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            assert_eq!(frame.position, 5 + 16_384);
+            let mut wire = Vec::new();
+            tokio::join!(
+                async {
+                    std::future::poll_fn(|cx| stream.poll_frame(cx, &mut frame))
+                        .await
+                        .unwrap();
+                    assert!(frame.bytes.is_empty());
+                    stream.shutdown().await.unwrap();
+                },
+                async { peer.read_to_end(&mut wire).await.unwrap() }
+            );
+            let expected = [
+                record(0x17, &payload[..16_384]),
+                record(0x17, &payload[16_384..]),
+            ]
+            .concat();
+            assert_eq!(wire, expected);
+        })
+        .await
+        .unwrap();
     }
 }
