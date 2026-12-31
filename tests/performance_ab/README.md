@@ -281,4 +281,4 @@ VMess的`0/64/256/0`、大请求转小请求及反复切换测量见[capacity_tr
 
 离线`factor_analyze.py CAPTURE/results.json NEW_OUTPUT --mode full|paced --protocol vmess|ssr --before-sha256 SHA --after-sha256 SHA`处理本轮六次AB/BA/AB独立因素数据。保留同目录`manifest.json`、`status.json`、`tool-identity.json`及每个标签的`result.json`、`server.conf`、`U-samples.json`、`D-samples.json`。工具只读取证据，不启动产品或负载；输出`trials.csv`、`pairs.csv`、`summary.json`。
 
-`groups`包含全部窗口，定速CPU结论须另核`eligibility`的双方合格配对数量和实际速差。三轮各窗p95中位数与合池p95分别保存。四角色RSS可由周期采点复算；采集器未保留全窗首末CPU端点，所以周期样本只证明已观测区间增量下界，不能独立复算全窗CPU秒或精确elapsed。二进制摘要与操作者提供的已验证摘要相连，离线工具不会打开远端ELF路径。本轮因素试验没有direct控制，不用于宣布两倍目标。
+`groups`包含全部窗口，定速CPU结论须另核`eligibility`的双方合格配对数量和实际速差。三轮各窗p95中位数与合池p95分别保存。四角色RSS可由周期采点复算；采集器未保留全窗首末CPU端点，所以周期样本只证明已观测区间增量下界，不能独立复算全窗CPU秒或精确elapsed。二进制摘要与操作者提供的已验证摘要相连，离线工具不会打开远端ELF路径。本轮因素试验没有direct控制，是两个soo版本的因素比较，不能用来宣布对soga全面领先。现行标准见[当前性能验收目标](../../docs/PERFORMANCE_TARGET.md)；历史输出中的CPU减半字段保留原义，不再作为当前验收门槛。
