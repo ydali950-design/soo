@@ -62,7 +62,7 @@ sudo python3 deploy/soo-migrate.py rollback --transaction /var/lib/soo-migrate/T
 
 ## 切换、就绪、回滚边界
 
-全机锁为 `/run/soo-migrate.lock`。prepare 缺少专用用户和同名组时创建 `soo` 系统用户/组以及 `/var/lib/soo 0700`；已有账号/目录只验证，不改 UID/GID/权限。两者不完整或非专用账号直接拒绝。prepare 不安装新实例，不停旧服务。临时 check 目录为 `/run/soo-migrate-check-<事务ID>`、root:soo `0750`，只清理自己创建的两个文件和目录。
+全机锁为 `/run/soo-migrate.lock`。prepare 缺少专用用户和同名组时创建 `soo` 系统用户/组以及 `/var/lib/soo 0700`；已有账号/目录只验证，不改 UID/GID/权限。两者不完整或非专用账号直接拒绝。prepare 不安装新实例，不停旧服务。临时 check 目录为 `/opt/soo/checks/<事务ID>`、root:soo `0750`，只清理自己创建的两个文件和该 UUID 目录。共享 `/opt/soo/checks` 在 durable intent 后按需创建并保留；它及 `/opt`、`/opt/soo` 须为可信 root:root `0755`，已有目录不改权限。若所在挂载为 `noexec`，明确返回 `check_directory_noexec`，不修改系统挂载或自动换路径。此位置避免依赖 `/run` 可执行。
 
 该锁只约束本脚本的其他进程，不能原子阻止管理员或其他工具修改服务。每项停旧前、启新前重新检查现有 soo 的节点/账本身份，启新前再检查账本不存在；回滚启旧前检查活动 soo 冲突，但保留并允许已经生成的账本。最终检查与 systemd 操作之间仍有极短外部并发窗口，迁移期间应暂停其他部署控制器。
 

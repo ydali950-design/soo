@@ -31,7 +31,7 @@ STATE_DIRECTORY = Path('/var/lib/soo')
 LOCK = Path('/run/soo-migrate.lock')
 PROC = Path('/proc')
 CGROUP = Path('/sys/fs/cgroup')
-CHECK_ROOT = Path('/run')
+CHECK_ROOT = Path('/opt/soo/checks')
 SYSTEMCTL = 'systemctl'
 JOURNALCTL = 'journalctl'
 USERADD = 'useradd'
@@ -721,7 +721,17 @@ def unit_bytes(item, binary):
 
 
 def local_check(tx, binary_data, config_data, account):
-    directory = CHECK_ROOT / ('soo-migrate-check-' + tx.path.name)
+    tx.intent('ensure_check_root')
+    root_directory(CHECK_ROOT)
+    for ancestor in (Path('/opt'), Path('/opt/soo'), CHECK_ROOT):
+        info = ancestor.stat()
+        require(info.st_uid == info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o755,
+                'check_root_permissions_invalid')
+    if str(CHECK_ROOT) not in tx.state['retained_resources']:
+        tx.state['retained_resources'].append(str(CHECK_ROOT))
+        tx.save()
+    require(not os.statvfs(CHECK_ROOT).f_flag & os.ST_NOEXEC, 'check_directory_noexec')
+    directory = CHECK_ROOT / tx.path.name
     require(not directory.exists(), 'check_directory_exists')
     tx.intent('create_check_directory')
     create_directory(directory, 0o750, gid=account['gid'])
