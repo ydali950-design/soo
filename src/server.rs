@@ -256,7 +256,7 @@ async fn connection(
     state: Arc<ServerState>,
     udp_budget: Arc<Semaphore>,
 ) -> Result<(), Error> {
-    socket.set_nodelay(true)?;
+    socket.set_nodelay(false)?;
     let handshake = async {
         let (source, socket) =
             crate::proxy::accept_stream(socket, source, &config.proxy_protocol).await?;
