@@ -10,6 +10,7 @@ use soo::{
 use std::{
     fmt, io,
     net::SocketAddr,
+    path::Path,
     pin::Pin,
     process::Stdio,
     sync::Arc,
@@ -19,7 +20,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream, UdpSocket},
-    process::Command,
+    process::{Child, Command},
     task::JoinSet,
     time::timeout,
 };
@@ -56,6 +57,115 @@ impl Trace {
             .inspect_err(|error| self.event(stage, format_args!("error={error:?}")))
             .unwrap()
     }
+}
+
+const MIHOMO_READY_ENV: &str = "SOO_TEST_MIHOMO_READY_FILE";
+const MIHOMO_READY_CONTENT: &[u8] = b"soo-test-mihomo-post-up-v1\n";
+// This interoperability fixture runs on Linux. Mihomo executes this literal with
+// sh -c after hub.Parse returns, including tunnel.OnRunning. The private path is
+// supplied only through the child's environment, never interpolated as code.
+const MIHOMO_POST_UP: &str =
+    r#"umask 077; printf '%s\n' 'soo-test-mihomo-post-up-v1' > "$SOO_TEST_MIHOMO_READY_FILE""#;
+
+#[derive(Debug)]
+struct MihomoReadiness {
+    post_up: bool,
+    mixed_tcp: bool,
+}
+
+impl MihomoReadiness {
+    fn ready(&self) -> bool {
+        self.post_up && self.mixed_tcp
+    }
+}
+
+fn require_mihomo_running(child: &mut Child) -> io::Result<()> {
+    if let Some(status) = child.try_wait()? {
+        return Err(io::Error::other(format!(
+            "Mihomo exited during startup: {status}"
+        )));
+    }
+    Ok(())
+}
+
+async fn mihomo_readiness(
+    child: &mut Child,
+    mixed: SocketAddr,
+    marker: &Path,
+) -> io::Result<MihomoReadiness> {
+    require_mihomo_running(child)?;
+    let post_up = match std::fs::read(marker) {
+        // A shell redirection can expose an empty/partial file before printf
+        // finishes. Neither a missing file nor incomplete content is readiness.
+        Ok(contents) => contents == MIHOMO_READY_CONTENT,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    let mixed_tcp = TcpStream::connect(mixed).await.is_ok();
+    require_mihomo_running(child)?;
+    Ok(MihomoReadiness { post_up, mixed_tcp })
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn peer_readiness_requires_post_up_tcp_and_live_process() {
+    let files = tempfile::tempdir().unwrap();
+    let marker = files.path().join("post up 'quoted' $literal.ready");
+    assert!(!marker.try_exists().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mixed = listener.local_addr().unwrap();
+    let mut child = Command::new("sh")
+        .args(["-c", "read -r line"])
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    // A real listening socket is insufficient while post-up has not completed.
+    let state = mihomo_readiness(&mut child, mixed, &marker).await.unwrap();
+    assert!(state.mixed_tcp && !state.post_up && !state.ready());
+    drop(listener.accept().await.unwrap());
+    for partial in [&b""[..], &MIHOMO_READY_CONTENT[..8], b"different\n"] {
+        std::fs::write(&marker, partial).unwrap();
+        let state = mihomo_readiness(&mut child, mixed, &marker).await.unwrap();
+        assert!(state.mixed_tcp && !state.post_up && !state.ready());
+        drop(listener.accept().await.unwrap());
+    }
+
+    // Execute the actual literal, including its environment-only quoted path.
+    let result = Command::new("sh")
+        .args(["-c", MIHOMO_POST_UP])
+        .env(MIHOMO_READY_ENV, &marker)
+        .output()
+        .await
+        .unwrap();
+    assert!(result.status.success());
+    assert_eq!(std::fs::read(&marker).unwrap(), MIHOMO_READY_CONTENT);
+    let state = mihomo_readiness(&mut child, mixed, &marker).await.unwrap();
+    assert!(state.ready());
+    drop(listener.accept().await.unwrap());
+
+    // Hold our own bound, non-listening loopback port: a complete marker alone
+    // cannot pass, and no other process can take the selected destination.
+    let bound = tokio::net::TcpSocket::new_v4().unwrap();
+    bound.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let state = mihomo_readiness(&mut child, bound.local_addr().unwrap(), &marker)
+        .await
+        .unwrap();
+    assert!(state.post_up && !state.mixed_tcp && !state.ready());
+
+    // Preserve both valid readiness inputs, but let the peer process exit.
+    drop(child.stdin.take());
+    child.wait().await.unwrap();
+    let error = mihomo_readiness(&mut child, mixed, &marker)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert!(
+        error
+            .to_string()
+            .starts_with("Mihomo exited during startup:")
+    );
 }
 
 // Count only bytes actually accepted by the wrapped I/O. No payloads, keys, new
@@ -379,6 +489,8 @@ async fn independent_ssr_carrier_tcp_and_udp() {
         let mixed = reservation.local_addr().unwrap();
         drop(reservation);
         let files = tempfile::tempdir().unwrap();
+        let post_up_marker = files.path().join("post-up.ready");
+        assert!(!post_up_marker.try_exists().unwrap());
         let config = files.path().join("mihomo.yaml");
         std::fs::write(&config,format!("mixed-port: {}\nallow-lan: false\nbind-address: 127.0.0.1\nmode: rule\nlog-level: warning\nipv6: false\nproxies:\n  - name: soo-test\n    type: ssr\n    server: 127.0.0.1\n    port: {}\n    cipher: chacha20-ietf\n    password: local-carrier-fixture\n    protocol: auth_aes128_sha1\n    protocol-param: '101:local-user-fixture'\n    obfs: tls1.2_ticket_auth\n    udp: true\nrules:\n  - MATCH,soo-test\n",mixed.port(),address.port())).unwrap();
         let mut child = Command::new(binary)
@@ -386,6 +498,9 @@ async fn independent_ssr_carrier_tcp_and_udp() {
             .arg(files.path())
             .arg("-f")
             .arg(&config)
+            .arg("-post-up")
+            .arg(MIHOMO_POST_UP)
+            .env(MIHOMO_READY_ENV, &post_up_marker)
             // The test-bundle runner already archives these streams separately.
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
@@ -397,15 +512,28 @@ async fn independent_ssr_carrier_tcp_and_udp() {
             format_args!("pid={:?} mixed={mixed} ssr={address}", child.id()),
         );
         timeout(Duration::from_secs(10), async {
+            let mut post_up_logged = false;
+            let mut mixed_tcp_logged = false;
             loop {
-                if TcpStream::connect(mixed).await.is_ok() {
+                let readiness = trace.checked(
+                    "mihomo_readiness",
+                    mihomo_readiness(&mut child, mixed, &post_up_marker).await,
+                );
+                if readiness.post_up && !post_up_logged {
+                    trace.event("post_up_ready", "content_verified=true");
+                    post_up_logged = true;
+                }
+                if readiness.mixed_tcp && !mixed_tcp_logged {
                     trace.event("mixed_tcp_ready", format_args!("mixed={mixed}"));
+                    mixed_tcp_logged = true;
+                }
+                if readiness.ready() {
+                    trace.event(
+                        "mihomo_ready",
+                        "post_up=true mixed_tcp=true process_alive=true",
+                    );
                     break;
                 }
-                assert!(
-                    child.try_wait().unwrap().is_none(),
-                    "Mihomo exited during startup"
-                );
                 tokio::time::sleep(Duration::from_millis(40)).await;
             }
         })
@@ -427,6 +555,7 @@ async fn independent_ssr_carrier_tcp_and_udp() {
             trace.event("echo_result", format_args!("result={result:?}"));
             trace.checked("echo_copy", result);
         });
+        trace.checked("mihomo_before_socks", require_mihomo_running(&mut child));
         let mut client = connect_socks(mixed, echo_address, trace.role("client", 1)).await;
         let payload: Vec<u8> = (0..524_288).map(|n| (n % 251) as u8).collect();
         let mut returned = vec![0; payload.len()];
