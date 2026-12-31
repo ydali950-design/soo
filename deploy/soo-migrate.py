@@ -1,0 +1,1315 @@
+#!/usr/bin/env python3
+"""Restricted, journaled Linux/systemd soga -> soo migration (stdlib only).
+
+No automatic configuration translation. See soo-migrate.schema.md before use.
+Every public error is a fixed category; subprocess output is never echoed.
+"""
+
+import argparse
+import contextlib
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import time
+import uuid
+from urllib.parse import urlsplit
+
+
+TRANSACTIONS = Path('/var/lib/soo-migrate')
+RELEASES = Path('/opt/soo/releases')
+CONFIGS = Path('/etc/soo')
+UNITS = Path('/etc/systemd/system')
+STATE_DIRECTORY = Path('/var/lib/soo')
+LOCK = Path('/run/soo-migrate.lock')
+PROC = Path('/proc')
+CGROUP = Path('/sys/fs/cgroup')
+CHECK_ROOT = Path('/run')
+SYSTEMCTL = 'systemctl'
+JOURNALCTL = 'journalctl'
+USERADD = 'useradd'
+MAX_TEXT = 256 * 1024
+MAX_BINARY = 256 * 1024 * 1024
+STOP_SECONDS = 180
+SAFE_PATH = re.compile(r'/[A-Za-z0-9_./@:+-]+\Z')
+UNIT_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.@-]{0,180}\.service\Z')
+INSTANCE = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*\Z')
+HEX = re.compile(r'[0-9a-f]{64}\Z')
+STANDARD_ENV = frozenset(('LANG', 'PATH', 'HOME', 'LOGNAME', 'USER', 'SHELL',
+                         'INVOCATION_ID', 'JOURNAL_STREAM', 'SYSTEMD_EXEC_PID',
+                         'LANGUAGE', 'LC_ALL', 'LC_CTYPE', 'PWD'))
+PROPERTIES = ('Id', 'LoadState', 'ActiveState', 'SubState', 'MainPID',
+              'UnitFileState', 'FragmentPath', 'DropInPaths', 'Type', 'User',
+              'Group', 'WorkingDirectory', 'Environment', 'EnvironmentFiles',
+              'PassEnvironment', 'UnsetEnvironment', 'ExecStart', 'ExecStartPre',
+              'ExecStartPost', 'ExecStop', 'ExecStopPost', 'ExecCondition',
+              'ExecReload', 'ControlGroup', 'InvocationID', 'KillMode',
+              'RootDirectory', 'RootImage', 'PrivateNetwork', 'DynamicUser',
+              'NetworkNamespacePath', 'TriggeredBy', 'NRestarts', 'Result',
+              'ExecMainCode', 'ExecMainStatus')
+FIXED_ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C', 'LC_ALL': 'C'}
+CANCELLED = False
+
+
+class MigrationError(Exception):
+    pass
+
+
+def require(condition, reason):
+    if not condition:
+        raise MigrationError(reason)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def encoded(value):
+    return (json.dumps(value, sort_keys=True, indent=2, ensure_ascii=True) + '\n').encode()
+
+
+def absolute(value):
+    require(isinstance(value, str) and bool(SAFE_PATH.fullmatch(value)), 'path_invalid')
+    p = Path(value)
+    require(str(p) == value and '..' not in p.parts and '.' not in p.parts, 'path_not_canonical')
+    return p
+
+
+def no_symlinks(path, missing=False):
+    p = absolute(str(path))
+    current = Path('/')
+    for part in p.parts[1:]:
+        current = current / part
+        try:
+            s = current.lstat()
+        except FileNotFoundError:
+            require(missing, 'path_missing')
+            continue
+        require(not stat.S_ISLNK(s.st_mode), 'path_symlink_rejected')
+        if current != p:
+            require(stat.S_ISDIR(s.st_mode) and s.st_uid == 0
+                    and not s.st_mode & 0o022, 'parent_directory_untrusted')
+    return p
+
+
+def file_record(path, limit=MAX_TEXT):
+    p = no_symlinks(path)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    with os.fdopen(os.open(p, flags), 'rb') as handle:
+        first = os.fstat(handle.fileno())
+        require(stat.S_ISREG(first.st_mode) and first.st_uid == 0
+                and not first.st_mode & 0o022 and first.st_nlink == 1, 'file_untrusted')
+        require(first.st_size <= limit, 'file_too_large')
+        data = handle.read(limit + 1)
+        last = os.fstat(handle.fileno())
+    require((first.st_dev, first.st_ino, first.st_size, first.st_mtime_ns)
+            == (last.st_dev, last.st_ino, last.st_size, last.st_mtime_ns)
+            and len(data) == first.st_size, 'file_changed_during_read')
+    return {'path': str(p), 'sha256': sha(data), 'bytes': len(data),
+            'mode': stat.S_IMODE(first.st_mode), 'uid': first.st_uid,
+            'gid': first.st_gid, 'device': first.st_dev, 'inode': first.st_ino}, data
+
+
+def same_file(record):
+    current, _ = file_record(record['path'], MAX_BINARY)
+    require(current == record, 'frozen_file_changed')
+
+
+def fsync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def create_file(path, data, mode=0o600, gid=0):
+    no_symlinks(path, missing=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    with os.fdopen(fd, 'wb') as handle:
+        os.fchmod(handle.fileno(), mode)
+        os.fchown(handle.fileno(), 0, gid)
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    fsync_directory(path.parent)
+
+
+def json_read(path, limit=16 * 1024 * 1024):
+    _, data = file_record(path, limit)
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, 'json_duplicate_key')
+            result[key] = value
+        return result
+    try:
+        return json.loads(data, object_pairs_hook=unique)
+    except (UnicodeError, ValueError):
+        raise MigrationError('json_invalid') from None
+
+
+def command(argv, timeout=20, allow_failure=False, **kwargs):
+    checkpoint()
+    try:
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, timeout=timeout,
+                                env=FIXED_ENV, **kwargs)
+    except subprocess.TimeoutExpired:
+        raise MigrationError('command_timeout') from None
+    except OSError:
+        raise MigrationError('command_unavailable') from None
+    checkpoint()
+    require(allow_failure or result.returncode == 0, 'command_failed')
+    return result
+
+
+def systemd(unit):
+    # Inventory may include unrelated escaped systemd names. Selected source and
+    # generated target names receive the narrower validation separately.
+    require(isinstance(unit, str) and unit.endswith('.service') and not unit.startswith('-')
+            and not any(c.isspace() or ord(c) < 32 for c in unit), 'unit_name_invalid')
+    r = command([SYSTEMCTL, 'show', unit, '--no-pager', '--all',
+                 '--property=' + ','.join(PROPERTIES)], allow_failure=True)
+    try:
+        result = dict(line.split('=', 1) for line in r.stdout.decode().splitlines() if '=' in line)
+    except (UnicodeError, ValueError):
+        raise MigrationError('systemd_reply_invalid') from None
+    require(set(PROPERTIES) <= set(result), 'systemd_properties_missing')
+    require(r.returncode == 0 or result['LoadState'] == 'not-found', 'systemd_query_failed')
+    return {key: result[key] for key in PROPERTIES}
+
+
+def cgroup_pids(group):
+    require((CGROUP / 'cgroup.controllers').is_file(), 'cgroup_v2_required')
+    if not group:
+        return []
+    require(group.startswith('/') and '..' not in Path(group).parts, 'cgroup_path_invalid')
+    directory = CGROUP / group.lstrip('/')
+    if not directory.exists():
+        return []
+    result = set()
+    for p in [directory / 'cgroup.procs', *directory.rglob('cgroup.procs')]:
+        try:
+            result.update(int(n) for n in p.read_text().split())
+        except FileNotFoundError:
+            continue
+    return sorted(result)
+
+
+def proc_identity(pid):
+    path = PROC / str(pid)
+    raw = (path / 'stat').read_text()
+    fields = raw[raw.rfind(')') + 2:].split()
+    require(len(fields) >= 20, 'process_stat_invalid')
+    executable = os.readlink(path / 'exe')
+    require(not executable.endswith(' (deleted)'), 'running_binary_deleted')
+    require(os.readlink(path / 'ns/net') == os.readlink(PROC / 'self/ns/net'),
+            'network_namespace_unsupported')
+    return {'pid': pid, 'start_ticks': int(fields[19]), 'exe': executable}
+
+
+def executable_processes(name):
+    result = []
+    for p in PROC.iterdir():
+        if not p.name.isdecimal():
+            continue
+        try:
+            value = os.readlink(p / 'exe')
+        except FileNotFoundError:
+            continue
+        except PermissionError:
+            raise MigrationError('process_inventory_permission_denied') from None
+        if Path(value.removesuffix(' (deleted)')).name == name:
+            result.append(proc_identity(int(p.name)))
+    return sorted(result, key=lambda item: item['pid'])
+
+
+def arguments(pid):
+    raw = (PROC / str(pid) / 'cmdline').read_bytes()
+    require(raw.endswith(b'\0'), 'process_arguments_invalid')
+    try:
+        return [token.decode('utf-8') for token in raw[:-1].split(b'\0')]
+    except UnicodeError:
+        raise MigrationError('process_arguments_invalid') from None
+
+
+def running_binary_matches(pid, record):
+    info = (PROC / str(pid) / 'exe').stat()
+    require((info.st_dev, info.st_ino) == (record['device'], record['inode']),
+            'running_binary_inode_mismatch')
+
+
+def source_arguments(argv):
+    require(len(argv) >= 3 and len(argv) % 2 == 1, 'source_arguments_unsupported')
+    flags = {}
+    for i in range(1, len(argv), 2):
+        require(argv[i] in ('-c', '-b', '-w', '-r', '-d')
+                and argv[i] not in flags, 'source_arguments_unsupported')
+        flags[argv[i]] = str(absolute(argv[i + 1]))
+    require('-c' in flags, 'source_config_not_explicit')
+    return flags
+
+
+def flat_config(data):
+    require(len(data) <= MAX_TEXT, 'config_too_large')
+    try:
+        text = data.decode('utf-8-sig')
+    except UnicodeError:
+        raise MigrationError('config_encoding_invalid') from None
+    fields = {}
+    require(not any(c in text for c in ('\v', '\f', '\x85', '\u2028', '\u2029')),
+            'config_line_separator_unsupported')
+    for raw in text.split('\n'):
+        raw = raw.strip()
+        if not raw or raw.startswith('#'):
+            continue
+        require('=' in raw, 'flat_config_required')
+        name, value = (part.strip() for part in raw.split('=', 1))
+        require(name not in fields and bool(re.fullmatch(r'[A-Za-z0-9_]+', name)),
+                'config_key_invalid_or_duplicate')
+        require(not any(ord(c) < 32 or ord(c) == 127 for c in value), 'config_value_invalid')
+        fields[name] = value
+    return fields
+
+
+def node_identity(fields):
+    require(fields.get('type') == 'sspanel-uim' and fields.get('api') == 'webapi',
+            'panel_type_must_be_explicit')
+    require(fields.get('server_type') in ('v2ray', 'ssr', 'trojan'), 'protocol_must_be_explicit')
+    node = fields.get('node_id', '')
+    require(node.isascii() and node.isdecimal() and 0 < int(node) <= 2**63 - 1,
+            'node_id_invalid')
+    url = fields.get('webapi_url', '')
+    require(bool(url) and '\n' not in url, 'panel_url_missing')
+    # Exactly Config::scope; do not canonicalize host case, ports or URL paths.
+    scope = sha((url.rstrip('/') + '\n' + str(int(node))).encode())
+    if fields['server_type'] == 'v2ray' and 'vless' in fields:
+        require(fields['vless'] == 'false', 'vless_not_supported')
+    return {'scope': scope, 'protocol': fields['server_type'], 'node_id': int(node),
+            'endpoint_node': panel_endpoint(url, int(node))}
+
+
+def panel_endpoint(url, node):
+    # Config::scope above remains byte-identical to the product. This separate
+    # semantic identity rejects duplicate endpoints despite host case or an
+    # explicitly written default port. Ambiguous URL spellings are unsupported.
+    require(url.isascii() and not any(c.isspace() or ord(c) < 32 for c in url),
+            'panel_url_form_unsupported')
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        raise MigrationError('panel_url_form_unsupported') from None
+    require(parts.scheme in ('http', 'https') and host and parts.path in ('', '/')
+            and not parts.query and not parts.fragment and '?' not in url and '#' not in url
+            and bool(re.fullmatch(r'(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(?::[0-9]+)?', parts.netloc)),
+            'panel_url_form_unsupported')
+    try:
+        host = str(ipaddress.ip_address(host))
+    except ValueError:
+        require(':' not in host and not host.endswith('.')
+                and all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label)
+                        for label in host.split('.')), 'panel_host_unsupported')
+        last = host.split('.')[-1]
+        require(not last.isdecimal() and not re.fullmatch(r'0x[0-9a-f]+', last),
+                'noncanonical_ipv4_not_supported')
+    port = port if port is not None else (443 if parts.scheme == 'https' else 80)
+    require(1 <= port <= 65535, 'panel_port_invalid')
+    return sha((parts.scheme + '\n' + host + '\n' + str(port) + '\n' + str(node)).encode())
+
+
+def socket_table():
+    result = []
+    for name, transport in (('tcp', 'tcp'), ('tcp6', 'tcp'), ('udp', 'udp'), ('udp6', 'udp')):
+        path = PROC / 'net' / name
+        try:
+            lines = path.read_text().splitlines()[1:]
+        except FileNotFoundError:
+            continue
+        for line in lines:
+            fields = line.split()
+            require(len(fields) >= 10, 'socket_table_invalid')
+            local, remote, state_value = fields[1:4]
+            if transport == 'tcp' and state_value != '0A':
+                continue
+            if transport == 'udp' and (state_value != '07' or int(remote.split(':')[1], 16) != 0):
+                continue
+            address, port = local.split(':')
+            if int(port, 16) == 0:
+                continue
+            result.append({'transport': transport, 'family': 6 if name.endswith('6') else 4,
+                           'address_hex': address, 'port': int(port, 16), 'inode': int(fields[9])})
+    return result
+
+
+def owned_sockets(pid):
+    inodes = set()
+    for entry in (PROC / str(pid) / 'fd').iterdir():
+        try:
+            link = os.readlink(entry)
+        except FileNotFoundError:
+            continue
+        match = re.fullmatch(r'socket:\[([0-9]+)\]', link)
+        if match:
+            inodes.add(int(match[1]))
+    return sorted((item for item in socket_table() if item['inode'] in inodes),
+                  key=lambda item: (item['transport'], item['family'], item['address_hex'], item['port']))
+
+
+def endpoint(item):
+    return {k: item[k] for k in ('transport', 'family', 'address_hex', 'port')}
+
+
+def inbound_sockets(pid, protocol):
+    sockets = owned_sockets(pid)
+    tcp = [s for s in sockets if s['transport'] == 'tcp']
+    require(1 <= len(tcp) <= 2, 'tcp_listener_layout_unsupported')
+    ports = {s['port'] for s in tcp}
+    require(len(ports) == 1, 'multiple_listener_ports_unsupported')
+    udp = [s for s in sockets if s['transport'] == 'udp' and s['port'] in ports]
+    if protocol == 'ssr':
+        require({(s['family'], s['address_hex'], s['port']) for s in udp}
+                == {(s['family'], s['address_hex'], s['port']) for s in tcp},
+                'ssr_udp_listener_missing')
+    else:
+        require(not udp, 'unexpected_udp_listener')
+    return [endpoint(s) for s in tcp + udp]
+
+
+def unit_file_compatible(data, unit, argv):
+    allowed = {
+        'Unit': {'Description', 'Documentation', 'After', 'Wants'},
+        'Service': {'Type', 'User', 'Group', 'WorkingDirectory', 'ExecStart',
+                    'Restart', 'RestartSec', 'LimitNOFILE', 'LimitNPROC',
+                    'LimitAS', 'LimitRSS', 'LimitCORE', 'StartLimitInterval', 'StartLimitBurst',
+                    'TasksMax', 'TimeoutStartSec', 'TimeoutStopSec', 'KillMode',
+                    'KillSignal', 'UMask', 'StandardOutput', 'StandardError'},
+        'Install': {'WantedBy'},
+    }
+    try:
+        lines = data.decode('utf-8').splitlines()
+    except UnicodeError:
+        raise MigrationError('source_unit_encoding_unsupported') from None
+    section = None
+    entries = {}
+    for raw in lines:
+        raw = raw.strip()
+        if not raw or raw.startswith(('#', ';')):
+            continue
+        if raw.startswith('[') and raw.endswith(']'):
+            section = raw[1:-1]
+            require(section in allowed, 'source_unit_section_unsupported')
+            continue
+        require(section in allowed and '=' in raw and not raw.endswith('\\'),
+                'source_unit_syntax_unsupported')
+        key, value = (v.strip() for v in raw.split('=', 1))
+        require(key in allowed[section] and (section, key) not in entries,
+                'source_unit_directive_unsupported')
+        entries[(section, key)] = value
+    for key in ('After', 'Wants'):
+        require(set(entries.get(('Unit', key), '').split()) <= {'network.target', 'network-online.target'},
+                'source_dependencies_unsupported')
+    require(entries.get(('Install', 'WantedBy'), '') in ('', 'multi-user.target'),
+            'source_install_semantics_unsupported')
+    start = entries.get(('Service', 'ExecStart'), '')
+    instance = unit.partition('@')[2].removesuffix('.service')
+    start = start.replace('%i', instance).replace('%n', unit)
+    tokens = start.split()
+    require(tokens == argv and all(bool(SAFE_PATH.fullmatch(v)) or v in ('-c', '-b', '-w', '-r', '-d')
+                                  for v in tokens), 'source_execstart_not_direct')
+
+
+def source_snapshot(unit, process):
+    require(bool(UNIT_NAME.fullmatch(unit)), 'source_unit_name_unsupported')
+    properties = systemd(unit)
+    require(properties['Id'] == unit and properties['ActiveState'] == 'active'
+            and properties['SubState'] == 'running'
+            and properties['MainPID'] == str(process['pid']), 'source_not_running')
+    require(properties['Type'] in ('simple', 'exec') and properties['KillMode'] == 'control-group',
+            'source_service_type_unsupported')
+    require(properties['UnitFileState'] in ('enabled', 'disabled'), 'source_enable_state_unsupported')
+    for key in ('DropInPaths', 'Environment', 'EnvironmentFiles', 'PassEnvironment', 'UnsetEnvironment',
+                'ExecStartPre', 'ExecStartPost', 'ExecStop', 'ExecStopPost', 'ExecCondition', 'ExecReload',
+                'RootDirectory', 'RootImage', 'NetworkNamespacePath', 'TriggeredBy'):
+        require(not properties[key], 'source_launch_semantics_unsupported')
+    require(properties['PrivateNetwork'] == 'no' and properties['DynamicUser'] == 'no',
+            'source_namespace_unsupported')
+    require(cgroup_pids(properties['ControlGroup']) == [process['pid']], 'source_children_unsupported')
+    argv = arguments(process['pid'])
+    require(argv[0] == process['exe'], 'source_executable_mismatch')
+    flags = source_arguments(argv)
+    env = (PROC / str(process['pid']) / 'environ').read_bytes()
+    names = {entry.split(b'=', 1)[0].decode('ascii') for entry in env.split(b'\0') if entry}
+    require(names <= STANDARD_ENV, 'source_application_environment_unsupported')
+    unit_record, unit_data = file_record(properties['FragmentPath'])
+    unit_file_compatible(unit_data, unit, argv)
+    binary_record, _ = file_record(process['exe'], MAX_BINARY)
+    running_binary_matches(process['pid'], binary_record)
+    config_record, config_data = file_record(flags['-c'])
+    node = node_identity(flat_config(config_data))
+    extras = []
+    for flag, path in flags.items():
+        if flag == '-c':
+            continue
+        record, data = file_record(path)
+        require(not data, 'source_auxiliary_file_nonempty')
+        extras.append({'flag': flag, 'file': record})
+    listeners = inbound_sockets(process['pid'], node['protocol'])
+    require(proc_identity(process['pid']) == process and systemd(unit) == properties,
+            'source_changed_during_inspection')
+    return {'unit': unit, 'process': process, 'properties': properties, 'binary': binary_record,
+            'config': config_record, 'unit_file': unit_record, 'auxiliary_files': extras,
+            'arguments_sha256': sha(encoded(argv)), 'environment_sha256': sha(env),
+            'node': node, 'listeners': listeners}
+
+
+def discover_sources():
+    r = command([SYSTEMCTL, 'list-units', '--type=service', '--state=running',
+                 '--no-legend', '--plain', '--no-pager'])
+    units = [line.split()[0] for line in r.stdout.decode().splitlines() if line.strip()]
+    running = executable_processes('soga')
+    by_pid = {p['pid']: p for p in running}
+    found = []
+    seen = set()
+    for unit in units:
+        properties = systemd(unit)
+        pid = int(properties['MainPID'])
+        if pid in by_pid:
+            require(pid not in seen, 'source_unit_alias_unsupported')
+            found.append(source_snapshot(unit, by_pid[pid]))
+            seen.add(pid)
+    require(seen == set(by_pid), 'soga_outside_supported_systemd_service')
+    return sorted(found, key=lambda item: item['unit'])
+
+
+def inspect(output):
+    sources = discover_sources()
+    mapping = {'schema_version': 1, 'instances': [
+        {'source_unit': s['unit'], 'instance': None, 'config': None, 'environment_file': None}
+        for s in sources]}
+    if output:
+        create_file(absolute(output), encoded(mapping))
+    return {'schema_version': 1, 'action': 'inspect', 'state': 'inspected',
+            'sources': [{'source_unit': s['unit'], 'source_config': s['config']['path']}
+                        for s in sources], 'mapping': mapping}
+
+
+class Transaction:
+    def __init__(self, path, state):
+        self.path = path
+        self.state = state
+
+    def save(self):
+        self.state['updated_unix'] = time.time()
+        temp = self.path / ('state-' + uuid.uuid4().hex + '.tmp')
+        create_file(temp, encoded(self.state))
+        current = self.path / 'state.json'
+        if current.exists():
+            file_record(current, 16 * 1024 * 1024)
+        os.replace(temp, current)
+        fsync_directory(self.path)
+
+    def intent(self, action, instance=None):
+        checkpoint()
+        self.state['events'].append({'action': action, 'instance': instance,
+                                     'unix': time.time()})
+        self.save()
+
+
+def create_directory(path, mode=0o700, uid=0, gid=0):
+    no_symlinks(path, missing=True)
+    path.mkdir(mode=mode)
+    os.chown(path, uid, gid)
+    os.chmod(path, mode)
+    fsync_directory(path.parent)
+
+
+def root_directory(path, mode=0o755):
+    no_symlinks(path, missing=True)
+    if not path.exists():
+        root_directory(path.parent)
+        create_directory(path, mode)
+    s = path.stat()
+    require(stat.S_ISDIR(s.st_mode) and s.st_uid == 0 and not s.st_mode & 0o022,
+            'directory_untrusted')
+
+
+def ensure_account(tx, create=True):
+    import grp
+    import pwd
+    try:
+        user = pwd.getpwnam('soo')
+    except KeyError:
+        user = None
+    try:
+        group = grp.getgrnam('soo')
+    except KeyError:
+        group = None
+    require((user is None) == (group is None), 'soo_account_partial_or_conflicting')
+    if user is None:
+        require(create, 'soo_account_missing')
+        tx.intent('create_soo_account')
+        command([USERADD, '--system', '--user-group', '--home-dir', str(STATE_DIRECTORY),
+                 '--no-create-home', '--shell', '/usr/sbin/nologin', 'soo'])
+        user, group = pwd.getpwnam('soo'), grp.getgrnam('soo')
+        tx.state['retained_resources'].append('soo_account')
+        tx.save()
+    require(user.pw_uid != 0 and group.gr_gid != 0 and user.pw_gid == group.gr_gid
+            and user.pw_dir == str(STATE_DIRECTORY)
+            and user.pw_shell in ('/usr/sbin/nologin', '/sbin/nologin', '/bin/false'),
+            'soo_account_not_dedicated')
+    no_symlinks(STATE_DIRECTORY, missing=True)
+    if not STATE_DIRECTORY.exists():
+        require(create, 'soo_state_directory_missing')
+        tx.intent('create_state_directory')
+        create_directory(STATE_DIRECTORY, 0o700, user.pw_uid, group.gr_gid)
+        tx.state['retained_resources'].append(str(STATE_DIRECTORY))
+        tx.save()
+    s = STATE_DIRECTORY.stat()
+    require(stat.S_ISDIR(s.st_mode) and s.st_uid == user.pw_uid and s.st_gid == group.gr_gid
+            and stat.S_IMODE(s.st_mode) == 0o700, 'soo_state_directory_permissions_invalid')
+    return {'uid': user.pw_uid, 'gid': group.gr_gid}
+
+
+def ledger_paths(fields, identity):
+    default = STATE_DIRECTORY / ('traffic-' + identity['scope'] + '.db')
+    explicit = absolute(fields['soo_state_database']) if 'soo_state_database' in fields else default
+    require(explicit.parent == STATE_DIRECTORY, 'ledger_directory_unsupported')
+    return sorted({str(default), str(explicit)})
+
+
+def absent_ledgers(paths):
+    # This one dedicated directory is owned by soo, unlike input/config paths.
+    # Do not weaken the general root-owned parent rule.
+    no_symlinks(STATE_DIRECTORY, missing=True)
+    if STATE_DIRECTORY.exists():
+        import pwd
+        user = pwd.getpwnam('soo')
+        info = STATE_DIRECTORY.stat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == user.pw_uid
+                and info.st_gid == user.pw_gid and stat.S_IMODE(info.st_mode) == 0o700,
+                'soo_state_directory_permissions_invalid')
+    for value in paths:
+        require(absolute(value).parent == STATE_DIRECTORY, 'ledger_directory_unsupported')
+        for suffix in ('', '.lock', '-journal', '-wal', '-shm'):
+            p = Path(value + suffix)
+            require(not os.path.lexists(p), 'ledger_already_exists')
+
+
+def existing_soo_nodes():
+    nodes = []
+    for process in executable_processes('soo'):
+        argv = arguments(process['pid'])
+        require(len(argv) == 4 and argv[1] == 'run' and argv[2] in ('-c', '--config'),
+                'existing_soo_arguments_unsupported')
+        p = absolute(argv[3])
+        require(p.suffix == '.conf', 'existing_soo_config_format_unsupported')
+        record, data = file_record(p)
+        fields = flat_config(data)
+        identity = node_identity(fields)
+        nodes.append({'node': identity, 'ledgers': ledger_paths(fields, identity),
+                      'process': process, 'config': record})
+    return nodes
+
+
+def reject_duplicate_nodes(instances):
+    scopes = [item['node']['scope'] for item in instances]
+    endpoints = [item['node']['endpoint_node'] for item in instances]
+    ledger_sets = [ledger_family(item['ledger_guards']) for item in instances]
+    require(len(set(scopes)) == len(scopes) and len(set(endpoints)) == len(endpoints)
+            and sum(len(paths) for paths in ledger_sets) == len(set().union(*ledger_sets)),
+            'mapping_duplicate_panel_node_or_ledger')
+    ledgers = set().union(*ledger_sets)
+    for other in existing_soo_nodes():
+        require(other['node']['scope'] not in scopes and other['node']['endpoint_node'] not in endpoints
+                and not ledger_family(other['ledgers']) & ledgers,
+                'existing_soo_panel_node_or_ledger_conflict')
+
+
+def ledger_family(paths):
+    return {path + suffix for path in paths for suffix in ('', '.lock', '-journal', '-wal', '-shm')}
+
+
+def valid_elf(data):
+    require(len(data) >= 64 and data[:6] == b'\x7fELF\x02\x01', 'linux_elf64_required')
+    machine = {'x86_64': 62, 'aarch64': 183}.get(os.uname().machine)
+    require(machine is not None and struct.unpack_from('<H', data, 18)[0] == machine,
+            'elf_machine_mismatch')
+    require(struct.unpack_from('<H', data, 16)[0] in (2, 3), 'elf_type_invalid')
+
+
+def release_record(directory, digest):
+    no_symlinks(directory, missing=True)
+    if not directory.exists():
+        return None
+    info = directory.stat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == info.st_gid == 0
+            and stat.S_IMODE(info.st_mode) == 0o755, 'release_directory_untrusted')
+    require({p.name for p in directory.iterdir()} == {'soo'}, 'release_contents_unexpected')
+    record, data = file_record(directory / 'soo', MAX_BINARY)
+    require(record['sha256'] == digest and record['mode'] == 0o755 and record['gid'] == 0,
+            'release_binary_mismatch')
+    valid_elf(data)
+    return {'directory_device': info.st_dev, 'directory_inode': info.st_ino, 'binary': record}
+
+
+def target_environment(fields, data):
+    required = set()
+    if 'webapi_key' not in fields:
+        required.add(fields.get('soo_webapi_key_env', 'SOO_PANEL_KEY'))
+    if fields.get('soo_redis_url_env'):
+        required.add(fields['soo_redis_url_env'])
+    require(all(re.fullmatch(r'SOO_[A-Z0-9_]+', name) for name in required),
+            'environment_name_not_business_scoped')
+    values = {}
+    if data is not None:
+        try:
+            lines = data.decode('utf-8').splitlines()
+        except UnicodeError:
+            raise MigrationError('environment_encoding_invalid') from None
+        for line in lines:
+            if not line or line.startswith('#'):
+                continue
+            require('=' in line, 'environment_format_unsupported')
+            name, value = line.split('=', 1)
+            require(name in required and name not in values
+                    and bool(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name)),
+                    'environment_key_unsupported')
+            # Unquoted systemd EnvironmentFile subset, exact literal bytes.
+            require(value and not any(c.isspace() or c in "'\"\\" or ord(c) < 32 for c in value),
+                    'environment_value_format_unsupported')
+            values[name] = value
+    require(set(values) == required, 'environment_credentials_missing')
+
+
+def unit_bytes(item, binary):
+    unit = '\n'.join([
+        '[Unit]', 'Description=soo migrated instance', 'Wants=network-online.target',
+        'After=network-online.target', 'Conflicts=' + item['source']['unit'],
+        'Before=' + item['source']['unit'], '', '[Service]', 'Type=simple',
+        'User=soo', 'Group=soo', 'WorkingDirectory=' + str(STATE_DIRECTORY),
+        'UMask=0077', 'ExecStartPre=' + binary + ' check --config ' + item['target_config'],
+        'ExecStart=' + binary + ' run --config ' + item['target_config'],
+        *(['EnvironmentFile=' + item['target_environment']] if item['target_environment'] else []),
+        'Restart=on-failure', 'RestartSec=5s', 'KillSignal=SIGTERM', 'KillMode=control-group',
+        'TimeoutStopSec=120', 'LimitNOFILE=65536', 'NoNewPrivileges=true',
+        'CapabilityBoundingSet=CAP_NET_BIND_SERVICE', 'AmbientCapabilities=CAP_NET_BIND_SERVICE',
+        'PrivateTmp=true', 'PrivateDevices=true', 'ProtectSystem=strict',
+        'ProtectHome=true', 'ReadWritePaths=' + str(STATE_DIRECTORY),
+        'ProtectKernelTunables=true', 'ProtectKernelModules=true', 'ProtectControlGroups=true',
+        'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6', 'RestrictSUIDSGID=true',
+        'RestrictRealtime=true', 'LockPersonality=true', 'StandardOutput=journal',
+        'StandardError=journal', '', '[Install]', 'WantedBy=multi-user.target', ''])
+    return unit.encode()
+
+
+def local_check(tx, binary_data, config_data, account):
+    directory = CHECK_ROOT / ('soo-migrate-check-' + tx.path.name)
+    require(not directory.exists(), 'check_directory_exists')
+    tx.intent('create_check_directory')
+    create_directory(directory, 0o750, gid=account['gid'])
+    try:
+        create_file(directory / 'soo', binary_data, 0o750, account['gid'])
+        create_file(directory / 'soo.conf', config_data, 0o640, account['gid'])
+        r = command([str(directory / 'soo'), 'check', '--config', str(directory / 'soo.conf')],
+                    timeout=30, allow_failure=True, user=account['uid'], group=account['gid'],
+                    extra_groups=[], cwd=str(STATE_DIRECTORY))
+        require(r.returncode == 0 and b'configuration_valid\n' in r.stdout.splitlines(keepends=True),
+                'soo_check_failed')
+    finally:
+        # Only these two exclusively created files; no recursive deletion.
+        for name in ('soo', 'soo.conf'):
+            p = directory / name
+            if p.exists():
+                p.unlink()
+        directory.rmdir()
+
+
+def target_absent(item):
+    for key in ('target_directory', 'target_unit_path'):
+        p = Path(item[key])
+        no_symlinks(p, missing=True)
+        require(not p.exists(), 'target_path_already_exists')
+    require(systemd(item['target_unit'])['LoadState'] == 'not-found', 'target_unit_already_exists')
+
+
+def target_unit_unchanged(item):
+    props = systemd(item['target_unit'])
+    require(props['Id'] == item['target_unit'] and props['LoadState'] == 'loaded'
+            and props['FragmentPath'] == item['target_unit_path']
+            and not props['DropInPaths'] and props['User'] == props['Group'] == 'soo'
+            and props['Type'] == 'simple' and props['KillMode'] == 'control-group',
+            'target_unit_semantics_changed')
+    for key in ('Environment', 'PassEnvironment', 'UnsetEnvironment', 'ExecStartPost',
+                'ExecStop', 'ExecStopPost', 'ExecCondition', 'ExecReload', 'RootDirectory',
+                'RootImage', 'NetworkNamespacePath', 'TriggeredBy'):
+        require(not props[key], 'target_unit_semantics_changed')
+    return props
+
+
+def source_unit_unchanged(source):
+    source_files_unchanged(source)
+    props = systemd(source['unit'])
+    # ExecStart's serialized value also includes process execution timestamps;
+    # frozen unit bytes + exact FragmentPath + no drop-ins/hooks protect its
+    # command while these effective launch properties must remain identical.
+    changing = {'ActiveState', 'SubState', 'MainPID', 'UnitFileState', 'ControlGroup',
+                'InvocationID', 'NRestarts', 'Result', 'ExecMainCode', 'ExecMainStatus', 'ExecStart'}
+    for key in set(PROPERTIES) - changing:
+        require(props[key] == source['properties'][key], 'source_unit_semantics_changed')
+    return props
+
+
+def validate_listen(fields, source):
+    try:
+        address = ipaddress.ip_address(fields.get('listen', '::'))
+    except ValueError:
+        raise MigrationError('listen_address_invalid') from None
+    require('%' not in str(address), 'listen_scope_unsupported')
+    packed = address.packed
+    # /proc/net stores each 32-bit address word in host byte order.
+    if sys.byteorder == 'little':
+        packed = b''.join(packed[i:i + 4][::-1] for i in range(0, len(packed), 4))
+    expected = {(address.version, packed.hex().upper())}
+    actual = {(s['family'], s['address_hex']) for s in source['listeners'] if s['transport'] == 'tcp'}
+    require(actual == expected, 'configured_listen_would_change_scope')
+    if 'soo_listen_port' in fields:
+        require(int(fields['soo_listen_port']) == source['listeners'][0]['port'],
+                'configured_listen_port_mismatch')
+
+
+def prepare(binary, binary_sha, mapping_path):
+    require(bool(HEX.fullmatch(binary_sha)), 'sha256_invalid')
+    binary_record, binary_data = file_record(absolute(binary), MAX_BINARY)
+    require(binary_record['sha256'] == binary_sha, 'binary_sha256_mismatch')
+    valid_elf(binary_data)
+    mapping_record, _ = file_record(absolute(mapping_path))
+    mapping = json_read(absolute(mapping_path), MAX_TEXT)
+    require(set(mapping) == {'schema_version', 'instances'} and mapping['schema_version'] == 1
+            and isinstance(mapping['instances'], list) and mapping['instances'], 'mapping_invalid')
+    sources = discover_sources()
+    by_unit = {s['unit']: s for s in sources}
+    require(bool(sources), 'no_running_soga')
+    instances = []
+    seen_units, seen_names = set(), set()
+    release = RELEASES / binary_sha
+    existing_release = release_record(release, binary_sha)
+    for row in mapping['instances']:
+        require(isinstance(row, dict) and set(row) == {'source_unit', 'instance', 'config', 'environment_file'},
+                'mapping_instance_invalid')
+        source_unit, name = row['source_unit'], row['instance']
+        require(isinstance(source_unit, str) and source_unit in by_unit
+                and source_unit not in seen_units, 'mapping_source_invalid')
+        require(isinstance(name, str) and len(name) <= 48 and bool(INSTANCE.fullmatch(name))
+                and name not in seen_names, 'mapping_instance_name_invalid')
+        seen_units.add(source_unit)
+        seen_names.add(name)
+        config_path = absolute(row['config'])
+        require(config_path.suffix == '.conf', 'target_flat_conf_required')
+        config_record, data = file_record(config_path)
+        fields = flat_config(data)
+        identity = node_identity(fields)
+        require(identity == by_unit[source_unit]['node'], 'source_target_identity_mismatch')
+        validate_listen(fields, by_unit[source_unit])
+        environment_record, environment_data = (None, None)
+        if row['environment_file'] is not None:
+            environment_record, environment_data = file_record(absolute(row['environment_file']))
+        target_environment(fields, environment_data)
+        external = []
+        for field in ('cert_file', 'key_file', 'soo_routes'):
+            if fields.get(field):
+                record, _ = file_record(absolute(fields[field]))
+                external.append(record)
+        paths = ledger_paths(fields, identity)
+        absent_ledgers(paths)
+        check_interval = int(fields.get('check_interval', '60'))
+        request_timeout = int(fields.get('soo_request_timeout_secs', '10'))
+        require(1 <= check_interval <= 120 and 1 <= request_timeout <= 60, 'readiness_budget_invalid')
+        directory = CONFIGS / name
+        item = {'instance': name, 'source': by_unit[source_unit], 'node': identity,
+                'input_config': config_record, 'input_environment': environment_record,
+                'external_files': external, 'ledger': fields.get('soo_state_database', str(STATE_DIRECTORY / ('traffic-' + identity['scope'] + '.db'))),
+                'ledger_guards': paths, 'target_directory': str(directory),
+                'target_config': str(directory / 'soo.conf'),
+                'target_environment': str(directory / 'soo.env') if environment_record else None,
+                'target_unit': 'soo@' + name + '.service',
+                'target_unit_path': str(UNITS / ('soo@' + name + '.service')),
+                'readiness_seconds': check_interval + 4 * request_timeout + 30}
+        item['unit_sha256'] = sha(unit_bytes(item, str(release / 'soo')))
+        target_absent(item)
+        instances.append(item)
+    require(seen_units == set(by_unit), 'mapping_must_cover_all_running_soga')
+    reject_duplicate_nodes(instances)
+    root_directory(TRANSACTIONS, 0o700)
+    require(stat.S_IMODE(TRANSACTIONS.stat().st_mode) == 0o700, 'transaction_root_permissions_invalid')
+    directory = TRANSACTIONS / uuid.uuid4().hex
+    create_directory(directory)
+    tx = Transaction(directory, {'schema_version': 1, 'state': 'preparing', 'events': [],
+                               'instances': {}, 'retained_resources': [], 'failure': None})
+    tx.save()
+    try:
+        account = ensure_account(tx)
+        create_directory(directory / 'inputs')
+        create_directory(directory / 'backups')
+        create_file(directory / 'inputs' / 'soo', binary_data, 0o700)
+        for item in instances:
+            name = item['instance']
+            backup = directory / 'backups' / name
+            inputs = directory / 'inputs' / name
+            create_directory(backup)
+            create_directory(inputs)
+            source = item['source']
+            for filename, record in [('unit', source['unit_file']), ('soga', source['binary']),
+                                     ('soga.conf', source['config'])] + [
+                                     ('aux-' + e['flag'][1:], e['file']) for e in source['auxiliary_files']]:
+                same_file(record)
+                create_file(backup / filename, Path(record['path']).read_bytes())
+            same_file(item['input_config'])
+            config_data = Path(item['input_config']['path']).read_bytes()
+            create_file(inputs / 'soo.conf', config_data)
+            if item['input_environment']:
+                same_file(item['input_environment'])
+                create_file(inputs / 'soo.env', Path(item['input_environment']['path']).read_bytes())
+            create_file(inputs / 'soo.service', unit_bytes(item, str(release / 'soo')))
+            tx.intent('check_configuration', name)
+            local_check(tx, binary_data, config_data, account)
+            tx.state['instances'][name] = {'source_touched': False, 'target_touched': False,
+                                           'ready': False, 'restored': False}
+        require(discover_sources() == sources, 'sources_changed_during_prepare')
+        for item in instances:
+            absent_ledgers(item['ledger_guards'])
+        plan = {'schema_version': 1, 'transaction_id': directory.name, 'prepared_unix': time.time(),
+                'account': account, 'binary': binary_record, 'mapping': mapping_record,
+                'existing_release': existing_release,
+                'release_directory': str(release), 'target_binary': str(release / 'soo'),
+                'instances': instances}
+        create_file(directory / 'plan.json', encoded(plan))
+        tx.state['plan_sha256'] = sha(encoded(plan))
+        tx.state['state'] = 'prepared'
+        tx.save()
+        return {'schema_version': 1, 'action': 'prepare', 'state': 'prepared',
+                'transaction': str(directory), 'plan_sha256': tx.state['plan_sha256'],
+                'instances': len(instances), 'retained_resources': tx.state['retained_resources']}
+    except BaseException:
+        tx.state['state'] = 'prepare_failed'
+        tx.save()
+        raise
+
+
+def load_transaction(path, expected):
+    require(bool(HEX.fullmatch(expected)), 'sha256_invalid')
+    p = absolute(path)
+    require(p.parent == TRANSACTIONS and bool(re.fullmatch(r'[0-9a-f]{32}', p.name)),
+            'transaction_path_invalid')
+    no_symlinks(p)
+    require(stat.S_IMODE(p.stat().st_mode) == 0o700 and p.stat().st_uid == 0,
+            'transaction_permissions_invalid')
+    record, _ = file_record(p / 'plan.json', 16 * 1024 * 1024)
+    require(record['sha256'] == expected, 'plan_sha256_mismatch')
+    plan, state_value = json_read(p / 'plan.json'), json_read(p / 'state.json')
+    require(plan['schema_version'] == state_value['schema_version'] == 1
+            and plan['transaction_id'] == p.name and state_value['plan_sha256'] == expected,
+            'transaction_identity_mismatch')
+    tx = Transaction(p, state_value)
+    validate_frozen(tx, plan)
+    return tx, plan
+
+
+def validate_frozen(tx, plan):
+    _, data = file_record(tx.path / 'inputs' / 'soo', MAX_BINARY)
+    require(sha(data) == plan['binary']['sha256'], 'frozen_binary_changed')
+    for item in plan['instances']:
+        p = tx.path / 'inputs' / item['instance']
+        for filename, digest in [('soo.conf', item['input_config']['sha256']),
+                                 ('soo.service', item['unit_sha256'])] + ([
+                                 ('soo.env', item['input_environment']['sha256'])] if item['input_environment'] else []):
+            _, raw = file_record(p / filename)
+            require(sha(raw) == digest, 'frozen_input_changed')
+        require(sha(unit_bytes(item, plan['target_binary'])) == item['unit_sha256'],
+                'unit_template_changed')
+        source = item['source']
+        for filename, original in [('unit', source['unit_file']), ('soga', source['binary']),
+                                   ('soga.conf', source['config'])] + [
+                                   ('aux-' + e['flag'][1:], e['file']) for e in source['auxiliary_files']]:
+            record, _ = file_record(tx.path / 'backups' / item['instance'] / filename, MAX_BINARY)
+            require(record['sha256'] == original['sha256'] and record['bytes'] == original['bytes'],
+                    'backup_changed')
+
+
+def source_files_unchanged(source):
+    for record in [source['unit_file'], source['binary'], source['config']] + [
+            e['file'] for e in source['auxiliary_files']]:
+        same_file(record)
+
+
+def target_files_unchanged(item, plan, allow_missing=False):
+    records = [(plan['target_binary'], plan['binary']['sha256'], 0o755, 0),
+               (item['target_config'], item['input_config']['sha256'], 0o640, plan['account']['gid']),
+               (item['target_unit_path'], item['unit_sha256'], 0o644, 0)]
+    if item['target_environment']:
+        records.append((item['target_environment'], item['input_environment']['sha256'], 0o600, 0))
+    for path, digest, mode, gid in records:
+        if allow_missing and not Path(path).exists():
+            no_symlinks(path, missing=True)
+            continue
+        record, _ = file_record(path, MAX_BINARY)
+        require(record['sha256'] == digest and record['mode'] == mode and record['gid'] == gid,
+                'installed_file_changed')
+
+
+def stopped(unit, original_process, expected_listeners):
+    p = systemd(unit)
+    require(p['ActiveState'] in ('inactive', 'failed') and p['MainPID'] == '0'
+            and not cgroup_pids(p['ControlGroup']), 'service_stop_unconfirmed')
+    if original_process:
+        try:
+            now = proc_identity(original_process['pid'])
+        except FileNotFoundError:
+            now = None
+        require(now is None or now['start_ticks'] != original_process['start_ticks'],
+                'old_process_still_running')
+    current = [endpoint(s) for s in socket_table()]
+    require(not any(s in current for s in expected_listeners), 'listener_release_unconfirmed')
+
+
+def stop_service(tx, unit, instance, listeners, original=None, allow_failed_start=False):
+    before = systemd(unit)
+    failed_start = (allow_failed_start and (before['ActiveState'] == 'failed' or
+                    (before['ActiveState'] == 'activating' and before['SubState'] == 'auto-restart'))
+                    and before['MainPID'] == '0' and before['Result'] == 'exit-code'
+                    and not cgroup_pids(before['ControlGroup']))
+    tx.intent('stop_service', instance)
+    command([SYSTEMCTL, 'stop', unit], timeout=STOP_SECONDS)
+    stopped(unit, original, listeners)
+    after = systemd(unit)
+    require(after['Result'] == 'success' or (failed_start and after['Result'] == 'exit-code'),
+            'service_stop_result_not_clean')
+
+
+def enable_state(tx, unit, enabled, instance):
+    tx.intent('enable_service' if enabled else 'disable_service', instance)
+    command([SYSTEMCTL, 'enable' if enabled else 'disable', unit], timeout=30)
+    expected = 'enabled' if enabled else 'disabled'
+    require(systemd(unit)['UnitFileState'] == expected, 'enable_state_not_restored')
+
+
+def target_process(item, plan, props):
+    current = proc_identity(int(props['MainPID']))
+    require(current['exe'] == plan['target_binary'], 'target_executable_mismatch')
+    record, _ = file_record(current['exe'], MAX_BINARY)
+    require(record['sha256'] == plan['binary']['sha256'], 'target_binary_changed')
+    running_binary_matches(current['pid'], record)
+    require(arguments(current['pid']) == [plan['target_binary'], 'run', '--config', item['target_config']],
+            'target_arguments_changed')
+    status = (PROC / str(current['pid']) / 'status').read_text().splitlines()
+    uid = [line.split()[1:] for line in status if line.startswith('Uid:')]
+    require(uid == [[str(plan['account']['uid'])] * 4], 'target_process_user_changed')
+    require(cgroup_pids(props['ControlGroup']) == [current['pid']], 'target_process_tree_unexpected')
+    return current
+
+
+def readiness(item, plan):
+    unit = item['target_unit']
+    deadline = time.monotonic() + item['readiness_seconds']
+    identity = None
+    invocation = None
+    while time.monotonic() < deadline:
+        checkpoint()
+        props = target_unit_unchanged(item)
+        require(props['ActiveState'] in ('active', 'activating'), 'target_start_failed')
+        require(props['NRestarts'] == '0', 'target_restarted_during_readiness')
+        if props['ActiveState'] == 'active' and props['MainPID'] != '0':
+            current = target_process(item, plan, props)
+            require(bool(re.fullmatch(r'[0-9a-f]{32}', props['InvocationID'])), 'invocation_missing')
+            if identity is None:
+                identity, invocation = current, props['InvocationID']
+            require(current == identity and props['InvocationID'] == invocation, 'target_restarted_during_readiness')
+            actual = [endpoint(s) for s in owned_sockets(current['pid'])
+                      if s['transport'] == 'tcp' or s['port'] == item['source']['listeners'][0]['port']]
+            require(all(s in item['source']['listeners'] for s in actual), 'target_listener_mismatch')
+            r = command([JOURNALCTL, '--no-pager', '--output=json', '--all',
+                         '_SYSTEMD_INVOCATION_ID=' + invocation, '--lines=2000'])
+            require(len(r.stdout.splitlines()) < 2000, 'readiness_journal_window_exceeded')
+            events = set()
+            for line in r.stdout.splitlines():
+                try:
+                    entry = json.loads(line)
+                    if entry.get('_SYSTEMD_INVOCATION_ID') != invocation or entry.get('_PID') != str(current['pid']):
+                        continue
+                    message = json.loads(entry['MESSAGE'])
+                    fields = message.get('fields', {})
+                    event = fields.get('event')
+                    require(event not in ('command_failed', 'listener_reload_failed', 'panel_sync_failed',
+                                          'authorization_snapshot_expired', 'traffic_requires_reconciliation'),
+                            'target_reported_startup_failure')
+                    if event in ('listening', 'panel_sync_ok'):
+                        require(fields.get('node_id') == item['node']['node_id'], 'target_journal_node_mismatch')
+                        if event == 'listening' or 'listening' in events:
+                            events.add(event)
+                except (ValueError, TypeError, KeyError):
+                    continue
+            if events == {'listening', 'panel_sync_ok'}:
+                listeners = inbound_sockets(current['pid'], item['node']['protocol'])
+                require(listeners == item['source']['listeners'], 'target_listener_mismatch')
+                require(systemd(item['source']['unit'])['ActiveState'] in ('inactive', 'failed'),
+                        'source_restarted_during_cutover')
+                require(proc_identity(current['pid']) == current and systemd(unit)['InvocationID'] == invocation,
+                        'target_changed_during_readiness')
+                return {'process': current, 'invocation_id': invocation,
+                        'events': sorted(events), 'listeners': listeners}
+        time.sleep(0.25)
+    raise MigrationError('readiness_deadline_exceeded')
+
+
+def install(tx, plan):
+    if plan['existing_release'] is None:
+        tx.intent('install_release')
+        root_directory(RELEASES)
+        create_directory(Path(plan['release_directory']), 0o755)
+        create_file(Path(plan['target_binary']), (tx.path / 'inputs' / 'soo').read_bytes(), 0o755)
+        tx.state['retained_resources'].append(plan['release_directory'])
+        tx.save()
+    else:
+        require(release_record(Path(plan['release_directory']), plan['binary']['sha256'])
+                == plan['existing_release'], 'release_changed_since_prepare')
+    root_directory(CONFIGS)
+    for item in plan['instances']:
+        name = item['instance']
+        inputs = tx.path / 'inputs' / name
+        tx.intent('install_instance_files', name)
+        create_directory(Path(item['target_directory']), 0o750, gid=plan['account']['gid'])
+        create_file(Path(item['target_config']), (inputs / 'soo.conf').read_bytes(), 0o640, plan['account']['gid'])
+        if item['target_environment']:
+            create_file(Path(item['target_environment']), (inputs / 'soo.env').read_bytes())
+        create_file(Path(item['target_unit_path']), (inputs / 'soo.service').read_bytes(), 0o644)
+        tx.state['retained_resources'].extend((item['target_directory'], item['target_unit_path']))
+        tx.save()
+    tx.intent('daemon_reload')
+    command([SYSTEMCTL, 'daemon-reload'], timeout=30)
+    for item in plan['instances']:
+        target_unit_unchanged(item)
+
+
+def rollback_transaction(tx, plan):
+    global CANCELLED
+    # SIGKILL/power loss still require the same explicit rollback command later.
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN)
+    CANCELLED = False
+    tx.state['state'] = 'rolling_back'
+    tx.save()
+    errors = []
+    for item in reversed(plan['instances']):
+        name = item['instance']
+        progress = tx.state['instances'][name]
+        if not progress['source_touched']:
+            continue
+        try:
+            target_files_unchanged(item, plan)
+            source_unit_unchanged(item['source'])
+            new = target_unit_unchanged(item)
+            old = systemd(item['source']['unit'])
+            old_running = old['ActiveState'] == 'active' and old['SubState'] == 'running' and int(old['MainPID'])
+            if old_running:
+                # The durable stop intent can precede the actual stop (or an
+                # earlier rollback already restored this instance). Its owned
+                # listener must not be mistaken for a still-running target.
+                require(new['ActiveState'] in ('inactive', 'failed') and new['MainPID'] == '0'
+                        and not cgroup_pids(new['ControlGroup']), 'old_and_target_overlap')
+                restored_source(item, proc_identity(int(old['MainPID'])))
+            else:
+                new_identity = target_process(item, plan, new) if int(new['MainPID']) else None
+                # Never start old while a new process, cgroup or listener is uncertain.
+                stop_service(tx, item['target_unit'], name, item['source']['listeners'], new_identity,
+                             allow_failed_start=not progress['ready'])
+            enable_state(tx, item['target_unit'], False, name)
+            enable_state(tx, item['source']['unit'], item['source']['properties']['UnitFileState'] == 'enabled', name)
+            source_unit_unchanged(item['source'])
+            if not old_running:
+                tx.intent('restart_original_service', name)
+                command([SYSTEMCTL, 'start', item['source']['unit']], timeout=STOP_SECONDS)
+            deadline = time.monotonic() + 30
+            while True:
+                props = systemd(item['source']['unit'])
+                if props['ActiveState'] == 'active' and props['SubState'] == 'running' and int(props['MainPID']):
+                    process = proc_identity(int(props['MainPID']))
+                    try:
+                        restored_source(item, process)
+                        break
+                    except MigrationError as error:
+                        require(str(error) in ('tcp_listener_layout_unsupported', 'ssr_udp_listener_missing'),
+                                str(error))
+                require(time.monotonic() < deadline, 'original_restart_deadline')
+                time.sleep(0.25)
+            progress['restored'] = True
+            progress['ready'] = False
+            tx.save()
+        except (MigrationError, OSError, ValueError) as error:
+            errors.append({'instance': name, 'reason': error.args[0] if isinstance(error, MigrationError) else 'rollback_io_error'})
+            tx.save()
+    tx.state['rollback_errors'] = errors
+    tx.state['state'] = 'rollback_failed' if errors else 'rolled_back'
+    tx.save()
+    require(not errors, 'rollback_incomplete')
+
+
+def restored_source(item, process):
+    restored = source_snapshot(item['source']['unit'], process)
+    for key in ('binary', 'config', 'unit_file', 'auxiliary_files', 'arguments_sha256', 'node', 'listeners'):
+        require(restored[key] == item['source'][key], 'original_restore_mismatch')
+    return restored
+
+
+def apply_transaction(tx, plan):
+    require(tx.state['state'] == 'prepared', 'apply_requires_prepared_state')
+    require(discover_sources() == [item['source'] for item in sorted(plan['instances'], key=lambda i: i['source']['unit'])],
+            'sources_changed_since_prepare')
+    require(release_record(Path(plan['release_directory']), plan['binary']['sha256'])
+            == plan['existing_release'], 'release_changed_since_prepare')
+    for item in plan['instances']:
+        target_absent(item)
+        absent_ledgers(item['ledger_guards'])
+        for external in item['external_files']:
+            same_file(external)
+    reject_duplicate_nodes(plan['instances'])
+    require(ensure_account(tx, create=False) == plan['account'], 'soo_account_changed')
+    tx.state['state'] = 'applying'
+    tx.save()
+    try:
+        install(tx, plan)
+        for item in plan['instances']:
+            name = item['instance']
+            progress = tx.state['instances'][name]
+            source_files_unchanged(item['source'])
+            require(source_snapshot(item['source']['unit'], item['source']['process']) == item['source'],
+                    'source_changed_before_cutover')
+            target_files_unchanged(item, plan)
+            target_unit_unchanged(item)
+            for external in item['external_files']:
+                same_file(external)
+            absent_ledgers(item['ledger_guards'])
+            progress['source_touched'] = True
+            tx.intent('begin_source_cutover', name)
+            stop_service(tx, item['source']['unit'], name, item['source']['listeners'], item['source']['process'])
+            target_files_unchanged(item, plan)
+            target_unit_unchanged(item)
+            for external in item['external_files']:
+                same_file(external)
+            progress['target_touched'] = True
+            tx.intent('start_target', name)
+            command([SYSTEMCTL, 'start', item['target_unit']], timeout=STOP_SECONDS)
+            progress['readiness'] = readiness(item, plan)
+            progress['ready'] = True
+            tx.save()
+            enable_state(tx, item['source']['unit'], False, name)
+            enable_state(tx, item['target_unit'], True, name)
+        for item in plan['instances']:
+            target_files_unchanged(item, plan)
+            source_files_unchanged(item['source'])
+            for external in item['external_files']:
+                same_file(external)
+            evidence = tx.state['instances'][item['instance']]['readiness']
+            current = target_unit_unchanged(item)
+            require(current['ActiveState'] == 'active' and current['UnitFileState'] == 'enabled'
+                    and current['InvocationID'] == evidence['invocation_id'] and current['NRestarts'] == '0'
+                    and target_process(item, plan, current) == evidence['process']
+                    and inbound_sockets(evidence['process']['pid'], item['node']['protocol']) == evidence['listeners'],
+                    'target_changed_before_commit')
+            old = systemd(item['source']['unit'])
+            require(old['ActiveState'] in ('inactive', 'failed') and old['MainPID'] == '0'
+                    and old['UnitFileState'] == 'disabled' and not cgroup_pids(old['ControlGroup']),
+                    'source_changed_before_commit')
+        checkpoint()
+        tx.state['state'] = 'applied'
+        tx.save()
+    except BaseException as error:
+        tx.state['failure'] = error.args[0] if isinstance(error, MigrationError) else 'apply_interrupted_or_io_error'
+        tx.save()
+        rollback_transaction(tx, plan)
+        raise MigrationError('apply_failed_rolled_back') from None
+
+
+@contextlib.contextmanager
+def machine_lock():
+    import fcntl
+    no_symlinks(LOCK, missing=True)
+    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        s = os.fstat(fd)
+        require(stat.S_ISREG(s.st_mode) and s.st_uid == 0 and stat.S_IMODE(s.st_mode) == 0o600,
+                'lock_file_untrusted')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise MigrationError('another_migration_running') from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def interrupted(_signum, _frame):
+    # Do not raise inside subprocess.communicate: keep its bounded wait/reaping.
+    global CANCELLED
+    CANCELLED = True
+
+
+def checkpoint():
+    require(not CANCELLED, 'signal_interrupted')
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    subs = parser.add_subparsers(dest='action', required=True)
+    inspect_parser = subs.add_parser('inspect')
+    inspect_parser.add_argument('--output')
+    prepare_parser = subs.add_parser('prepare')
+    for name in ('binary', 'sha256', 'mapping'):
+        prepare_parser.add_argument('--' + name, required=True)
+    for name in ('apply', 'rollback'):
+        p = subs.add_parser(name)
+        p.add_argument('--transaction', required=True)
+        p.add_argument('--plan-sha256', required=True)
+    args = parser.parse_args(argv)
+    try:
+        require(sys.platform == 'linux' and sys.version_info >= (3, 9), 'linux_python39_required')
+        require(sys.flags.optimize == 0, 'python_optimization_not_supported')
+        require(os.geteuid() == 0, 'root_required')
+        os.umask(0o077)
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(sig, interrupted)
+        with machine_lock():
+            if args.action == 'inspect':
+                result = inspect(args.output)
+            elif args.action == 'prepare':
+                result = prepare(args.binary, args.sha256, args.mapping)
+            else:
+                tx, plan = load_transaction(args.transaction, args.plan_sha256)
+                if args.action == 'apply':
+                    apply_transaction(tx, plan)
+                else:
+                    require(tx.state['state'] in ('applied', 'applying', 'rolling_back', 'rollback_failed'),
+                            'rollback_state_invalid')
+                    rollback_transaction(tx, plan)
+                result = {'schema_version': 1, 'action': args.action, 'state': tx.state['state'],
+                          'transaction': str(tx.path), 'plan_sha256': args.plan_sha256,
+                          'retained_resources': tx.state['retained_resources'],
+                          'acceptance': 'listener_and_panel_sync_only'}
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    except (MigrationError, OSError, ValueError, KeyError, TypeError, UnicodeError):
+        error = sys.exc_info()[1]
+        reason = error.args[0] if isinstance(error, MigrationError) else 'local_state_or_io_error'
+        print(json.dumps({'schema_version': 1, 'action': args.action, 'state': 'failed', 'reason': reason}))
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

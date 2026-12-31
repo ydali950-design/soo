@@ -1,0 +1,88 @@
+# soo-migrate 版本 1 契约
+
+工具为 Linux Python 3.9+ 标准库单文件，须 root、systemd、统一 cgroup v2、可读 `/proc` 和 journal；拒绝 Python `-O`。不自动翻译 soga 配置，不执行面板修改，不打印配置正文、凭据、完整 argv 或子进程输出。运行验收必须在授权 Linux 上完成；静态检查不能替代运行验收。
+
+## CLI 与映射
+
+```sh
+sudo python3 deploy/soo-migrate.py inspect --output /root/soo-mapping.json
+sudo python3 deploy/soo-migrate.py prepare --binary /root/soo --sha256 SHA256 --mapping /root/soo-mapping.json
+sudo python3 deploy/soo-migrate.py apply --transaction /var/lib/soo-migrate/TRANSACTION_ID --plan-sha256 PLAN_SHA256
+sudo python3 deploy/soo-migrate.py rollback --transaction /var/lib/soo-migrate/TRANSACTION_ID --plan-sha256 PLAN_SHA256
+```
+
+`inspect --output` 使用排他创建，文件权限 `0600`，不覆盖已有文件。文件直接包含下述映射；`instance`、`config` 初始为 `null`，须人工填写已审阅的 soo `.conf` 绝对路径。四个实例字段都必须存在，不接受额外字段。
+
+```json
+{
+  "schema_version": 1,
+  "instances": [
+    {
+      "source_unit": "soga@node-a.service",
+      "instance": "node-a",
+      "config": "/root/reviewed/node-a.conf",
+      "environment_file": null
+    }
+  ]
+}
+```
+
+`instance` 为 1–48 字符的小写 ASCII 字母/数字，以单个连字符分段。绝对文件路径仅接受 ASCII 字母、数字和 `_ . / @ : + -`，拒绝软链接、非规范路径、非 root 所有或组/其他用户可写的祖先目录。输入文件必须为 root 所有、非组/其他用户可写、单硬链接的普通文件。共享状态目录是唯一例外：精确 `/var/lib/soo` 必须为 `soo:soo 0700`，账本必须是其直接子文件。
+
+映射必须完整覆盖本次发现的所有运行中 soga。`inspect` 同时扫描 systemd running services 和 `/proc/*/exe`，basename 必须精确为 `soga`；任何未归属支持的 systemd 服务的 soga 都会阻塞。源配置须显式通过 `-c` 指定，支持 `-b/-w/-r/-d` 单值附加文件，但附加文件必须为空；未知参数、应用环境覆盖、子进程、自定义环境文件、drop-in、复杂启动钩子、别名和非 enabled/disabled 状态均明确拒绝。源服务支持直接 ExecStart 和 `%i/%n`，不解释 shell。非空附加文件须先人工迁移其语义，本工具不忽略它们。
+
+源、目标必须显式 `type=sspanel-uim`、`api=webapi`、`server_type` 和 `node_id`。支持的协议字段为 `v2ray`、`ssr`、`trojan`；出现 `vless` 时只能为 `false`。配置必须通过真实 `soo check --config`，不以 Python 解析代替产品校验；check 以专用 soo 用户执行，不访问面板。目标配置原始字节保持不变，`cert_file`、`key_file`、`soo_routes` 必须为可信绝对路径，外部文件冻结摘要。源/目标 Config::scope、协议、node_id 必须相同。
+
+保持产品 scope 原算法：`SHA256(webapi_url.rstrip('/') + '\n' + 十进制 node_id)`。另按 URL scheme、规范 IP 或小写 DNS 主机、有效端口和 node_id 生成 endpoint 身份，检测主机大小写或默认端口不同写法造成的重复。只支持 ASCII HTTP/HTTPS 根路径，无用户信息、查询、片段、尾点 DNS、非规范 IPv4 或歧义编码。**不同域名指向同一面板无法靠该规则识别，须人工确认别名没有重复节点。** 不修改配置 URL 或账本 scope。
+
+新 `listen`（缺省 `::`）必须与旧实际监听地址、地址族完全匹配；显式 `soo_listen_port` 必须与旧端口相同。不自动把回环/特定地址扩大到通配地址。运行时还要求面板下发的端口及进程所属 TCP 监听精确一致，SSR 同端口 UDP 也一致。
+
+可选环境文件只接受配置所引用的 `soo_webapi_key_env`（无内联 key 时缺省 `SOO_PANEL_KEY`）及 `soo_redis_url_env`，名称须匹配 `SOO_[A-Z0-9_]+`。每行为无引号 `KEY=VALUE`，不支持空值、空白、引号、反斜线、额外变量；不经 shell source。存在内联 key 时不得另添加无关 key 环境变量。配置是否兼容仍以产品 check 为准。
+
+## 输出与磁盘契约
+
+每次成功 stdout 为单行 JSON，`schema_version=1`。失败退出码 1，stdout 为 `{schema_version, action, state:"failed", reason}`，`reason` 为固定类别。失败详情还在事务状态中；不会将子进程错误正文回显。CLI 参数语法错误由 argparse 返回退出码 2。
+
+| action | state | 其余成功字段 |
+| --- | --- | --- |
+| inspect | inspected | `sources:[{source_unit,source_config}]`, `mapping` |
+| prepare | prepared | `transaction`, `plan_sha256`, `instances` 数量, `retained_resources` |
+| apply | applied | `transaction`, `plan_sha256`, `retained_resources`, `acceptance:"listener_and_panel_sync_only"` |
+| rollback | rolled_back | 同 apply；acceptance 不是客户端/Redis 验收声明 |
+
+事务为 `/var/lib/soo-migrate/<32位小写hex>/`、root `0700`。含 `inputs/soo`、`inputs/<instance>/{soo.conf,soo.service,可选soo.env}`，`backups/<instance>/{unit,soga,soga.conf,按原参数提供的aux-b/aux-w/aux-r/aux-d}`，以及 `plan.json`、`state.json`。备份和输入为 root 私有文件；含原配置秘密，**不得公开分发事务目录**。
+
+`plan.json` 固定字段：`schema_version, transaction_id, prepared_unix, account, binary, mapping, existing_release, release_directory, target_binary, instances`。`account={uid,gid}`；文件指纹为 `path,sha256,bytes,mode,uid,gid,device,inode`，mode 是整数。`existing_release` 为 null 或 `{directory_device,directory_inode,binary}`。各实例含 `instance,source,node,input_config,input_environment,external_files,ledger,ledger_guards,target_directory,target_config,target_environment,target_unit,target_unit_path,readiness_seconds,unit_sha256`。
+
+`source` 含 `unit,process,properties,binary,config,unit_file,auxiliary_files,arguments_sha256,environment_sha256,node,listeners`。`process={pid,start_ticks,exe}`；`node={scope,protocol,node_id,endpoint_node}`；`listeners` 项为 `transport,family,address_hex,port`，地址是 `/proc/net` 的实际格式。`auxiliary_files` 项为 `{flag,file}`。`properties` 为脚本 `PROPERTIES` 中 systemd show 的精确原值，不应由调用方构造。
+
+`state.json` 含 `schema_version,state,events,instances,retained_resources,failure,updated_unix`；准备完成后增加 `plan_sha256`；回滚增加 `rollback_errors`。阶段值为 `preparing/prepare_failed/prepared/applying/applied/rolling_back/rolled_back/rollback_failed`。`events` 每项为 `{action,instance,unix}`，代表操作前已持久化的 intent，**不代表操作已经成功**。实例状态为 `source_touched,target_touched,ready,restored`，就绪后增加 `readiness={process,invocation_id,events,listeners}`。冻结 plan、输入、备份、源文件和已有 release 的指纹在使用前复核。
+
+## 切换、就绪、回滚边界
+
+全机锁为 `/run/soo-migrate.lock`。prepare 缺少专用用户和同名组时创建 `soo` 系统用户/组以及 `/var/lib/soo 0700`；已有账号/目录只验证，不改 UID/GID/权限。两者不完整或非专用账号直接拒绝。prepare 不安装新实例，不停旧服务。临时 check 目录为 `/run/soo-migrate-check-<事务ID>`、root:soo `0750`，只清理自己创建的两个文件和目录。
+
+目标二进制为 `/opt/soo/releases/<sha256>/soo`，root:root `0755`；已有同 SHA release 仅在目录 `0755`、唯一普通文件 soo `0755`、root 所有、可信祖先、精确 SHA/ELF/已冻结 inode 均通过时只读复用。目标配置为 `/etc/soo/<instance>/soo.conf`、root:soo `0640`，目录 `0750`；环境文件 `soo.env` 为 root `0600`；unit 为 `/etc/systemd/system/soo@<instance>.service`、root `0644`。已有目标目录/unit 一律不覆盖。
+
+账本去重同时覆盖映射和已运行 soo 的 scope、endpoint、显式及默认账本，连同 `.lock/-journal/-wal/-shm` 旁文件。任何本次目标显式账本或默认 `traffic-<scope>.db` 已存在都拒绝；不自动删除、搬移、重放或清空账本。已有 soo 仅支持精确 `run --config PATH` 或 `run -c PATH`、可信 `.conf`；其他格式明确阻塞，需人工整理。
+
+apply 按映射顺序逐个切换。每个写入/服务操作前先 fsync intent；每项停旧前重新核对源 PID/start_ticks/InvocationID/文件、目标单元与外部文件。确认旧服务 PID/cgroup/监听释放及停止结果后才启新。新 unit 使用 `Conflicts` 和 `Before` 指向旧 unit；`Restart=on-failure`、`RestartSec=5s`，接入低端口只授予 `CAP_NET_BIND_SERVICE`。
+
+就绪预算为 `check_interval + 4 * soo_request_timeout_secs + 30` 秒，缺省分别 60/10。要求同一 MainPID/start_ticks/InvocationID、`NRestarts=0`、ELF 路径/哈希/运行 inode/用户/argv/cgroup、同 Invocation 且同 PID 的 JSON `fields.event` 先 `listening` 再 `panel_sync_ok`，两事件 `fields.node_id` 正确。启动错误事件或监听不符即失败；journal 窗口达到 2000 行即拒绝不完整观察。每项就绪后先 disable 旧，再 enable 新；无论原旧服务是否 enabled，新服务均启用自启动。整个批次提交前再次核对全部目标和停止的源。
+
+异常、SIGINT/SIGHUP/SIGTERM 会回滚已触碰实例；信号只设置取消标志，子命令有界等待并回收后进入逆序回滚。回滚期间忽略重复终止信号。SIGKILL/断电无法执行 handler，恢复后对同一 transaction/plan hash 显式运行 rollback；不能再次 apply 非 prepared 事务。
+
+回滚先验证文件和有效 unit 未漂移，停新并确认 PID/cgroup/监听释放后，disable 新、恢复旧原来的 enabled/disabled 状态，再 start 旧并等待实际监听。尚未就绪且已 exit-code 失败/处于 auto-restart 等待的目标可以停止并回滚，但已就绪目标停止不干净不算成功。发现未知进程、外部修改、停止超时或状态不明时保留 `rollback_failed`，绝不以启动旧服务制造双开。原服务已合法运行且新服务完全停止时直接验证并恢复启用状态，不重复启动。
+
+新配置/unit/release/账号/共享目录以及运行产生的账本全部保留，不自动删除；回滚后新 unit disabled。回滚成功仅表示原文件身份、运行和监听恢复，不代表会话无损或账单自动对账。安装中断留下的部分目标文件也不会被覆盖，须人工核对事务后处理。
+
+建议用独立 systemd transient controller 执行 apply，避免 SSH 断线：
+
+```sh
+sudo systemd-run --unit=soo-migration-TRANSACTION_ID --property=Type=exec \
+  /usr/bin/python3 /ABS/PATH/soo-migrate.py apply \
+  --transaction /var/lib/soo-migrate/TRANSACTION_ID --plan-sha256 PLAN_SHA256
+sudo journalctl -u soo-migration-TRANSACTION_ID --no-pager
+```
+
+不要为 controller 设置不足以完成整批切换及逆序回滚的短 RuntimeMaxSec。工具就绪成功只覆盖监听和面板同步；真实客户端 TCP/UDP、Redis 降级恢复、最终账单和业务吞吐仍需独立验收。
