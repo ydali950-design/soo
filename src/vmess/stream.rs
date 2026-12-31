@@ -126,13 +126,9 @@ impl Direction {
         out.reserve_exact(capacity);
         out.extend_from_slice(prefix);
         out.extend_from_slice(&length.to_be_bytes());
-        let payload_start = out.len();
-        out.extend_from_slice(payload);
-        let tag = self
-            .key
-            .seal_in_place_separate_tag(nonce, Aad::empty(), &mut out[payload_start..])
+        self.key
+            .seal_out_of_place_append(nonce, Aad::empty(), payload, &[], out)
             .map_err(|_| invalid())?;
-        out.extend_from_slice(tag.as_ref());
         let start = out.len();
         out.resize(start + padding, 0);
         rand::rng().fill_bytes(&mut out[start..]);
@@ -497,26 +493,38 @@ mod tests {
                     header.padding,
                 )
                 .unwrap();
+                let prefix = b"response-prefix";
                 let mut output = vec![123; 7];
+                let allocation = (output.as_ptr(), output.capacity());
                 assert!(
                     encoder
-                        .encode(&vec![0; encoder.max_payload() + 1], None, &mut output)
+                        .encode(
+                            &vec![0; encoder.max_payload() + 1],
+                            Some(prefix),
+                            &mut output,
+                        )
                         .is_err()
                 );
                 assert_eq!(encoder.counter, 0);
                 assert_eq!(output, vec![123; 7]);
-                for (payload, expected) in [
+                assert_eq!((output.as_ptr(), output.capacity()), allocation);
+                for (index, (payload, expected)) in [
                     (&b"wire-vector"[..], case.body),
                     (&b"next"[..], case.next),
                     (&b""[..], case.close),
-                ] {
-                    encoder.encode(payload, None, &mut output).unwrap();
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let prefix = if index == 0 { &prefix[..] } else { &[] };
+                    encoder.encode(payload, Some(prefix), &mut output).unwrap();
                     let expected = hex::decode(expected).unwrap();
-                    assert_eq!(output.len(), expected.len(), "{}", case.name);
+                    assert_eq!(output.len(), prefix.len() + expected.len(), "{}", case.name);
+                    assert_eq!(&output[..prefix.len()], prefix);
                     // Padding is random; length, ciphertext and tag must match exactly.
                     let authenticated_end = 2 + payload.len() + TAG;
                     assert_eq!(
-                        output[..authenticated_end],
+                        output[prefix.len()..prefix.len() + authenticated_end],
                         expected[..authenticated_end],
                         "{}",
                         case.name
@@ -831,6 +839,67 @@ mod tests {
                 assert!(writer.write_all(b"one more frame").await.is_err());
                 assert!(writer.write_all(b"retry").await.is_err());
                 assert_eq!(writer.crypto.counter, 65536);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn nonce_exhaustion_does_not_emit_prefix_or_another_frame() {
+        for cipher in [Cipher::Aes, Cipher::ChaCha] {
+            for (mask, padding) in [(false, false), (true, false), (true, true)] {
+                for counter in [65535, 65536] {
+                    let direction = || {
+                        let mut state =
+                            Direction::new(cipher, &[3; 16], &[4; 16], mask, padding).unwrap();
+                        state.counter = counter;
+                        state
+                    };
+                    let (raw_write, raw_read) = tokio::io::duplex(256);
+                    let prefix = vec![7; 38];
+                    let mut writer = Writer::new(raw_write, direction(), prefix.clone());
+                    let mut reader = Reader::new(raw_read, direction());
+                    let mut mask_state = direction();
+                    if counter == 65535 {
+                        writer.write_all(b"last").await.unwrap();
+                        writer.flush().await.unwrap();
+                        let mut received_prefix = vec![0; prefix.len()];
+                        reader.raw.read_exact(&mut received_prefix).await.unwrap();
+                        assert_eq!(received_prefix, prefix);
+                        assert_eq!(
+                            PacketReader::read_packet(&mut reader).await.unwrap(),
+                            Some(b"last".to_vec())
+                        );
+                        mask_state.lengths();
+                    }
+                    let allocation = (writer.pending.as_ptr(), writer.pending.capacity());
+                    assert_eq!(
+                        writer
+                            .write_all(b"must-not-be-sent")
+                            .await
+                            .unwrap_err()
+                            .kind(),
+                        io::ErrorKind::InvalidData
+                    );
+                    assert!(writer.failed);
+                    assert_eq!(writer.crypto.counter, 65536);
+                    assert_eq!(writer.crypto.lengths(), mask_state.lengths());
+                    assert_eq!(writer.prefix.is_some(), counter == 65536);
+                    assert!(writer.pending.is_empty());
+                    assert_eq!(
+                        (writer.pending.as_ptr(), writer.pending.capacity()),
+                        allocation
+                    );
+                    assert!(writer.write_all(b"retry").await.is_err());
+                    assert!(writer.flush().await.is_err());
+                    assert!(AsyncWriteExt::shutdown(&mut writer).await.is_err());
+                    drop(writer);
+                    let mut trailing = Vec::new();
+                    reader.raw.read_to_end(&mut trailing).await.unwrap();
+                    assert!(
+                        trailing.is_empty(),
+                        "failed frame or EOF escaped onto the wire"
+                    );
+                }
             }
         }
     }
