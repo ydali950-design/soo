@@ -19,7 +19,16 @@
 
 ## Next Step
 
-本轮SSR接收帧复用、测量夹具就绪及shoes参考回归均已完成实现、Linux验证和独立复核。SSR因素因性能代价不合入，保留分支及全部证据；夹具和两项回归已集成，正常产品二进制未变。详见docs/PERFORMANCE_SSR_RECEIVE_FRAME.md、docs/SHOES_REFERENCE.md。当前全面高于soga的目标仍未达成；原Nagle失败保留，新夹具下的独立复测及Fat LTO尚未执行，不作为本轮成果。
+用户已授权按顺序补完入站TCP对照、独立测试Thin→Fat LTO，并核查SSR发送端重复初始化。先固定TCP旧构建与新夹具身份、完整现场检查，再运行独立nagle2批次；原失败保留。Fat只在TCP远端测量结束后运行，构建准备可并行。任何吞吐、同速CPU、尾延迟或内存退步均不合入；不改变成功flush后计费及协议认证。
+
+## 当前：TCP与Fat LTO独立验收
+
+- [ ] 主任务核验原4服务6文件、旧构建及完整进程状态；nagle2复用cc9347b独立10阶段，使用已验ssrrecv-tools、48窗AB/BA/AB，无业务重试。
+- [ ] build_resources：base19fddb3ce2781225be90b91111bd21efe4741dfe，branch codex/20270101-003908/build_resources，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20270101-003908/build_resources。仅tests/performance_ab/build_test_bundle.py及新增build_resources.md，记录分阶段编译资源，保留纯编译及完整失败语义。vmess_cutover_audit实现，6.3审查，主任务统一集成并安排Thin/Fat构建；不修改Cargo或远端。
+- [ ] 根任务独立Fat worktree，基于已集成编译测量器，仅Cargo.toml thin→fat。Thin/Fat使用同一采集器及工具链分别正常release构建、绑定字节身份；不同CI runner的单次编译资源不作强因果结论。
+- [x] SSR初始化只读核查：同帧同key两次初始化属实，成熟库支持未update初态Clone；现采样初始化9/582 inclusive、1 exclusive，不宣称主要瓶颈。本轮不叠加SSR产品改动。
+- [ ] 两因素分别Linux完整功能、互通、UDP、限速及48窗，独立复算四向指标和同速资格；有保留价值才扩展容量/正式soga验收。
+- [ ] 整理报告及原始证据，核验退出/原服务，按实际结果决定集成并同步GitHub。
 
 ## 当前：参考实现后的优化验证
 
