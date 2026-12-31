@@ -19,7 +19,7 @@
 
 ## Next Step
 
-用户已授权按顺序补完入站TCP对照、独立测试Thin→Fat LTO，并核查SSR发送端重复初始化。先固定TCP旧构建与新夹具身份、完整现场检查，再运行独立nagle2批次；原失败保留。Fat只在TCP远端测量结束后运行，构建准备可并行。任何吞吐、同速CPU、尾延迟或内存退步均不合入；不改变成功flush后计费及协议认证。
+本轮已按顺序完成TCP和Thin→Fat LTO各10阶段、48性能窗及交叉审计，两项均有退步，不合入。SSR发送端同帧重复初始化只读核查完成，没有混入产品改动。主仓保留入站TCP_NODELAY=true、Thin LTO及原成功flush后计费/认证语义；正常产品仍为9c959。完整结果见docs/PERFORMANCE_TCP_NODELAY.md、docs/PERFORMANCE_FAT_LTO.md和docs/SSR_SEND_INITIALIZATION_REVIEW.md。本轮未重新测soga，未达到全面领先目标；后续初始化优化须另作独立实现和Linux对照，不能根据静态核查宣称收益。
 
 ## 当前：TCP与Fat LTO独立验收
 
@@ -27,8 +27,8 @@
 - [x] build_resources：base19fddb3ce2781225be90b91111bd21efe4741dfe，branch codex/20270101-003908/build_resources，worktree C:/Users/barne/.codex/worktrees/parallel/soo/20270101-003908/build_resources。仅tests/performance_ab/build_test_bundle.py及新增build_resources.md，记录分阶段编译资源，保留纯编译及完整失败语义。vmess_cutover_audit实现，root/6.3/独立审查后集成a575f45。
 - [x] 根任务独立Fat worktree，Thin a0d31f9、Fat908531e仅Cargo.toml thin→fat。纯编译53002415034/53002504263两包各243成员/216源码/18ELF逐项核验；同工具链、命令和并发元信息，正常release与test_product隔离。新Thin仍为9c959，Fat983b288f。两个CI runner单次资源仅作描述。
 - [x] SSR初始化只读核查：同帧同key两次初始化属实，成熟库支持未update初态Clone；现采样初始化9/582 inclusive、1 exclusive，不宣称主要瓶颈。本轮不叠加SSR产品改动。
-- [ ] 两因素分别Linux完整功能、互通、UDP、限速及48窗，独立复算四向指标和同速资格；有保留价值才扩展容量/正式soga验收。
-- [ ] 整理报告及原始证据，核验退出/原服务，按实际结果决定集成并同步GitHub。
+- [x] 两因素分别Linux完整功能、互通、UDP、限速及48窗；Fat223默认/35忽略、两互通各1、UDP12/3、限速4完成。48窗/24对/416比较三路复算，23/24定速窗、11/12对合格；VMess下载CPU+2.94%、SSR下载定速新建service合池p95+37.37%，不合入。未扩展容量/正式soga验收。
+- [x] 原始归档和报告/CSV完成，Fat707成员19661836B、SHA2c23f0724cf840fb7d31223dc7f92bc9f3049a091578f0d0b400122cdc7f02fd。13临时unit退出，最终6根无匹配残留进程，原4服务6文件不变。保留两实验分支和工作树；文档及测量工具同步GitHub，产品因素不集成。
 
 ## 当前：参考实现后的优化验证
 
