@@ -26,4 +26,8 @@ soo和Mihomo收到TERM后均正常退出0，测试监听释放，无残余活进
 
 ## 真实Mihomo TCP跨Redis恢复
 
-测试代码`50f244c`已集成主仓；纯编译及静态审查完成，Linux运行尚未开始。测试使用`runtime_mihomo`派生的`runtime_daemon_process_helper`进入真实daemon流程，**不是正常release产品ELF**。计划验证VMess两种算法、SSR和Trojan的TCP已有/新增连接、租约恢复与续期、实际HTTP上报及同账本重启不重报；不扩大为UDP恢复验收。
+测试代码`50f244c`已集成主仓；纯编译及静态审查完成。首次Linux运行在首项VMess AES配置触及120秒总期限，退出101，0项通过；日志未记录内部等待阶段，尚不能归为产品故障。原测试的目标收齐16,201字节才回显，正在补充流式回显和分阶段诊断；不增加总期限或放宽计量断言。
+
+测试使用`runtime_mihomo`派生的`runtime_daemon_process_helper`进入真实daemon流程，**不是正常release产品ELF**。计划验证VMess两种算法、SSR和Trojan的TCP已有/新增连接、租约恢复与续期、实际HTTP上报及同账本重启不重报；本次未通过，不扩大为UDP恢复验收。失败运行的测试进程组已退出、未发送KILL，Redis正常TERM退出0、监听撤销；两个unit保留failed状态但MainPID=0且cgroup为空，原四服务和六文件未变。
+
+失败证据26个成员、39,780字节，SHA256 `a6fb0b08dff8bd8bbc57027e60997243a170dad9c1a9f0268b01ef1dfaf6387e8`，索引SHA256 `7178e857182f8a2e9a9e82dd03a5aeb2ea3f97b576cb58dd80339b5d1bfd84c79`，本地逐成员核验通过。CI `52950432283`，测试ELF SHA256 `f5bed9a9453603139c303e17f18b803c7a92eb554fdc7b25dc1fe1a191f2ea7f`；测试包与正常产品ELF身份分别保存，不把打包成功当作验收成功。
