@@ -496,11 +496,51 @@ class Scenario:
                 and st.st_mode & 0o7777 == 0o755 and digest(self.release) == self.binary_sha, "release_identity")
         return {"device": st.st_dev, "inode": st.st_ino, "mtime_ns": st.st_mtime_ns, "sha256": self.binary_sha}
 
+    def partial_rollback(self, running):
+        # The original file is inactive. Keep its descriptor open so even the
+        # repair cannot replace its inode or overwrite a substituted file.
+        first, second = self.peers
+        first.backup_check()
+        with first.source.open("r+b") as source:
+            st = os.fstat(source.fileno())
+            original = source.read()
+            require(os.path.samestat(st, first.source.lstat()) and st.st_nlink == 1
+                    and hashlib.sha256(original).hexdigest() == first.original["soga.conf"],
+                    "source_identity_before_drift")
+            extra = b"# test partial rollback\n"
+            source.write(extra)
+            source.flush()
+            changed = hashlib.sha256(original + extra).hexdigest()
+            self.record["drift"] = {"device": st.st_dev, "inode": st.st_ino, "changed_sha256": changed}
+            try:
+                failed = self.transition("partial_rollback", "rollback", "rollback_incomplete")
+                self.base.dump(self.directory / "partial-state.json", failed)
+                self.record["partial_errors"] = failed["rollback_errors"]
+                require(failed["state"] == "rollback_failed"
+                        and failed["rollback_errors"] == [{"instance": first.name, "reason": "frozen_file_changed"}]
+                        and not failed["instances"][first.name]["restored"]
+                        and failed["instances"][second.name]["restored"], "wrong_partial_failure")
+                source_guard([second.old])
+                partial = {first.name: first.snapshot(True), second.name: second.snapshot(False)}
+                self.record["snapshots"]["partial"] = partial
+                require(partial[first.name] == running[first.name]
+                        and self.ledgers() == self.record["ledger_before_rollback"], "partial_identity")
+                for peer in self.peers:
+                    tcp_probe(self, peer, "partial")
+                    require(peer.snapshot(peer is first) == partial[peer.name], "partial_service_changed")
+            finally:
+                require(os.path.samestat(st, first.source.lstat()) and digest(first.source) == changed,
+                        "drifted_source_replaced")
+                source.truncate(len(original))
+                source.flush()
+            require(os.path.samestat(st, first.source.lstat()), "repair_replaced_source")
+        first.backup_check()
+
     def exercise(self):
         source_guard([])
         if self.release.exists():
             self.record["release_before"] = self.release_identity()
-        elif self.name in ("interrupt", "success"):
+        elif self.name in ("interrupt", "success", "retry_rollback"):
             raise Failure("previous_release_missing")
         self.target = self.aux.Target()
         for peer in self.peers:
@@ -537,12 +577,15 @@ class Scenario:
                         and not p.ledger.exists() for p in self.peers), "drift_installed_target")
             return
 
-        if self.name == "success":
+        if self.name in ("success", "retry_rollback"):
             self.transition("apply", "apply")
             running = self.snapshot("migrated", migrated=True, echo=True)
             self.record["ledger_before_rollback"] = self.ledgers()
-            self.transition("repeat_apply", "apply", "apply_requires_prepared_state")
-            require(self.snapshot("repeat_apply", migrated=True) == running, "repeat_changed_target")
+            if self.name == "retry_rollback":
+                self.partial_rollback(running)
+            else:
+                self.transition("repeat_apply", "apply", "apply_requires_prepared_state")
+                require(self.snapshot("repeat_apply", migrated=True) == running, "repeat_changed_target")
             restored = self.transition("rollback", "rollback")
         else:
             self.inject = True
@@ -560,6 +603,13 @@ class Scenario:
         require(order == [p.name for p in reversed(self.peers)], "not_reverse_rollback")
         self.record["restore_order"] = order
         after = self.snapshot("restored", echo=True)
+        if self.name == "retry_rollback":
+            second = self.peers[1].name
+            require(after[second] == self.record["snapshots"]["partial"][second], "retry_restarted_second")
+            state_hash = digest(self.tx / "state.json")
+            rejected = self.transition("repeat_rollback", "rollback", "rollback_state_invalid")
+            require(rejected == restored and digest(self.tx / "state.json") == state_hash
+                    and self.snapshot("repeat_rollback") == after, "repeat_changed_restored_state")
         for peer in self.peers:
             peer.backup_check()
             require(restored["instances"][peer.name]["restored"], "missing_restore_record")
@@ -641,12 +691,12 @@ def main():
     status = args.directory / "status.json"
     base, aux = load(args.runner), load(args.auxiliary)
     try:
-        for name in ("preflight", "cold_failure", "interrupt", "success"):
+        for name in ("preflight", "cold_failure", "interrupt", "success", "retry_rollback"):
             record = {"name": name, "started_ns": time.monotonic_ns(), "valid": False}
             result["cases"].append(record)
             base.dump(status, result)
             Scenario(args, base, aux, name, record).run()
-            if name in ("interrupt", "success"):
+            if name in ("interrupt", "success", "retry_rollback"):
                 require(result["cases"][-2]["release_after"] == record["release_before"],
                         "release_changed_between_runs")
             base.dump(status, result)
