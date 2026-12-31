@@ -157,8 +157,7 @@ impl Direction {
 
 /// Persistent read state is cancellation safe: a dropped read future never
 /// loses a partial length, encrypted payload, or SHAKE position.
-pub(super) struct Reader<R> {
-    raw: R,
+struct ReadState {
     crypto: Direction,
     length: [u8; 2],
     length_pos: usize,
@@ -170,10 +169,9 @@ pub(super) struct Reader<R> {
     ended: bool,
     failed: bool,
 }
-impl<R: AsyncRead + Unpin> Reader<R> {
-    pub(super) fn new(raw: R, crypto: Direction) -> Self {
+impl ReadState {
+    fn new(crypto: Direction) -> Self {
         Self {
-            raw,
             crypto,
             length: [0; 2],
             length_pos: 0,
@@ -186,7 +184,11 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             failed: false,
         }
     }
-    fn poll_frame_inner(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Vec<u8>>>> {
+    fn poll_frame_inner<R: AsyncRead + Unpin>(
+        &mut self,
+        raw: &mut R,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<Option<Vec<u8>>>> {
         if self.ended {
             return Poll::Ready(Ok(None));
         }
@@ -194,12 +196,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             return Poll::Ready(Err(invalid()));
         }
         if self.body.is_empty() {
-            ready!(fill(
-                &mut self.raw,
-                &mut self.length,
-                &mut self.length_pos,
-                cx
-            ))?;
+            ready!(fill(raw, &mut self.length, &mut self.length_pos, cx))?;
             let (padding, mask) = self.crypto.lengths();
             let size = usize::from(u16::from_be_bytes(self.length) ^ mask);
             if size < padding + TAG || size > MAX_WIRE {
@@ -219,7 +216,7 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             self.body.resize(size, 0);
             self.body_pos = 0;
         }
-        ready!(fill(&mut self.raw, &mut self.body, &mut self.body_pos, cx))?;
+        ready!(fill(raw, &mut self.body, &mut self.body_pos, cx))?;
         let plain = self
             .crypto
             .decode(std::mem::take(&mut self.body), self.padding)?;
@@ -232,8 +229,12 @@ impl<R: AsyncRead + Unpin> Reader<R> {
             Poll::Ready(Ok(Some(plain)))
         }
     }
-    fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Vec<u8>>>> {
-        let result = self.poll_frame_inner(cx);
+    fn poll_frame<R: AsyncRead + Unpin>(
+        &mut self,
+        raw: &mut R,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<Option<Vec<u8>>>> {
+        let result = self.poll_frame_inner(raw, cx);
         if matches!(result, Poll::Ready(Err(_))) {
             self.failed = true;
         }
@@ -259,42 +260,28 @@ fn fill<R: AsyncRead + Unpin>(
     }
     Poll::Ready(Ok(()))
 }
-impl<R: AsyncRead + Unpin> AsyncRead for Reader<R> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        out: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if out.remaining() == 0 {
-            return Poll::Ready(Ok(()));
+pub(super) struct Reader<R> {
+    raw: R,
+    state: ReadState,
+}
+impl<R> Reader<R> {
+    pub(super) fn new(raw: R, crypto: Direction) -> Self {
+        Self {
+            raw,
+            state: ReadState::new(crypto),
         }
-        if this.plain_pos == this.plain.len() {
-            match ready!(this.poll_frame(cx))? {
-                None => return Poll::Ready(Ok(())),
-                Some(plain) => {
-                    this.plain = plain;
-                    this.plain_pos = 0;
-                }
-            }
-        }
-        let len = out.remaining().min(this.plain.len() - this.plain_pos);
-        out.put_slice(&this.plain[this.plain_pos..this.plain_pos + len]);
-        this.plain_pos += len;
-        Poll::Ready(Ok(()))
     }
 }
 #[async_trait]
 impl<R: AsyncRead + Unpin + Send> PacketReader for Reader<R> {
     async fn read_packet(&mut self) -> Result<Option<Vec<u8>>, Error> {
-        poll_fn(|cx| self.poll_frame(cx))
+        poll_fn(|cx| self.state.poll_frame(&mut self.raw, cx))
             .await
             .map_err(|_| Error::Protocol)
     }
 }
 
-pub(super) struct Writer<W> {
-    raw: W,
+struct WriteState {
     crypto: Direction,
     prefix: Option<Vec<u8>>,
     pending: Vec<u8>,
@@ -304,10 +291,9 @@ pub(super) struct Writer<W> {
     finished: bool,
     failed: bool,
 }
-impl<W: AsyncWrite + Unpin> Writer<W> {
-    pub(super) fn new(raw: W, crypto: Direction, prefix: Vec<u8>) -> Self {
+impl WriteState {
+    fn new(crypto: Direction, prefix: Vec<u8>) -> Self {
         Self {
-            raw,
             crypto,
             prefix: Some(prefix),
             pending: Vec::new(),
@@ -334,13 +320,16 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
             }
         }
     }
-    fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn drain<W: AsyncWrite + Unpin>(
+        &mut self,
+        raw: &mut W,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
         if self.failed {
             return Poll::Ready(Err(closed()));
         }
         while self.position < self.pending.len() {
-            let result =
-                ready!(Pin::new(&mut self.raw).poll_write(cx, &self.pending[self.position..]));
+            let result = ready!(Pin::new(&mut *raw).poll_write(cx, &self.pending[self.position..]));
             match result {
                 Ok(0) => {
                     self.failed = true;
@@ -357,47 +346,44 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
         self.position = 0;
         Poll::Ready(Ok(()))
     }
-    fn close(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn flush<W: AsyncWrite + Unpin>(
+        &mut self,
+        raw: &mut W,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        ready!(self.drain(raw, cx))?;
+        Pin::new(raw).poll_flush(cx)
+    }
+    fn close<W: AsyncWrite + Unpin>(
+        &mut self,
+        raw: &mut W,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
         if self.finished {
             return Poll::Ready(Ok(()));
         }
         self.shutdown_started = true;
-        ready!(self.drain(cx))?;
+        ready!(self.drain(raw, cx))?;
         if !self.shutdown_queued {
             self.queue(&[])?;
             self.shutdown_queued = true;
         }
-        ready!(self.drain(cx))?;
-        ready!(Pin::new(&mut self.raw).poll_shutdown(cx))?;
+        ready!(self.drain(raw, cx))?;
+        ready!(Pin::new(raw).poll_shutdown(cx))?;
         self.finished = true;
         Poll::Ready(Ok(()))
     }
 }
-impl<W: AsyncWrite + Unpin> AsyncWrite for Writer<W> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        if this.shutdown_started {
-            return Poll::Ready(Err(closed()));
+pub(super) struct Writer<W> {
+    raw: W,
+    state: WriteState,
+}
+impl<W> Writer<W> {
+    pub(super) fn new(raw: W, crypto: Direction, prefix: Vec<u8>) -> Self {
+        Self {
+            raw,
+            state: WriteState::new(crypto, prefix),
         }
-        ready!(this.drain(cx))?;
-        if bytes.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let size = bytes.len().min(TCP_CHUNK);
-        this.queue(&bytes[..size])?;
-        Poll::Ready(Ok(size))
-    }
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        ready!(this.drain(cx))?;
-        Pin::new(&mut this.raw).poll_flush(cx)
-    }
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.get_mut().close(cx)
     }
 }
 #[async_trait]
@@ -405,49 +391,92 @@ impl<W: AsyncWrite + Unpin + Send> PacketWriter for Writer<W> {
     async fn write_packet(&mut self, bytes: &[u8]) -> Result<(), Error> {
         // Empty plaintext is VMess's EOF marker, so it cannot represent a UDP packet.
         // Reject without consuming a nonce or SHAKE output; the caller may continue.
-        if bytes.is_empty() || bytes.len() > self.crypto.max_payload() {
+        if bytes.is_empty() || bytes.len() > self.state.crypto.max_payload() {
             return Err(Error::Protocol);
         }
-        if self.shutdown_started {
+        if self.state.shutdown_started {
             return Err(Error::Io);
         }
-        poll_fn(|cx| self.drain(cx)).await.map_err(|_| Error::Io)?;
-        self.queue(bytes).map_err(|_| Error::Protocol)?;
-        poll_fn(|cx| Pin::new(&mut *self).poll_flush(cx))
+        poll_fn(|cx| self.state.drain(&mut self.raw, cx))
+            .await
+            .map_err(|_| Error::Io)?;
+        self.state.queue(bytes).map_err(|_| Error::Protocol)?;
+        poll_fn(|cx| self.state.flush(&mut self.raw, cx))
             .await
             .map_err(|_| Error::Io)
     }
     async fn shutdown(&mut self) -> Result<(), Error> {
-        poll_fn(|cx| self.close(cx)).await.map_err(|_| Error::Io)
+        poll_fn(|cx| self.state.close(&mut self.raw, cx))
+            .await
+            .map_err(|_| Error::Io)
     }
 }
 
-pub(super) struct Stream<R, W> {
-    pub(super) reader: Reader<R>,
-    pub(super) writer: Writer<W>,
+/// TCP owns one transport. Each poll borrows it for just one direction.
+pub(super) struct Stream<T> {
+    raw: T,
+    reader: ReadState,
+    writer: WriteState,
 }
-impl<R: AsyncRead + Unpin, W: Unpin> AsyncRead for Stream<R, W> {
+impl<T> Stream<T> {
+    pub(super) fn new(raw: T, incoming: Direction, outgoing: Direction, prefix: Vec<u8>) -> Self {
+        Self {
+            raw,
+            reader: ReadState::new(incoming),
+            writer: WriteState::new(outgoing, prefix),
+        }
+    }
+}
+impl<T: AsyncRead + Unpin> AsyncRead for Stream<T> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
+        out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().reader).poll_read(cx, buf)
+        let Self { raw, reader, .. } = self.get_mut();
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if reader.plain_pos == reader.plain.len() {
+            match ready!(reader.poll_frame(raw, cx))? {
+                None => return Poll::Ready(Ok(())),
+                Some(plain) => {
+                    reader.plain = plain;
+                    reader.plain_pos = 0;
+                }
+            }
+        }
+        let len = out.remaining().min(reader.plain.len() - reader.plain_pos);
+        out.put_slice(&reader.plain[reader.plain_pos..reader.plain_pos + len]);
+        reader.plain_pos += len;
+        Poll::Ready(Ok(()))
     }
 }
-impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for Stream<R, W> {
+impl<T: AsyncWrite + Unpin> AsyncWrite for Stream<T> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        buf: &[u8],
+        bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().writer).poll_write(cx, buf)
+        let Self { raw, writer, .. } = self.get_mut();
+        if writer.shutdown_started {
+            return Poll::Ready(Err(closed()));
+        }
+        ready!(writer.drain(raw, cx))?;
+        if bytes.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let size = bytes.len().min(TCP_CHUNK);
+        writer.queue(&bytes[..size])?;
+        Poll::Ready(Ok(size))
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().writer).poll_flush(cx)
+        let Self { raw, writer, .. } = self.get_mut();
+        writer.flush(raw, cx)
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().writer).poll_shutdown(cx)
+        let Self { raw, writer, .. } = self.get_mut();
+        writer.close(raw, cx)
     }
 }
 
@@ -534,7 +563,7 @@ mod tests {
                     || Direction::new(cipher, &[3; 16], &[4; 16], mask, padding).unwrap();
                 let mut encoder = direction();
                 let (mut peer, raw) = tokio::io::duplex(MAX_WIRE + 2);
-                let mut reader = Reader::new(raw, direction());
+                let mut stream = Stream::new(raw, direction(), direction(), vec![]);
                 let mut wire = vec![];
                 let mut previous = None;
                 for (index, size) in [1, 12000, TCP_CHUNK, 1, 257, TCP_CHUNK]
@@ -545,10 +574,10 @@ mod tests {
                     encoder.encode(&payload, None, &mut wire).unwrap();
                     peer.write_all(&wire).await.unwrap();
                     let mut received = vec![0; size];
-                    reader.read_exact(&mut received[..1]).await.unwrap();
-                    reader.read_exact(&mut received[1..]).await.unwrap();
+                    stream.read_exact(&mut received[..1]).await.unwrap();
+                    stream.read_exact(&mut received[1..]).await.unwrap();
                     assert_eq!(received, payload);
-                    let current = (reader.plain.as_ptr(), reader.plain.capacity());
+                    let current = (stream.reader.plain.as_ptr(), stream.reader.plain.capacity());
                     assert!(current.1 <= MAX_WIRE);
                     if let Some((ptr, capacity)) = previous {
                         if wire.len() - 2 <= capacity {
@@ -562,9 +591,9 @@ mod tests {
                 encoder.encode(&[], None, &mut wire).unwrap();
                 peer.write_all(&wire).await.unwrap();
                 drop(peer);
-                assert_eq!(reader.read(&mut [0]).await.unwrap(), 0);
-                assert_eq!(reader.read(&mut [0]).await.unwrap(), 0);
-                assert_eq!(reader.crypto.counter, encoder.counter);
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+                assert_eq!(stream.reader.crypto.counter, encoder.counter);
             }
         }
     }
@@ -579,14 +608,14 @@ mod tests {
         ] {
             let mut encoder = direction();
             let (mut peer, raw) = tokio::io::duplex(1024);
-            let mut reader = Reader::new(raw, direction());
+            let mut stream = Stream::new(raw, direction(), direction(), vec![]);
             let mut wire = vec![];
             encoder.encode(&[42; 128], None, &mut wire).unwrap();
             peer.write_all(&wire).await.unwrap();
             let mut first = [0; 128];
-            reader.read_exact(&mut first).await.unwrap();
+            stream.read_exact(&mut first).await.unwrap();
             assert_eq!(first, [42; 128]);
-            let allocation = reader.plain.as_ptr();
+            let allocation = stream.reader.plain.as_ptr();
 
             encoder.encode(b"next", None, &mut wire).unwrap();
             if error == Some(io::ErrorKind::InvalidData) {
@@ -597,31 +626,99 @@ mod tests {
                 peer.write_all(fragment).await.unwrap();
                 poll_fn(|cx| {
                     let mut buf = ReadBuf::new(&mut output);
-                    assert!(Pin::new(&mut reader).poll_read(cx, &mut buf).is_pending());
+                    assert!(Pin::new(&mut stream).poll_read(cx, &mut buf).is_pending());
                     assert!(buf.filled().is_empty());
                     Poll::Ready(())
                 })
                 .await;
-                assert_eq!(reader.crypto.counter, 1);
+                assert_eq!(stream.reader.crypto.counter, 1);
                 assert_eq!(output, [0x55; 4]);
             }
-            assert_eq!(reader.body.as_ptr(), allocation);
-            assert_eq!(reader.body_pos, 3);
+            assert_eq!(stream.reader.body.as_ptr(), allocation);
+            assert_eq!(stream.reader.body_pos, 3);
             if error != Some(io::ErrorKind::UnexpectedEof) {
                 peer.write_all(&wire[5..]).await.unwrap();
             }
             drop(peer);
             if let Some(kind) = error {
-                assert_eq!(reader.read(&mut output).await.unwrap_err().kind(), kind);
-                assert!(reader.failed);
-                assert!(reader.read(&mut output).await.is_err());
+                assert_eq!(stream.read(&mut output).await.unwrap_err().kind(), kind);
+                assert!(stream.reader.failed);
+                assert!(stream.read(&mut output).await.is_err());
                 assert_eq!(output, [0x55; 4]);
             } else {
-                reader.read_exact(&mut output).await.unwrap();
+                stream.read_exact(&mut output).await.unwrap();
                 assert_eq!(&output, b"next");
             }
-            assert_eq!(reader.crypto.counter, expected_counter);
+            assert_eq!(stream.reader.crypto.counter, expected_counter);
         }
+    }
+
+    #[tokio::test]
+    async fn tcp_partial_read_and_flush_resume_independently_across_half_close() {
+        let incoming = || Direction::new(Cipher::Aes, &[3; 16], &[4; 16], true, false).unwrap();
+        let outgoing = || Direction::new(Cipher::Aes, &[5; 16], &[6; 16], true, false).unwrap();
+        let (raw, peer) = tokio::io::duplex(32);
+        let prefix = vec![7; 38];
+        let mut stream = Stream::new(raw, incoming(), outgoing(), prefix.clone());
+        let (mut reader, mut writer) = tokio::io::split(&mut stream);
+        let mut peer = Reader::new(peer, outgoing());
+        let mut encoder = incoming();
+        let mut frame = Vec::new();
+        encoder.encode(b"ping", None, &mut frame).unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            // The prefix alone fills the transport. Cancel both operations with
+            // the opposite direction partway through a length and then a body.
+            writer.write_all(b"reply").await.unwrap();
+            let mut received = [0x55; 4];
+            for fragment in [&frame[..1], &frame[1..5]] {
+                peer.raw.write_all(fragment).await.unwrap();
+                poll_fn(|cx| {
+                    let mut buf = ReadBuf::new(&mut received);
+                    assert!(Pin::new(&mut reader).poll_read(cx, &mut buf).is_pending());
+                    assert!(buf.filled().is_empty());
+                    assert!(Pin::new(&mut writer).poll_flush(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                assert_eq!(received, [0x55; 4]);
+            }
+            peer.raw.write_all(&frame[5..]).await.unwrap();
+            reader.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received, b"ping");
+
+            let mut header = [0; 38];
+            peer.raw.read_exact(&mut header[..32]).await.unwrap();
+            writer.flush().await.unwrap();
+            peer.raw.read_exact(&mut header[32..]).await.unwrap();
+            assert_eq!(header.as_slice(), prefix);
+            assert_eq!(peer.read_packet().await.unwrap().unwrap(), b"reply");
+
+            // The second frame and EOF do not fit together. A resumed shutdown
+            // must send just the remaining EOF bytes, with no additional prefix.
+            writer.write_all(b"next").await.unwrap();
+            poll_fn(|cx| {
+                assert!(Pin::new(&mut writer).poll_shutdown(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            assert_eq!(peer.read_packet().await.unwrap().unwrap(), b"next");
+            writer.shutdown().await.unwrap();
+            writer.shutdown().await.unwrap();
+            assert!(writer.write_all(b"closed").await.is_err());
+            assert!(peer.read_packet().await.unwrap().is_none());
+            assert_eq!(peer.raw.read(&mut [0]).await.unwrap(), 0);
+
+            encoder.encode(b"open", None, &mut frame).unwrap();
+            peer.raw.write_all(&frame).await.unwrap();
+            reader.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received, b"open");
+            encoder.encode(&[], None, &mut frame).unwrap();
+            peer.raw.write_all(&frame).await.unwrap();
+            assert_eq!(reader.read(&mut received).await.unwrap(), 0);
+        })
+        .await
+        .expect("each half must progress independently");
     }
 
     #[tokio::test]
@@ -632,7 +729,7 @@ mod tests {
                     || Direction::new(cipher, &[3; 16], &[4; 16], mask, padding).unwrap();
                 let (raw_write, raw_read) = tokio::io::duplex(65536);
                 let prefix = vec![7; 38];
-                let mut writer = Writer::new(raw_write, direction(), prefix.clone());
+                let mut stream = Stream::new(raw_write, direction(), direction(), prefix.clone());
                 let mut reader = Reader::new(raw_read, direction());
                 let mut allocation = None;
                 for (index, size) in [TCP_CHUNK, 1, 257, TCP_CHUNK, 31, TCP_CHUNK]
@@ -640,17 +737,23 @@ mod tests {
                     .enumerate()
                 {
                     let payload = vec![index as u8; size];
-                    writer.write_all(&payload).await.unwrap();
-                    let current = (writer.pending.as_ptr(), writer.pending.capacity());
+                    stream.write_all(&payload).await.unwrap();
+                    let current = (
+                        stream.writer.pending.as_ptr(),
+                        stream.writer.pending.capacity(),
+                    );
                     if let Some(first) = allocation {
                         assert_eq!(current, first);
                     } else {
                         allocation = Some(current);
                     }
-                    writer.flush().await.unwrap();
-                    assert!(writer.pending.is_empty());
+                    stream.flush().await.unwrap();
+                    assert!(stream.writer.pending.is_empty());
                     assert_eq!(
-                        (writer.pending.as_ptr(), writer.pending.capacity()),
+                        (
+                            stream.writer.pending.as_ptr(),
+                            stream.writer.pending.capacity()
+                        ),
                         current
                     );
                     if index == 0 {
@@ -663,7 +766,7 @@ mod tests {
                         Some(payload)
                     );
                 }
-                AsyncWriteExt::shutdown(&mut writer).await.unwrap();
+                AsyncWriteExt::shutdown(&mut stream).await.unwrap();
                 assert!(
                     PacketReader::read_packet(&mut reader)
                         .await
@@ -671,13 +774,16 @@ mod tests {
                         .is_none()
                 );
                 assert_eq!(
-                    (writer.pending.as_ptr(), writer.pending.capacity()),
+                    (
+                        stream.writer.pending.as_ptr(),
+                        stream.writer.pending.capacity()
+                    ),
                     allocation.unwrap()
                 );
                 let (raw, _peer) = tokio::io::duplex(128);
-                let mut small = Writer::new(raw, direction(), vec![]);
+                let mut small = Stream::new(raw, direction(), direction(), vec![]);
                 small.write_all(b"one").await.unwrap();
-                assert!(small.pending.capacity() < TCP_CHUNK);
+                assert!(small.writer.pending.capacity() < TCP_CHUNK);
             }
         }
     }
@@ -687,27 +793,28 @@ mod tests {
         for cipher in [Cipher::Aes, Cipher::ChaCha] {
             for padding in [false, true] {
                 let (raw, peer) = tokio::io::duplex(17);
-                let mut writer = Writer::new(
-                    raw,
-                    Direction::new(cipher, &[3; 16], &[4; 16], true, padding).unwrap(),
-                    vec![],
-                );
-                writer.write_all(&[42; 384]).await.unwrap();
+                let direction =
+                    || Direction::new(cipher, &[3; 16], &[4; 16], true, padding).unwrap();
+                let mut stream = Stream::new(raw, direction(), direction(), vec![]);
+                stream.write_all(&[42; 384]).await.unwrap();
                 poll_fn(|cx| {
-                    assert!(Pin::new(&mut writer).poll_flush(cx).is_pending());
+                    assert!(Pin::new(&mut stream).poll_flush(cx).is_pending());
                     Poll::Ready(())
                 })
                 .await;
-                assert!(writer.position > 0 && writer.position < writer.pending.len());
-                let pending = writer.pending.clone();
+                assert!(
+                    stream.writer.position > 0
+                        && stream.writer.position < stream.writer.pending.len()
+                );
+                let pending = stream.writer.pending.clone();
                 drop(peer);
-                assert!(writer.flush().await.is_err());
-                assert!(writer.failed);
-                assert!(writer.write_all(b"retry").await.is_err());
-                assert!(writer.flush().await.is_err());
-                assert!(AsyncWriteExt::shutdown(&mut writer).await.is_err());
-                assert_eq!(writer.crypto.counter, 1);
-                assert_eq!(writer.pending, pending);
+                assert!(stream.flush().await.is_err());
+                assert!(stream.writer.failed);
+                assert!(stream.write_all(b"retry").await.is_err());
+                assert!(stream.flush().await.is_err());
+                assert!(AsyncWriteExt::shutdown(&mut stream).await.is_err());
+                assert_eq!(stream.writer.crypto.counter, 1);
+                assert_eq!(stream.writer.pending, pending);
             }
         }
     }
@@ -727,11 +834,11 @@ mod tests {
                     let direction =
                         || Direction::new(cipher, &[3; 16], &[4; 16], mask, padding).unwrap();
                     let (raw_write, raw_read) = tokio::io::duplex(65536);
-                    let mut writer = Writer::new(raw_write, direction(), vec![]);
+                    let mut stream = Stream::new(raw_write, direction(), direction(), vec![]);
                     let mut reader = Reader::new(raw_read, direction());
                     let payload: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
-                    writer.write_all(&payload).await.unwrap();
-                    writer.flush().await.unwrap();
+                    stream.write_all(&payload).await.unwrap();
+                    stream.flush().await.unwrap();
                     let mut received = Vec::new();
                     for &length in lengths {
                         let frame = PacketReader::read_packet(&mut reader)
@@ -743,8 +850,8 @@ mod tests {
                     }
                     assert_eq!(received, payload);
                     // A small write must be available after flush without a full frame or EOF.
-                    writer.write_all(b"next").await.unwrap();
-                    writer.flush().await.unwrap();
+                    stream.write_all(b"next").await.unwrap();
+                    stream.flush().await.unwrap();
                     assert_eq!(
                         PacketReader::read_packet(&mut reader)
                             .await
@@ -752,7 +859,7 @@ mod tests {
                             .unwrap(),
                         b"next"
                     );
-                    AsyncWriteExt::shutdown(&mut writer).await.unwrap();
+                    AsyncWriteExt::shutdown(&mut stream).await.unwrap();
                     assert!(
                         PacketReader::read_packet(&mut reader)
                             .await
@@ -772,31 +879,34 @@ mod tests {
                     || Direction::new(cipher, &[3; 16], &[4; 16], true, padding).unwrap();
                 // This capacity forces a short raw write followed by Pending inside one frame.
                 let (raw_write, raw_read) = tokio::io::duplex(17);
-                let mut writer = Writer::new(raw_write, direction(), vec![]);
-                let mut reader = Reader::new(raw_read, direction());
+                let mut sender = Stream::new(raw_write, direction(), direction(), vec![]);
+                let mut receiver = Stream::new(raw_read, direction(), direction(), vec![]);
                 let payload: Vec<_> = (0..32400).map(|i| (i % 251) as u8).collect();
-                let accepted = writer.write(&payload).await.unwrap();
+                let accepted = sender.write(&payload).await.unwrap();
                 assert_eq!(accepted, 16200);
                 poll_fn(|cx| {
-                    assert!(Pin::new(&mut writer).poll_flush(cx).is_pending());
+                    assert!(Pin::new(&mut sender).poll_flush(cx).is_pending());
                     Poll::Ready(())
                 })
                 .await;
-                assert!(writer.position > 0 && writer.position < writer.pending.len());
+                assert!(
+                    sender.writer.position > 0
+                        && sender.writer.position < sender.writer.pending.len()
+                );
                 let send = async {
-                    writer.write_all(&payload[accepted..]).await.unwrap();
-                    AsyncWriteExt::shutdown(&mut writer).await.unwrap();
+                    sender.write_all(&payload[accepted..]).await.unwrap();
+                    AsyncWriteExt::shutdown(&mut sender).await.unwrap();
                     let mut reply = [0; 10];
-                    writer.raw.read_exact(&mut reply).await.unwrap();
+                    sender.raw.read_exact(&mut reply).await.unwrap();
                     assert_eq!(&reply, b"still-open");
                 };
                 let receive = async {
                     let mut received = Vec::new();
-                    reader.read_to_end(&mut received).await.unwrap();
+                    receiver.read_to_end(&mut received).await.unwrap();
                     assert_eq!(received, payload);
                     // Closing the request write half must still permit the peer to reply.
-                    reader.raw.write_all(b"still-open").await.unwrap();
-                    reader.raw.shutdown().await.unwrap();
+                    receiver.raw.write_all(b"still-open").await.unwrap();
+                    receiver.raw.shutdown().await.unwrap();
                 };
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {
                     tokio::join!(send, receive);
@@ -818,19 +928,19 @@ mod tests {
                     state
                 };
                 let (raw_write, raw_read) = tokio::io::duplex(65536);
-                let mut writer = Writer::new(raw_write, direction(), vec![]);
-                let mut reader = Reader::new(raw_read, direction());
+                let mut sender = Stream::new(raw_write, direction(), direction(), vec![]);
+                let mut receiver = Stream::new(raw_read, direction(), direction(), vec![]);
                 let payload = vec![42; 32400];
-                writer.write_all(&payload).await.unwrap();
-                writer.flush().await.unwrap();
+                sender.write_all(&payload).await.unwrap();
+                sender.flush().await.unwrap();
                 let mut received = vec![0; payload.len()];
-                reader.read_exact(&mut received).await.unwrap();
+                receiver.read_exact(&mut received).await.unwrap();
                 assert_eq!(received, payload);
-                assert_eq!(writer.crypto.counter, 65536);
-                assert_eq!(reader.crypto.counter, 65536);
-                assert!(writer.write_all(b"one more frame").await.is_err());
-                assert!(writer.write_all(b"retry").await.is_err());
-                assert_eq!(writer.crypto.counter, 65536);
+                assert_eq!(sender.writer.crypto.counter, 65536);
+                assert_eq!(receiver.reader.crypto.counter, 65536);
+                assert!(sender.write_all(b"one more frame").await.is_err());
+                assert!(sender.write_all(b"retry").await.is_err());
+                assert_eq!(sender.writer.crypto.counter, 65536);
             }
         }
     }
@@ -850,7 +960,7 @@ mod tests {
                     Direction::new(cipher, &[3; 16], &[4; 16], true, padding).unwrap(),
                 );
                 assert!(PacketWriter::write_packet(&mut writer, &[]).await.is_err());
-                let max = writer.crypto.max_payload();
+                let max = writer.state.crypto.max_payload();
                 for size in [max + 1, 60000, 65536] {
                     assert!(
                         PacketWriter::write_packet(&mut writer, &vec![0; size])
@@ -936,8 +1046,8 @@ mod tests {
                     .await
                     .expect("oversized frame must fail without receiving its body");
                     assert!(result.is_err());
-                    assert!(reader.body.is_empty());
-                    assert!(reader.failed);
+                    assert!(reader.state.body.is_empty());
+                    assert!(reader.state.failed);
                     drop(client);
                 }
             }

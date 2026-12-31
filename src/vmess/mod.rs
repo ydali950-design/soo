@@ -217,15 +217,17 @@ async fn accept_clock(
         header.padding,
     )?;
     let prefix = crypto::response(header.response_auth, &response_key, &response_iv)?;
-    let (read, write) = tokio::io::split(io);
-    let reader = stream::Reader::new(read, incoming);
-    let writer = stream::Writer::new(write, outgoing, prefix);
     let channel = match header.transport {
-        Transport::Tcp => Channel::Tcp(Box::new(stream::Stream { reader, writer })),
-        Transport::Udp => Channel::Udp {
-            reader: Box::new(reader),
-            writer: Box::new(writer),
-        },
+        Transport::Tcp => Channel::Tcp(Box::new(stream::Stream::new(
+            io, incoming, outgoing, prefix,
+        ))),
+        Transport::Udp => {
+            let (read, write) = tokio::io::split(io);
+            Channel::Udp {
+                reader: Box::new(stream::Reader::new(read, incoming)),
+                writer: Box::new(stream::Writer::new(write, outgoing, prefix)),
+            }
+        }
     };
     Ok(wire::Session {
         user_id: identity.user_id,
