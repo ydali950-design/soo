@@ -31,6 +31,8 @@
 - 两任务均仅提交[skip ci]，不合并/推送/清理，编译输出各用D:/Codex-builds/soo/20261231-171817/<task>。主任务独占共享文件、Linux、计划、CI和集成，第三任务只读审查。两个因素先分别对照11db基线，再决定是否合并及与soga最终验收。
 - handshake_memory：base7d3e5f7，branch codex/20261231-171817/handshake_memory，worktree同运行目录下同名；仅新增tests/performance_ab/handshake_memory.py及.md。实现首读在途与真实SOCKS突发两类RSS测量，准确区分内层未观测边界；收益支持保留后才由主任务在Linux运行。子任务仅静态检查及提交，不操作远程。
 
+- download_read_batch：base4d94f93，branch codex/20261231-171817/download_read_batch，worktree同运行目录下同名。仅src/server.rs和src/server_tests.rs；仅完全不限速TCP下载扩大单次读上限至4×16200，再按16200逐块沿原write_counted确认。依据11db负载端碎读/空读证据独立测量，不叠加结构因素，保留额外48600字节/下载连接代价；主任务维护其独立48窗计划、Linux和集成。
+
 ## 当前：新目标首轮代码优化
 - [x] 读取项目要求、现行目标及最近采样/独立因素结论；起点4828d278deb34c9fd4803cd1a0c37adb906e4fed，工作区干净。
 - [x] 依据源码和证据选择可独立验证因素，固定验收口径并实现；实现任务使用独立worktree，主任务独占公共接口、依赖和远程。
