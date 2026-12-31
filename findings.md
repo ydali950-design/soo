@@ -107,3 +107,6 @@
 
 - 两项结构重构经固定提交复审无静态阻断；新TCP读写路径已有取消、背压及半关闭测试，SSR增加连续三帧未flush后第四写取消/替换的完整线流核对。收益等待Linux独立实测。
 - 工具目录为tests/performance_ab，归档副本位于opt5-runtime-evidence；没有tools/performance或私有auxiliary.py根文件。复用工具已按原归档字节校验，其中auxiliary.py和run_test_bundle.py本地工作副本与远端仅换行不同，未以归一化字节替代原始摘要。
+- 11db对应的SSR下载诊断栈中，582个server样本有189个包含sha1::compress::x86::digest_blocks、196个包含crypto::mac，三个_mm_sha1叶指令共161个；HMAC初始化包含9个。重叠栈不能相加，硬件SHA路径已实际出现，不是soft路径缺硬件加速。该诊断不替代正式吞吐与CPU验收。
+- Cargo锁定sha1 0.10.7、hmac 0.12.1、aws-lc-rs 1.20.0。RustCrypto HMAC状态内嵌，初始化/Clone本身不分配；现SSR queue_frame确有两次同key初始化。已有AWS-LC Key::new和Context克隆会分配，sign内部在栈上复制context；改后端不能宣传为消除当前HMAC堆分配。本轮尚未实施该因素，认证算法、输入、截断及比较均未改。
+- 正式对照工具需要真实soga/soo实现标识。原factor_analyze只适用两个soo因素，新增final_analyze负责正式12实例/模式及直连复算；内存工具通过显式before-implementation选择真实启动分支，不将soga二进制作为soo别名。

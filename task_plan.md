@@ -20,6 +20,8 @@
 ## Next Step
 按用户“开始处理代码”推进Rust数据路径重构：三项独立实现已完成，依次运行SSR静态组合、VMess单一TCP流、下载读取上限的Linux功能及三轮对照。保留flush成功后计量；有可重复收益的因素再决定集成，最终四向吞吐须高于soga，同速CPU允许持平。
 
+SSR静态组合已完成48窗并经两路复核，因吞吐和RSS回退不合入；VMess验收已启动。后续独立实现SSR三阶段拥有缓冲转移，仍保留三帧积压与取消语义，不把复制采样占比当作预期收益。下载读取因素仍独立排队，不能叠加后掩盖回退。
+
 ## 当前：吞吐领先、CPU允许持平的代码优化
 - [x] 从现有文件核验并更新现行目标；主仓起点182e46b，原实验分支和历史证据保留。
 - [x] 依据精确代码定义两项独立重构范围，独立worktree实现，6.3 Astra Ultra交叉审查；4724bd27与dbfce0f2均通过静态检查和测试编译。
@@ -34,6 +36,8 @@
 - download_read_batch：base4d94f93，branch codex/20261231-171817/download_read_batch，worktree同运行目录下同名。仅src/server.rs和src/server_tests.rs；仅完全不限速TCP下载扩大单次读上限至4×16200，再按16200逐块沿原write_counted确认。依据11db负载端碎读/空读证据独立测量，不叠加结构因素，保留额外48600字节/下载连接代价；主任务维护其独立48窗计划、Linux和集成。
 - 下载实际工作集工具沿handshake_memory工作树新增download_memory.py及.md，提交1cc43a8；0/64/256/0实际大回显后小回显，独立只读审查中。内存工具运行仍由主任务串行安排。
 - final_comparison：6.3 Astra Ultra，base9d97228，branch codex/20261231-171817/final_comparison，worktree同运行目录下同名。仅新增tests/performance_ab/final_analyze.py及专属说明/测试；为真实soga/soo正式全量对照补离线复算，不伪装为两个soo，不改共享测量器。本地仅静态及既有证据离线复算，测试运行交主任务Linux。与内存工具无共享写入。
+- ssr_owned_frames：baseffd0ad1，branch codex/20261231-171817/ssr_owned_frames，worktree同运行目录下同名；仅SSR内部mod/stream/tls及ssr_codec。三逻辑发送阶段之间转移拥有缓冲，保留16KiB预读、IV/序号、ACK/control_flush、部分写及WriteZero恢复。设计核验后使用SSR私有FrameIo对象安全接口，保留动态边界，不叠加已回退的静态组合；缓冲池和虚调用变化仍需完整实测。profiling_build实现，6.3 Astra Ultra设计及代码审查，主任务独占公共计量集成测试与Linux。
+- ssr_runtime_udp：同base，branch codex/20261231-171817/ssr_runtime_udp，worktree同运行目录下同名；仅新增tests/performance_ab/ssr_udp_check.py及.md，正常release与独立Mihomo原生UDP、真实上报及进程清理验证，精确参数从现有代码提取；主任务串行执行。不得依赖测试机不存在的rustc/git，不改变现有runner。
 
 ## 当前：新目标首轮代码优化
 - [x] 读取项目要求、现行目标及最近采样/独立因素结论；起点4828d278deb34c9fd4803cd1a0c37adb906e4fed，工作区干净。
