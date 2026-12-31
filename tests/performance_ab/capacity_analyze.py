@@ -18,6 +18,7 @@ from statistics import median
 ROLES = ("server", "mihomo", "target")
 PHASES = ("large", "small", "alternating")
 PAYLOAD = {"U": 32768, "P": 32}
+WORKERS = 16
 MIN_REDUCTION = 6.0234375  # docs/PERFORMANCE_11DB_DIAGNOSIS.md, before reading results
 
 
@@ -172,7 +173,8 @@ class Trial:
         require(stage["sessions"] == n, "connection level")
         added = n - len(self.last)
         ramp = self.raw(stage["ramp"], f"{n}-ramp", added + n)
-        self.wave(ramp[:added], "U", new=True)
+        for start in range(0, added, WORKERS):
+            self.wave(ramp[start:min(start + WORKERS, added)], "U", new=True)
         self.wave(ramp[added:], "U")
         self.counts["ramp_events"] += len(ramp)
         self.target(stage["target_ready"], n)
@@ -207,7 +209,7 @@ def trials(root, manifest, counts):
     expected = [(maximum, turn, version) for maximum in (256, 64) for turn in (1, 2, 3)
                 for version in (("before", "after") if turn != 2 else ("after", "before"))]
     cycles, burst = manifest["cycles"], manifest["small_requests"]
-    require(1 <= cycles <= 32 and 3 <= burst <= 8 and manifest["workers"] == 16 and
+    require(1 <= cycles <= 32 and 3 <= burst <= 8 and manifest["workers"] == WORKERS and
             manifest["large_payload_bytes"] == 32768 and manifest["small_payload_bytes"] == 32 and
             manifest["window_seconds"] == 5 and manifest["sample_interval_seconds"] == 0.25,
             "fixture settings")
@@ -216,6 +218,7 @@ def trials(root, manifest, counts):
     identities = {role: set() for role in ROLES}
     connections = set()
     records = []
+    previous_close = 0
     for index, (result, (maximum, turn, version)) in enumerate(zip(runs, expected, strict=True)):
         label = f"vmess-{maximum}-{turn}-{version}"
         directory = root / label
@@ -239,6 +242,8 @@ def trials(root, manifest, counts):
         levels = [64, 256] if maximum == 256 else [64]
         require(result["levels"] == [0, *levels, 0], "level order")
         trial = Trial(directory, result, counts)
+        require(previous_close <= result["initial"]["target_before"]["checked_monotonic"],
+                "overlapping trials: " + label)
         initial = trial.window(result["initial"], "initial", 0)
         for n, stage in zip(levels, result["stages"], strict=True):
             meta = dict(label=label, max_sessions=maximum, sessions=n, round=turn, version=version,
@@ -253,6 +258,7 @@ def trials(root, manifest, counts):
                     row[phase + "_slope_64_to_256_kib"] = (row[key] - first[key]) / 192
             records.append((meta, row))
         closed = trial.window(result["closed"], "closed", 0)
+        previous_close = result["closed"]["target_after"]["checked_monotonic"]
         require(closed - initial == result["server_close_residual_kib"], "close residual")
         # Close belongs only to the terminal level of each fresh process.
         row.update(closed_rss_kib=closed, close_residual_kib=closed - initial,
