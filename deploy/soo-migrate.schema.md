@@ -70,7 +70,7 @@ sudo python3 deploy/soo-migrate.py rollback --transaction /var/lib/soo-migrate/T
 
 账本去重同时覆盖映射和已运行 soo 的 scope、endpoint、显式及默认账本，连同 `.lock/-journal/-wal/-shm` 旁文件。任何本次目标显式账本或默认 `traffic-<scope>.db` 已存在都拒绝；不自动删除、搬移、重放或清空账本。已有 soo 仅支持精确 `run --config PATH` 或 `run -c PATH`、可信 `.conf`；其他格式明确阻塞，需人工整理。
 
-apply 按映射顺序逐个切换。每个服务操作和每组安装操作前先 fsync intent，并非每个物理文件写入都有独立事件；每项停旧前重新核对源 PID/start_ticks/InvocationID/文件、目标单元与外部文件。确认旧服务 PID/cgroup/监听释放及停止结果后才启新。新 unit 使用 `Conflicts` 和 `Before` 指向旧 unit；`Restart=on-failure`、`RestartSec=5s`，接入低端口只授予 `CAP_NET_BIND_SERVICE`。
+apply 按映射顺序逐个切换。每个服务操作和每组安装操作前先 fsync intent，并非每个物理文件写入都有独立事件；每项停旧前重新核对源 PID/start_ticks/InvocationID/文件、目标单元与外部文件。确认旧服务 PID/cgroup/监听释放及停止结果后才启新。新 unit 使用 `Type=exec`，要求 systemd 确认主程序 exec 成功后再完成 start，避免 `Type=simple` 在同 PID 尚为 systemd 执行准备进程时已经报告 active 的窗口；实际 ELF/PID/InvocationID 校验不放宽。源服务仍支持 simple/exec。新 unit 使用 `Conflicts` 和 `Before` 指向旧 unit；`Restart=on-failure`、`RestartSec=5s`，接入低端口只授予 `CAP_NET_BIND_SERVICE`。
 
 就绪预算为 `check_interval + 4 * soo_request_timeout_secs + 30` 秒，缺省分别 60/10。要求同一 MainPID/start_ticks/InvocationID、`NRestarts=0`、ELF 路径/哈希/运行 inode/用户/argv/cgroup、同 Invocation 且同 PID 的 JSON `fields.event` 先 `listening` 再 `panel_sync_ok`，两事件 `fields.node_id` 正确。启动错误事件或监听不符即失败；journal 窗口达到 2000 行即拒绝不完整观察。每项就绪后先 disable 旧，再 enable 新；无论原旧服务是否 enabled，新服务均启用自启动。整个批次提交前再次核对全部目标和停止的源。
 

@@ -703,7 +703,7 @@ def unit_bytes(item, binary):
     unit = '\n'.join([
         '[Unit]', 'Description=soo migrated instance', 'Wants=network-online.target',
         'After=network-online.target', 'Conflicts=' + item['source']['unit'],
-        'Before=' + item['source']['unit'], '', '[Service]', 'Type=simple',
+        'Before=' + item['source']['unit'], '', '[Service]', 'Type=exec',
         'User=soo', 'Group=soo', 'WorkingDirectory=' + str(STATE_DIRECTORY),
         'UMask=0077', 'ExecStartPre=' + binary + ' check --config ' + item['target_config'],
         'ExecStart=' + binary + ' run --config ' + item['target_config'],
@@ -765,7 +765,7 @@ def target_unit_unchanged(item):
     require(props['Id'] == item['target_unit'] and props['LoadState'] == 'loaded'
             and props['FragmentPath'] == item['target_unit_path']
             and not props['DropInPaths'] and props['User'] == props['Group'] == 'soo'
-            and props['Type'] == 'simple' and props['KillMode'] == 'control-group'
+            and props['Type'] == 'exec' and props['KillMode'] == 'control-group'
             and props['ExecStart'] and props['ExecStartPre'],
             'target_unit_semantics_changed')
     for key in ('Environment', 'PassEnvironment', 'UnsetEnvironment', 'ExecStartPost',
