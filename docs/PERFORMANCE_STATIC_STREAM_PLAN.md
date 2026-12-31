@@ -53,6 +53,8 @@ SSR静态组合完整48窗已显示吞吐和内存回退，按[结果记录](PER
 
 VMess单流已因上传吞吐与尾延迟回退否决。在下载读取、SSR拥有缓冲版本仍按序测试时，从`1ef4875`（产品仍等同`11dbab5`）另开`vmess_output_append`，只在本地静态审查和编译，不影响Linux测量。此节在新因素运行前固定。
 
+固定实现`5865e46933697c219fb950554e4d80c37e089b0e`仅修改`src/vmess/stream.rs`。fmt、全目标Clippy、lib/vmess_codec测试编译和6.3 Astra Ultra静态终审通过，纯编译CI为`52953423996`。新增故障回归覆盖库调用前序号耗尽，未注入库内部错误；后者由原Writer失败闭锁和库接口契约静态核验。未将编译或审查记为运行验收。
+
 `Direction::encode`现先把整个载荷复制进Vec，再调用成熟库原地加密并追加tag。锁定的aws-lc-rs 1.20.0公开接口`LessSafeKey::seal_out_of_place_append`可以保持输入不变，直接在输出Vec的备用空间写密文和tag，成功后推进长度。仅替换这一调用和必要测试，不改算法、nonce消耗、AAD、mask/padding顺序、prefix、长度上限、输出容量策略或flush计量。
 
 11db下载469个server采样中有10个包含该复制路径，其中还有内核中断；这不是独占CPU成本或下载差距主因，不据此承诺加速幅度。新库调用也有自身分支及缓冲管理成本。功能测试须核两算法、mask/padding、prefix、长度与计数边界、容量复用、失败关闭，并复核实际短写、Pending、取消和半关闭行为。
