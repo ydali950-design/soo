@@ -199,7 +199,7 @@ class Peer:
         self.files = {}
         self.ledger = None
 
-    def setup(self, environment=None):
+    def setup(self, environment=None, *, after_nss_lookup=False):
         for p in (UNITS / self.old, UNITS / self.new, self.installed.parent):
             require(not os.path.lexists(p), "fixture_name_collision")
 
@@ -242,6 +242,7 @@ class Peer:
                     and re.fullmatch(r"[a-zA-Z0-9_./+=-]*", value), "invalid_fixture_environment")
             assignments.append(f"Environment={key}={value}\n")
         content = ("[Unit]\nDescription=Isolated soo migration test source\n"
+                   + ("After=network.target nss-lookup.target\n" if after_nss_lookup else "") +
                    "[Service]\nType=simple\nUser=root\nGroup=root\nKillMode=control-group\n"
                    f"{''.join(assignments)}"
                    f"WorkingDirectory={self.directory}\nExecStart={' '.join(argv)}\n"

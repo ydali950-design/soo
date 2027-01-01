@@ -19,6 +19,15 @@ AUTO = "soo-migrate-auto.py"
 RUNS = Path("/var/lib/soo-migrate-auto")
 METADATA = ("MEMORY_PRESSURE_WATCH", "MEMORY_PRESSURE_WRITE", "MIGRATION_TEST_MACHINE_METADATA")
 DECLARATION_CASES = ("environment_declaration_drift", "environment_declaration_removed")
+PREPARE_CASES = ("prepare_only", "deferred_file_features")
+DEFERRED_ACTIONS = {"forbidden_bit_torrent": "disable_bt_filter",
+                    "submit_alive_ip_min_traffic": "disable_online_ip_threshold"}
+
+
+def expected_deferred(case, peer=None):
+    active = (case.name == "deferred_file_features"
+              or (case.name == "environment_bt" and (peer is None or peer.protocol == "ssr")))
+    return [{"field": field, "action": DEFERRED_ACTIONS[field]} for field in sorted(DEFERRED_ACTIONS)] if active else []
 
 
 def trusted(path, *, directory=False):
@@ -65,7 +74,7 @@ def fixture_environment(case, peer):
             fixture["MEMORY_PRESSURE_WRITE"] = "c29tZSAyMDAwMDAgMjAwMDAwMAA="
         return fixture
     if case.name == "environment_bt" and peer.protocol == "ssr":
-        return {"forbidden_bit_torrent": "true"}
+        return {"forbidden_bit_torrent": "true", "submit_alive_ip_min_traffic": "30"}
     if case.name == "environment_declaration_drift" and peer.protocol == "ssr":
         return {"node_id": "42"}
     if case.name == "environment_declaration_removed" and peer.protocol == "ssr":
@@ -144,7 +153,7 @@ def source_environment(h, case, label):
                       "file_did_not_conflict")
         else:
             h.require(fields["forbidden_bit_torrent"] == "false", "expected_inactive_file_setting")
-        for key in ("node_id", "webapi_key", "forbidden_bit_torrent"):
+        for key in ("node_id", "webapi_key", "forbidden_bit_torrent", "submit_alive_ip_min_traffic"):
             if key in fixture:
                 fields[key] = fixture[key]
         encoded = (json.dumps(fields, sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode()
@@ -176,8 +185,8 @@ def setup(h, case):
             old["vmess_auth_mode"] = "aead"
             if case.name == "prepare_only":
                 del old["ban_private_ip"]
-        if case.name == "incompatible_bt" and protocol == "vmess":
-            old["forbidden_bit_torrent"] = "true"
+        if case.name == "deferred_file_features":
+            old.update(forbidden_bit_torrent="true", submit_alive_ip_min_traffic="30")
         if case.name == "incompatible_ssr" and protocol == "ssr":
             del old["ssr_cid_limit"]
         if case.name == "environment_override" or (case.name == "environment_declaration_removed" and protocol == "ssr"):
@@ -191,7 +200,7 @@ def setup(h, case):
         for peer in case.peers:
             # No target configuration or mapping is supplied to the package.
             peer.config = peer.directory / "unused-template.conf"
-            peer.setup(fixture_environment(case, peer))
+            peer.setup(fixture_environment(case, peer), after_nss_lookup=case.name == "deferred_file_features")
             url = f"http://{h.HOST}:{peer.panel.server_port}"
             scope = hashlib.sha256((url + "\n42").encode()).hexdigest()
             peer.name = "node-42-" + scope[:16]
@@ -273,13 +282,26 @@ def transaction(h, case, result):
         for path in (tx / "plan.json", tx / "state.json", run / "state.json", run / "conversion.json"):
             h.require(case.base.KEY.encode() not in path.read_bytes(), "exposed_fixture_environment")
     h.require(report["schema_version"] == 1 and len(report["instances"]) == 2, "conversion_report")
+    h.require(result["deferred_features"] == expected_deferred(case), "public_deferred_features")
     for peer, converted in zip(case.peers, report["instances"]):
         h.require(converted["instance"] == peer.name and converted["source_unit"] == peer.old
                   and converted["redis_isolated_from_soga"] is False, "conversion_identity")
         changes = {row["field"]: row["action"] for row in converted["changes"]}
+        h.require(all(set(row) == {"field", "action"} for row in converted["changes"]),
+                  "conversion_contains_values")
+        deferred = expected_deferred(case, peer)
+        expected_actions = {row["field"]: row["action"] for row in deferred}
+        for field in DEFERRED_ACTIONS:
+            h.require(changes[field] == expected_actions.get(field, "remove_explicit_inactive_field"),
+                      "deferred_conversion_action")
         if case.name == "environment_override":
             imported = {key for key, action in changes.items() if action == "read_effective_environment_value"}
             h.require(imported == {"node_id", "webapi_key"}, "unexpected_environment_conversion")
+        if case.name == "environment_bt":
+            imported = {row["field"] for row in converted["changes"]
+                        if row["action"] == "read_effective_environment_value"}
+            h.require(imported == (set(DEFERRED_ACTIONS) if peer.protocol == "ssr" else set()),
+                      "unexpected_deferred_environment_conversion")
         for key in ("auto_update", "geo_update_enable"):
             h.require(changes[key] == "remove_explicit_inactive_field", "update_setting")
         if peer.protocol == "vmess":
@@ -302,6 +324,14 @@ def transaction(h, case, result):
                 h.require(key.strip() not in values, "duplicate_generated_key")
                 values[key.strip()] = value.strip()
         _, expected = h.settings(case.base, peer.protocol, peer.panel)
+        h.require(not set(DEFERRED_ACTIONS).intersection(values), "deferred_field_in_target")
+        nss = case.name == "deferred_file_features"
+        h.require(item["source"]["after_nss_lookup"] is nss, "nss_source_marker")
+        unit_lines = (tx / "inputs" / peer.name / "soo.service").read_text().splitlines()
+        h.require([line for line in unit_lines if line.startswith("After=")]
+                  == ["After=network-online.target" + (" nss-lookup.target" if nss else "")]
+                  and [line for line in unit_lines if line.startswith("Wants=")] == ["Wants=network-online.target"],
+                  "nss_target_ordering")
         if case.name == "environment_override":
             before = case.record["source_environment"]["before"][peer.name]
             source = item["source"]
@@ -364,6 +394,14 @@ def invoke(h, case, label, *params, package=None, core=None):
     entry.update(state=result["state"], reason=result.get("reason"))
     case.base.dump(save, case.record)
     h.require(result["schema_version"] == 1, "unexpected_cli_schema")
+    if not core:
+        deferred = result["deferred_features"]
+        h.require(isinstance(deferred, list)
+                  and all(isinstance(row, dict) and set(row) == {"field", "action"}
+                          and row["field"] in DEFERRED_ACTIONS
+                          and row["action"] == DEFERRED_ACTIONS[row["field"]] for row in deferred)
+                  and [row["field"] for row in deferred] == sorted({row["field"] for row in deferred}),
+                  "unsafe_or_duplicate_deferred_features")
     if not core and params[0] == "--package" and result["run_directory"] is not None:
         controller_evidence(h, case, result, "prepare_only" if "--prepare-only" in params else "apply")
     return result
@@ -463,6 +501,7 @@ def status(h, case, label, result, expected):
     expect(h, case, current, 0, expected, result["reason"])
     h.require(all(current[key] == result[key] for key in ("run_directory", "transaction", "plan_sha256", "controller")),
               "status_identity_mismatch")
+    h.require(current["deferred_features"] == result["deferred_features"], "status_deferred_features_changed")
     check_public_status(h, current, case.record["controllers"][result["controller"]]["properties"])
     check_commands(h, case, current)
 
@@ -507,14 +546,12 @@ def unchanged_on_repeat(h, case, expected, snapshot, *, migrated=False):
 
 def exercise(h, case, before):
     rejects = {"bad_package": "package_checksums_mismatch",
-               "environment_bt": "forbidden_bit_torrent_unsupported",
                "environment_declaration_drift": "source_environment_declaration_mismatch",
                "environment_declaration_removed": "source_environment_declaration_mismatch",
-               "incompatible_bt": "forbidden_bit_torrent_unsupported",
                "incompatible_ssr": "ssr_cid_limit_explicit_false_required"}
     package = bad_package(h, case) if case.name == "bad_package" else case.args.package
     case.inject = case.name == "cold_failure"
-    extra = ["--prepare-only"] if case.name == "prepare_only" else []
+    extra = ["--prepare-only"] if case.name in PREPARE_CASES else []
     result = invoke(h, case, "auto", "--package", package, *extra, package=package)
     if case.name in rejects:
         expect(h, case, result, 1, "failed", rejects[case.name])
@@ -543,7 +580,7 @@ def exercise(h, case, before):
         unchanged_on_repeat(h, case, "ledger_already_exists", case.record["snapshots"]["restored"])
         return
 
-    if case.name == "prepare_only":
+    if case.name in PREPARE_CASES:
         expect(h, case, result, 0, "prepared")
         status(h, case, "prepared_status", result, "prepared")
         h.require(state["state"] == "prepared" and all(not row["source_touched"] and not row["target_touched"]
@@ -686,14 +723,14 @@ def main():
     status = args.directory / "status.json"
     trial = trial_type(h)
     try:
-        for name in ("bad_package", "incompatible_bt", "incompatible_ssr", "cold_failure", "success", "prepare_only",
+        for name in ("bad_package", "deferred_file_features", "incompatible_ssr", "cold_failure", "success", "prepare_only",
                      "environment_override", "environment_bt", *DECLARATION_CASES):
             h.require(not h.STOP.is_set(), "interrupted")
             record = dict(name=name, valid=False, started_ns=time.monotonic_ns())
             result["cases"].append(record)
             base.dump(status, result)
             trial(argparse.Namespace(**vars(args)), base, aux, name, record).run()
-            if name in ("success", "prepare_only", "environment_override"):
+            if name in ("success", "prepare_only", "environment_override", "environment_bt"):
                 h.require(result["cases"][-2]["release_after"] == record["release_before"],
                           "release_changed_between_runs")
             base.dump(status, result)
