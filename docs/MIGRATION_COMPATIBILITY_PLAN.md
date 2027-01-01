@@ -1,6 +1,6 @@
 # soga 迁移兼容改造
 
-状态：环境兼容代码与十组回归已集成，固定提交交叉审查及 Linux 端到端验收通过；公开下载仍需发布后独立验证。完整身份和范围见 [环境迁移验收](SOO_ENVIRONMENT_MIGRATION_ACCEPTANCE.md)。
+状态：环境兼容代码与十组回归已集成，固定提交交叉审查及 Linux 端到端验收通过；`migration-20270101.2` 已公开发布，发布后匿名下载也已独立验证。完整身份和范围见 [环境迁移验收](SOO_ENVIRONMENT_MIGRATION_ACCEPTANCE.md)。
 
 ## 目标与已确认故障
 

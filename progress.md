@@ -447,3 +447,5 @@
 - 环境修复固定6b1e46a集成6b1edfe，测试897bdf0集成382183a，root与6.3固定提交审查通过；原始文件和有效层均阻止未支持Redis TCP限制。目标unit_bytes未变。Linux not-found单元NeedDaemonReload=no已验证。通过本机代理SSH继续十组隔离回归，未触碰原节点。
 
 - migration-20270101.2固定包b9f42c19已通过Linux实际解包与19文件核验；独立helper通过，十组首轮174.807626218秒全通过。原始344445B归档SHA4d364d64468d493d7e0a0b0cababc4722ec9118a231f43171daa008c21f9b435，774成员/658文件。root核32原始CLI(22成功/10预期拒绝)、46真实会话92回显、4事务8账本；11控制器28临时unit停止、原4/6未变。新增的同PID变化只属于Python helper，不夸大为prepare后soga变更；无新增性能或账户扣费结论。
+
+- migration-20270101.2公开发布，三个GitHub附件大小和SHA均与delivery-reviewed一致，源码目标b9f42c19。Linux匿名curl下载入口并实际--download-only成功，19声明文件与实测包一致，原4/6未变。root、6.3及独立测试作者从原始归档逐条复核，结论一致；仓库不上传原始私有证据。
