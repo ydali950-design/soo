@@ -141,3 +141,5 @@ sudo python3 "$SOO_PACKAGE/soo-migrate.py" rollback \
 ## 验证范围
 
 已在Debian 12 x86_64、systemd 252主机上，使用独立临时systemd实例与合成回环面板，通过五组实际迁移验收及13项解析/身份检查；24次Mihomo会话完成48次TCP回显。原有节点未切换。详细范围、失败修复过程和未覆盖项目见[验收记录](../docs/SOO_MIGRATION_ACCEPTANCE.md)。
+
+后续自动入口另通过六组完整Linux验收、28次TCP会话及八项解包检查，源码和包身份、业务数量与未覆盖范围见[自动迁移验收](../docs/SOO_AUTO_MIGRATION_ACCEPTANCE.md)。两轮测试分别统计，不能视为独立功能数相加。

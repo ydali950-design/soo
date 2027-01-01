@@ -19,15 +19,15 @@
 
 ## Next Step
 
-实现单命令自动迁移并发布GitHub公开Release。沿用已验证迁移核心，自动读取旧配置、生成确定性soo实例映射，整批兼容预检成功后切换；不悄悄取消未实现能力。不改Rust产品与线上实例。主任务负责下载入口、打包、Linux测试、文档及发布，6.3独立审计。
+单命令自动迁移已完成并发布公开Release migration-20270101.1。源码包固定a4857b2，原Thin产品不变；六组Linux迁移、八项解包和公开匿名下载验证通过，root/6.3/独立验收作者核验一致。配置不兼容时停服务前拒绝，不静默取消功能；原节点未切换。详见docs/SOO_AUTO_MIGRATION_ACCEPTANCE.md。
 
 ## 当前：一键迁移发布
 
 - [x] 读取既有CLI、配置语义、GitHub权限及四Skill。基准b227cd7；仓库私有且无Release。
 - [x] 用户明确要求公开；gh repo edit成功，随后读取visibility=PUBLIC。公开下载不需要GitHub登录。
-- [ ] 自动迁移入口：可信包校验、源配置转换、备份、受systemd托管执行、终态及回滚路径输出。
-- [ ] 独立测试：Linux真实VMess/SSR自动成功、故障回滚、配置拒绝、重复运行和下载包校验。
-- [ ] 6.3及主任务审计，发布固定版本Release并核对下载字节，交付一条命令。
+- [x] 自动迁移入口：b1e9bd5集成34a71f3，可信包校验、源配置转换、备份、受systemd托管执行、终态及冻结回滚命令；独立6.3固定审查通过。
+- [x] 独立测试：8f9192c集成a4857b2。Linux六组首次全部通过98.702秒；22CLI、28TCP/56回显、三交易六账本、18临时单元和7控制单元清理，原4/6未变。八项解包检查通过。
+- [x] 6.3、root及独立验收作者逐条核验原始证据；发布公开migration-20270101.1，Linux匿名下载安装入口和包，19个声明文件逐项SHA一致，原4/6未变。交付命令在Release正文，预发布标记保留。
 
 - {"task": "migration_auto", "path": "C:\\Users\\barne\\.codex\\worktrees\\parallel\\soo\\20270101-180742\\migration_auto", "branch": "codex/20270101-180742/migration_auto", "base": "b227cd7534c5431b16757268b3ccf37a65604cf2"}
 - {"task": "migration_auto_tests", "path": "C:\\Users\\barne\\.codex\\worktrees\\parallel\\soo\\20270101-180742\\migration_auto_tests", "branch": "codex/20270101-180742/migration_auto_tests", "base": "b227cd7534c5431b16757268b3ccf37a65604cf2"}
