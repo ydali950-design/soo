@@ -96,7 +96,7 @@ cat /root/soo-prepare-result.json
 
 首次安装会创建缺失的专用soo用户、组和状态目录；已有项只校验，不擅改权限。新建共享目录及账号会保留，不在回滚时删除。新二进制放在`/opt/soo/releases/<sha256>/soo`，避免覆盖其他正在运行的soo程序。
 
-脚本只支持已能明确核实的服务启动方式。未知参数、环境覆盖、非systemd soga进程、复杂服务钩子、配置漂移、重复节点和既有账本均会阻止操作。已有soo进程使用TOML配置时，此工具也会拒绝继续，避免无法核实其节点与账本冲突；这不影响产品本身支持TOML。`soo check`通过只代表本地配置可解析，不等于面板和真实代理已经验收。
+脚本只支持已能明确核实的服务启动方式。未知参数、未支持的环境来源、声明与活动进程业务环境不一致、未完成daemon-reload、非systemd soga进程、复杂服务钩子、配置漂移、重复节点和既有账本均会阻止操作。已有soo进程使用TOML配置时，此工具也会拒绝继续，避免无法核实其节点与账本冲突；这不影响产品本身支持TOML。`soo check`通过只代表本地配置可解析，不等于面板和真实代理已经验收。
 
 ## 执行切换
 
@@ -144,4 +144,4 @@ sudo python3 "$SOO_PACKAGE/soo-migrate.py" rollback \
 
 已在Debian 12 x86_64、systemd 252主机上，使用独立临时systemd实例与合成回环面板，通过五组实际迁移验收及13项解析/身份检查；24次Mihomo会话完成48次TCP回显。原有节点未切换。详细范围、失败修复过程和未覆盖项目见[验收记录](../docs/SOO_MIGRATION_ACCEPTANCE.md)。
 
-后续自动入口另通过六组完整Linux验收、28次TCP会话及八项解包检查，源码和包身份、业务数量与未覆盖范围见[自动迁移验收](../docs/SOO_AUTO_MIGRATION_ACCEPTANCE.md)。两轮测试分别统计，不能视为独立功能数相加。
+历史公开包`migration-20270101.1`的自动入口另通过六组完整Linux验收、28次TCP会话及八项解包检查，源码和包身份、业务数量与未覆盖范围见[自动迁移验收](../docs/SOO_AUTO_MIGRATION_ACCEPTANCE.md)。两轮测试分别统计，不能视为独立功能数相加。本文新增环境兼容能力不适用于旧包；新版身份和验收结果以对应Release及[环境迁移验收记录](../docs/SOO_ENVIRONMENT_MIGRATION_ACCEPTANCE.md)为准。
