@@ -28,8 +28,26 @@ python3 -B "$REPO/tests/deploy/migrate_auto_acceptance.py" \
 | `cold_failure` | VMess 新服务已就绪，SSR 旧服务已停且新进程开始获取节点信息时返回一次 HTTP 503。自动入口退出 1，状态为 `rolled_back`，按 SSR、VMess 顺序恢复。原节点重试返回 `ledger_already_exists`，原交易摘要和服务身份不变。 |
 | `success` | 无预制 mapping 完成整批迁移，两新实例启用。重复提交返回 `no_running_soga`，新实例身份不变。执行冻结核心的回滚命令并查询真实交易状态。 |
 | `prepare_only` | 省略 VMess 的 `ban_private_ip` 并核实保留原默认 false。仅预检产生 `prepared`，尚未切换，重复自动提交返回 `unfinished_run_requires_attention`。按已核验的冻结命令执行 apply、rollback，再分别核对状态。 |
+| `environment_override` | 两个旧配置文件都设为节点 43 和错误合成密钥，源单元通过多行 `Environment=` 提供节点 42 及正确合成密钥。满足下文的环境对照，完成整批切换和显式回滚。 |
+| `environment_bt` | 两个旧文件都显式关闭 BT 禁止，仅 SSR 环境设为开启。自动入口在停服前以 `forbidden_bit_torrent_unsupported` 拒绝，未创建核心交易。 |
+| `environment_declaration_drift` | SSR 已按节点 42 启动，仅将该测试单元的环境声明改为 43 并执行 daemon-reload。确认 `NeedDaemonReload=no`、声明为 43、原进程中仍为 42，要求 `source_environment_declaration_mismatch`，两个源均未被重启。 |
+| `environment_declaration_removed` | SSR 文件中为节点 43 和错误合成密钥，原进程使用环境中的节点 42 和正确值。仅删除节点环境声明，保留密钥与测试机器元数据，再执行 daemon-reload。确认新声明与原进程不一致，要求 `source_environment_declaration_mismatch`，拒绝前后均能正常回显。 |
 
-各组使用新实例、端口和目录。前三组在拒绝前后验证原业务，冷失败组在切换前和恢复后验证原业务，最后两组在切换前、切换后和恢复后分别验证两协议。每次探测用独立 Mihomo 通过同一 SOCKS TCP 会话校验 32 和 65,536 字节两次完整回显及序号。根据实际记录统计次数。SSR 同时验证 TCP、UDP 监听属于预期进程，业务验证仅覆盖 TCP。无公网、UDP 载荷、跨机 Redis、生产扣量或无缝保留原连接的结论。
+各组使用新实例、端口和目录。预检拒绝组在拒绝前后验证原业务，冷失败组在切换前和恢复后验证原业务，成功切换组在切换前、切换后和恢复后分别验证两协议。每次探测用独立 Mihomo 通过同一 SOCKS TCP 会话校验 32 和 65,536 字节两次完整回显及序号。根据实际记录统计次数。SSR 同时验证 TCP、UDP 监听属于预期进程，业务验证仅覆盖 TCP。无公网、UDP 载荷、跨机 Redis、生产扣量或无缝保留原连接的结论。
+
+## 环境对照
+
+环境组只在各自原单元中设置合成值，未修改主机全局环境。以测试机 systemd 252 为基准，VMess 仅设置 `MEMORY_PRESSURE_WATCH`，SSR 同时设置 `MEMORY_PRESSURE_WATCH` 和 `MEMORY_PRESSURE_WRITE`，两者都附加测试自定义元数据。若主机另外给 VMess 自动注入 WRITE，该组会因测试条件不同而拒绝。文件中的 `soo_allow_http_loopback=true` 必须保持，源环境中同名 false 不能改动目标专属设置。目标配置和单元均不得复制这些机器元数据。
+
+读取测试 PID 的真实环境并比对合成值，额外证据仅记录指定字段名和摘要。检查交易中的进程、声明和有效配置摘要，核对转换记录只从环境更新 `node_id` 和 `webapi_key`。回滚时独立检查恢复进程的环境值和有效配置摘要，完整环境中的进程标识允许改变。拒绝组同一进程的原始环境摘要应保持不变。合成密钥不得出现在计划、运行或交易状态及转换记录正文中。原始配置和备份仍按私有资料保护。
+
+另在 Linux 测试机以 root 单独运行以下边界检查，使用受信任的绝对路径。
+
+```sh
+python3 -I -B "$REPO/tests/deploy/test_migration_environment.py" --core "$PACKAGE/soo-migrate.py"
+```
+
+该命令直接调用迁移核心检查环境空值、含等号值、边缘空白、控制符、无效 UTF-8、重复键、格式错误、未知机器元数据和目标专属字段。在 `/run` 创建临时合成配置，用独立 Python 子进程同步执行两次 `execve`。核实 PID 和启动时刻不变，仅元数据变化时原始摘要改变而有效摘要不变，业务值变化时两者都改变，旧快照均不得继续使用。命令不启停系统服务，正常退出时清除临时目录。
 
 ## 证据与清理
 

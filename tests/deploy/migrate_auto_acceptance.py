@@ -17,6 +17,8 @@ import time
 
 AUTO = "soo-migrate-auto.py"
 RUNS = Path("/var/lib/soo-migrate-auto")
+METADATA = ("MEMORY_PRESSURE_WATCH", "MEMORY_PRESSURE_WRITE", "MIGRATION_TEST_MACHINE_METADATA")
+DECLARATION_CASES = ("environment_declaration_drift", "environment_declaration_removed")
 
 
 def trusted(path, *, directory=False):
@@ -54,6 +56,115 @@ def inputs(h, args):
     return hashes
 
 
+def fixture_environment(case, peer):
+    if case.name == "environment_override":
+        fixture = {"node_id": "42", "webapi_key": case.base.KEY,
+                   "soo_allow_http_loopback": "false",
+                   "MEMORY_PRESSURE_WATCH": "/dev/null", "MIGRATION_TEST_MACHINE_METADATA": case.nonce}
+        if peer.protocol == "ssr":
+            fixture["MEMORY_PRESSURE_WRITE"] = "c29tZSAyMDAwMDAgMjAwMDAwMAA="
+        return fixture
+    if case.name == "environment_bt" and peer.protocol == "ssr":
+        return {"forbidden_bit_torrent": "true"}
+    if case.name == "environment_declaration_drift" and peer.protocol == "ssr":
+        return {"node_id": "42"}
+    if case.name == "environment_declaration_removed" and peer.protocol == "ssr":
+        return {"node_id": "42", "webapi_key": case.base.KEY, "MIGRATION_TEST_MACHINE_METADATA": case.nonce}
+    return {}
+
+
+def change_declaration(h, case):
+    # Only this private SSR unit is edited, while its original process remains alive.
+    peer = case.peers[1]
+    peer.check_inputs()
+    current = h.state(peer.old)
+    path = h.UNITS / peer.old
+    old = b"Environment=node_id=42\n"
+    new = b"Environment=node_id=43\n" if case.name == "environment_declaration_drift" else b""
+    record = case.record["declaration_change"] = {
+        "unit": peer.old, "pid": current["MainPID"], "invocation": current["InvocationID"],
+        "unit_before_sha256": peer.owned,
+    }
+    with path.open("r+b") as handle:
+        st = os.fstat(handle.fileno())
+        data = handle.read()
+        h.require(os.path.samestat(st, path.lstat()) and st.st_nlink == 1
+                  and hashlib.sha256(data).hexdigest() == peer.owned
+                  and data.count(old) == 1, "unexpected_fixture_unit")
+        changed = data.replace(old, new)
+        handle.seek(0)
+        handle.write(changed)
+        handle.truncate()
+        handle.flush()
+        expected = hashlib.sha256(changed).hexdigest()
+        h.require(os.path.samestat(st, path.lstat()) and h.digest(path) == expected, "changed_fixture_unit")
+        peer.owned = peer.original["unit"] = expected
+        record["unit_after_sha256"] = expected
+    h.command("systemctl", "daemon-reload")
+    reloaded = h.state(peer.old)
+    h.require(all(reloaded[k] == current[k] for k in ("MainPID", "InvocationID"))
+              and peer.owns_port(reloaded["MainPID"]), "reload_restarted_source")
+
+
+def source_environment(h, case, label):
+    if case.name not in ("environment_override", "environment_bt", *DECLARATION_CASES):
+        return
+    evidence = case.record.setdefault("source_environment", {})
+    evidence[label] = {}
+    for peer in case.peers:
+        snapshot = case.record["snapshots"][label][peer.name]
+        pid = snapshot["MainPID"]
+        h.require(snapshot["Id"] == peer.old and h.state(peer.old)["MainPID"] == pid, "wrong_fixture_pid")
+        raw = Path("/proc", pid, "environ").read_bytes()
+        entries = raw.split(b"\0")
+        fixture = fixture_environment(case, peer)
+        for key, value in fixture.items():
+            prefix = key.encode() + b"="
+            h.require([item for item in entries if item.startswith(prefix)] == [prefix + value.encode()],
+                      "missing_fixture_environment")
+        if case.name == "environment_override" and peer.protocol == "vmess":
+            h.require(not any(item.startswith(b"MEMORY_PRESSURE_WRITE=") for item in entries),
+                      "expected_only_pressure_watch")
+        properties = h.command("systemctl", "show", peer.old, "--no-pager", "--all",
+                               "--property=Environment,NeedDaemonReload")
+        props = dict(line.split("=", 1) for line in properties.splitlines() if "=" in line)
+        h.require(props["NeedDaemonReload"] == "no", "source_needs_reload")
+        if case.name in DECLARATION_CASES and peer.protocol == "ssr":
+            declaration = dict(fixture)
+            if case.name == "environment_declaration_drift":
+                declaration["node_id"] = "43"
+            else:
+                del declaration["node_id"]
+            h.require(sorted(props["Environment"].split()) == sorted(f"{k}={v}" for k, v in declaration.items())
+                      and pid == case.record["declaration_change"]["pid"], "missing_declaration_drift")
+            case.record["declaration_change"][label] = {"NeedDaemonReload": "no", "mismatch_verified": True}
+        fields = dict(line.split("=", 1) for line in peer.source.read_text().splitlines())
+        if "webapi_key" in fixture:
+            h.require(fields["node_id"] == "43" and fields["webapi_key"] != case.base.KEY,
+                      "file_did_not_conflict")
+        else:
+            h.require(fields["forbidden_bit_torrent"] == "false", "expected_inactive_file_setting")
+        for key in ("node_id", "webapi_key", "forbidden_bit_torrent"):
+            if key in fixture:
+                fields[key] = fixture[key]
+        encoded = (json.dumps(fields, sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode()
+        # Keep only digests and the names of our selected synthetic assignments.
+        evidence[label][peer.name] = {
+            "pid": pid, "verified_names": sorted(fixture), "environment_sha256": hashlib.sha256(raw).hexdigest(),
+            "declaration_sha256": hashlib.sha256(props["Environment"].encode()).hexdigest(),
+            "effective_config_sha256": hashlib.sha256(encoded).hexdigest(),
+        }
+        current = h.state(peer.old)
+        h.require(current["MainPID"] == pid and current["InvocationID"] == snapshot["InvocationID"],
+                  "source_changed_during_environment_check")
+        if label != "before":
+            before, now = evidence["before"][peer.name], evidence[label][peer.name]
+            h.require(before["effective_config_sha256"] == now["effective_config_sha256"],
+                      "effective_settings_changed")
+            if label == "rejected":
+                h.require(now == before, "rejection_changed_environment")
+
+
 def setup(h, case):
     # Change only the synthetic source before the real service is first started.
     original = h.settings
@@ -69,6 +180,8 @@ def setup(h, case):
             old["forbidden_bit_torrent"] = "true"
         if case.name == "incompatible_ssr" and protocol == "ssr":
             del old["ssr_cid_limit"]
+        if case.name == "environment_override" or (case.name == "environment_declaration_removed" and protocol == "ssr"):
+            old.update(node_id="43", webapi_key="different-local-fixture")
         return old, template
 
     h.source_guard([])
@@ -78,7 +191,7 @@ def setup(h, case):
         for peer in case.peers:
             # No target configuration or mapping is supplied to the package.
             peer.config = peer.directory / "unused-template.conf"
-            peer.setup()
+            peer.setup(fixture_environment(case, peer))
             url = f"http://{h.HOST}:{peer.panel.server_port}"
             scope = hashlib.sha256((url + "\n42").encode()).hexdigest()
             peer.name = "node-42-" + scope[:16]
@@ -89,7 +202,11 @@ def setup(h, case):
     finally:
         h.settings = original
     h.require(case.peers[0].name != case.peers[1].name, "duplicate_scope")
-    return case.snapshot("before", echo=True)
+    if case.name in DECLARATION_CASES:
+        change_declaration(h, case)
+    before = case.snapshot("before", echo=True)
+    source_environment(h, case, "before")
+    return before
 
 
 def check_untouched(h, case, label, before):
@@ -152,11 +269,17 @@ def transaction(h, case, result):
     h.require(json.loads(mapping.read_bytes()) == {"schema_version": 1, "instances": rows}
               and h.digest(mapping) == plan["mapping"]["sha256"], "generated_mapping_mismatch")
     report = json.loads((run / "conversion.json").read_bytes())
+    if case.name == "environment_override":
+        for path in (tx / "plan.json", tx / "state.json", run / "state.json", run / "conversion.json"):
+            h.require(case.base.KEY.encode() not in path.read_bytes(), "exposed_fixture_environment")
     h.require(report["schema_version"] == 1 and len(report["instances"]) == 2, "conversion_report")
     for peer, converted in zip(case.peers, report["instances"]):
         h.require(converted["instance"] == peer.name and converted["source_unit"] == peer.old
                   and converted["redis_isolated_from_soga"] is False, "conversion_identity")
         changes = {row["field"]: row["action"] for row in converted["changes"]}
+        if case.name == "environment_override":
+            imported = {key for key, action in changes.items() if action == "read_effective_environment_value"}
+            h.require(imported == {"node_id", "webapi_key"}, "unexpected_environment_conversion")
         for key in ("auto_update", "geo_update_enable"):
             h.require(changes[key] == "remove_explicit_inactive_field", "update_setting")
         if peer.protocol == "vmess":
@@ -179,6 +302,17 @@ def transaction(h, case, result):
                 h.require(key.strip() not in values, "duplicate_generated_key")
                 values[key.strip()] = value.strip()
         _, expected = h.settings(case.base, peer.protocol, peer.panel)
+        if case.name == "environment_override":
+            before = case.record["source_environment"]["before"][peer.name]
+            source = item["source"]
+            h.require(source["process"]["pid"] == int(before["pid"])
+                      and source["environment_sha256"] == before["environment_sha256"]
+                      and source["properties"]["Environment"] == before["declaration_sha256"]
+                      and source["effective_config_sha256"] == before["effective_config_sha256"]
+                      and source["node"]["node_id"] == 42, "wrong_environment_snapshot")
+            unit_text = (tx / "inputs" / peer.name / "soo.service").read_text()
+            h.require(not set(values).intersection(METADATA) and all(key not in unit_text for key in METADATA)
+                      and case.base.KEY not in unit_text, "copied_source_environment")
         for key in ("type", "api", "server_type", "node_id", "webapi_url", "webapi_key", "listen",
                     "ban_private_ip", "soo_allow_http_loopback", "check_interval"):
             h.require(values.get(key) == expected[key], "generated_value_changed")
@@ -339,6 +473,7 @@ def final_checks(h, case, before, state):
     case.record["restore_order"] = order
     h.require(order == [p.name for p in reversed(case.peers)], "restore_order")
     restored = case.snapshot("restored", echo=True)
+    source_environment(h, case, "restored")
     for peer in case.peers:
         h.require(restored[peer.name]["InvocationID"] != before[peer.name]["InvocationID"]
                   and state["instances"][peer.name]["restored"], "restore_identity")
@@ -372,6 +507,9 @@ def unchanged_on_repeat(h, case, expected, snapshot, *, migrated=False):
 
 def exercise(h, case, before):
     rejects = {"bad_package": "package_checksums_mismatch",
+               "environment_bt": "forbidden_bit_torrent_unsupported",
+               "environment_declaration_drift": "source_environment_declaration_mismatch",
+               "environment_declaration_removed": "source_environment_declaration_mismatch",
                "incompatible_bt": "forbidden_bit_torrent_unsupported",
                "incompatible_ssr": "ssr_cid_limit_explicit_false_required"}
     package = bad_package(h, case) if case.name == "bad_package" else case.args.package
@@ -386,6 +524,7 @@ def exercise(h, case, before):
         else:
             status(h, case, "rejection_status", result, "failed")
         check_untouched(h, case, "rejected", before)
+        source_environment(h, case, "rejected")
         return
 
     state = transaction(h, case, result)
@@ -547,13 +686,14 @@ def main():
     status = args.directory / "status.json"
     trial = trial_type(h)
     try:
-        for name in ("bad_package", "incompatible_bt", "incompatible_ssr", "cold_failure", "success", "prepare_only"):
+        for name in ("bad_package", "incompatible_bt", "incompatible_ssr", "cold_failure", "success", "prepare_only",
+                     "environment_override", "environment_bt", *DECLARATION_CASES):
             h.require(not h.STOP.is_set(), "interrupted")
             record = dict(name=name, valid=False, started_ns=time.monotonic_ns())
             result["cases"].append(record)
             base.dump(status, result)
             trial(argparse.Namespace(**vars(args)), base, aux, name, record).run()
-            if name in ("success", "prepare_only"):
+            if name in ("success", "prepare_only", "environment_override"):
                 h.require(result["cases"][-2]["release_after"] == record["release_before"],
                           "release_changed_between_runs")
             base.dump(status, result)

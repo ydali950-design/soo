@@ -199,7 +199,7 @@ class Peer:
         self.files = {}
         self.ledger = None
 
-    def setup(self):
+    def setup(self, environment=None):
         for p in (UNITS / self.old, UNITS / self.new, self.installed.parent):
             require(not os.path.lexists(p), "fixture_name_collision")
 
@@ -235,8 +235,15 @@ class Peer:
             path.touch(exist_ok=False)
             argv.extend(["-" + flag, str(path)])
             self.files["aux-" + flag] = path
+        # These are fixture-owned simple assignments, never an arbitrary unit fragment.
+        assignments = []
+        for key, value in (environment or {}).items():
+            require(re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", key)
+                    and re.fullmatch(r"[a-zA-Z0-9_./+=-]*", value), "invalid_fixture_environment")
+            assignments.append(f"Environment={key}={value}\n")
         content = ("[Unit]\nDescription=Isolated soo migration test source\n"
                    "[Service]\nType=simple\nUser=root\nGroup=root\nKillMode=control-group\n"
+                   f"{''.join(assignments)}"
                    f"WorkingDirectory={self.directory}\nExecStart={' '.join(argv)}\n"
                    "Restart=no\nTimeoutStopSec=120\nUMask=0077\n[Install]\nWantedBy=multi-user.target\n")
         with unit.open("x") as out:
