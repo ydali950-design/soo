@@ -1,6 +1,6 @@
 # soga 迁移兼容改造
 
-状态：环境兼容代码与十组回归已集成，固定提交交叉审查及 Linux 端到端验收通过；`migration-20270101.2` 已公开发布，发布后匿名下载也已独立验证。完整身份和范围见 [环境迁移验收](SOO_ENVIRONMENT_MIGRATION_ACCEPTANCE.md)。
+状态：正在完成普通soga安装默认值、辅助文件、NSS排序及诊断适配。用户已允许BT禁止和在线IP上报门槛延期，必须公开披露；其余运行方式差异另列`runtime_changes`。新包尚未发布。以下保留`migration-20270101.2`环境兼容的历史实施和验收范围，详见[环境迁移验收](SOO_ENVIRONMENT_MIGRATION_ACCEPTANCE.md)。
 
 ## 目标与已确认故障
 

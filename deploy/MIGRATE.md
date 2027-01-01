@@ -2,7 +2,7 @@
 
 `soo-migrate.py`用于Linux systemd主机。新的程序文件、配置目录和服务统一使用soo；原soga程序和配置保留用于回滚。一次处理本机全部被识别的运行中soga实例，先全量检查，再逐实例切换，失败逆序恢复本批已触碰的实例。
 
-这不是把soga名称全局替换成soo。两者存在尚未等价的功能，原soga配置必须先整理为[soo配置](../docs/FLAT_CONFIG.md)。脚本不删除不支持的字段，不调整节点身份，不清空账本，也不自动重发计费。切换会中断该实例已有连接。
+自动入口按已核验的规则生成[soo配置](../docs/FLAT_CONFIG.md)，原配置不改写。转换报告分别记录用户已允许延期的功能和目标运行方式差异；其他未知或未支持的设置拒绝转换。节点身份、账本及非幂等计费语义保留。切换会中断该实例已有连接。
 
 ## 单命令自动迁移入口
 
@@ -12,17 +12,18 @@
 
 自动转换只处理已核验的配置语义，以下是主要边界；完整规则见[自动入口合同](soo-migrate-auto.schema.md)：
 
-- 原服务必须明确传入`-c`及`-b`、`-w`、`-r`、`-d`，四份附加文件为空，且满足下文的直接systemd服务要求；隐式附加文件和复杂启动脚本仍拒绝。普通机器环境变量不再按固定名单拒绝，内存压力监测等元数据不复制到soo。
+- 原服务必须直接传入`-c`，满足下文的systemd服务要求。四个辅助参数`-b`、`-w`、`-r`、`-d`可以显式传入，也支持标准默认文件`/etc/soga/blockList`、`/etc/soga/whiteList`、`/etc/soga/routes.toml`、`/etc/soga/dns.yml`。仅接受空文件或整行`#`注释；默认文件缺失会冻结缺失状态，随后出现文件即拒绝切换。省略参数时，停旧前必须在独立、非root、无网络的临时根目录中运行冻结源二进制的`-h`，验证实际默认路径一致。隔离设施不足、帮助不兼容或路径不一致时拒绝，不用二进制哈希白名单猜默认值。普通机器环境变量不按固定名单拒绝，运行元数据不复制到soo。
 - 源服务的`Environment=`可提供已识别业务配置，按原进程实际值读取；节点和密钥的环境覆盖已在固定soga上分别实测。有效声明与进程业务环境必须一致，声明已更改或删除但进程仍用旧值时拒绝。非空声明使用支持JSON输出的`busctl`读取systemd实际数组，不猜显示文本转义。`EnvironmentFile`、`PassEnvironment`、`UnsetEnvironment`、drop-in及未核验的全局业务环境来源仍不自动迁移。
 - 环境值为空不回退到文件；无法无损写入目标配置的边缘空白或控制字符明确拒绝。源环境不能激活soo专属扩展。不能只凭尚未独立验证的环境覆盖关闭原文件启用或缺省启用的不支持功能，然后声称已经兼容。
-- 原配置必须明确`random_interval_range=0`、`domain_sniff=`，以及`log_file_dir=`或`log_file_dir=false`。缺省值会启用原软件功能，不能当成关闭。不要为了通过预检而直接删除或关闭仍需要的功能。
-- VMess要求原配置明确`vmess_auth_mode=aead`，面板下发裸TCP和`alterId=0`；SSR要求明确`ssr_cid_limit=false`，且符合当前支持的加密/协议/混淆组合。Trojan按核心支持的TLS证书组合检查，本轮自动迁移黑箱验收不覆盖Trojan。其余未支持协议或传输不自动转换。
-- 已关闭的`forbidden_bit_torrent=false`、`submit_alive_ip_min_traffic=0`等已核验无效项可剔除，并写入`conversion.json`；启用值、未知字段或未支持行为停止迁移。原配置不含`ban_private_ip`时补`false`以保留soga缺省行为；实际监听地址由源进程确定。
+- `random_interval_range`缺省或`0/10`转为soo固定同步周期；日志缺省、空、`false`或`/etc/soga/`转入systemd journal。原同步/上报周期数值保留，原日志目录、轮转和外部采集不自动搬迁。自定义日志目录及其他随机区间仍拒绝。
+- DNS仅接受系统解析、IPv4优先及原默认缓存设置，转为soo系统解析器的缓存策略，不保留soga应用内10分钟缓存；解析刷新和查询量可能不同。自定义DNS、非默认策略及有效辅助规则仍拒绝。域名嗅探仅在没有活动辅助规则且未启用重定向/包审计的组合下省略，并记录差异；不能据此宣称已实现域名嗅探。
+- VMess接受原`vmess_auth_mode=aead/auto`或缺省，目标只支持AEAD，面板必须下发裸TCP和`alterId=0`；旧式MD5客户端不兼容，显式`md5`拒绝。SSR仍要求明确`ssr_cid_limit=false`及受支持的加密/协议/混淆组合。Trojan按核心支持的TLS证书组合检查，本轮自动迁移黑箱验收不覆盖Trojan。
+- 用户已允许本轮暂不提供BT禁止和在线IP上报门槛。合法`forbidden_bit_torrent=true`及非零`submit_alive_ip_min_traffic`从生成配置中移除，公开结果的`deferred_features`明确列出；在线IP不再按原门槛过滤，但流量计费不因此豁免。无效值仍拒绝，原文件中的启用状态不能被环境覆盖隐藏。其他未知或未支持行为仍拒绝。原配置不含`ban_private_ip`时补`false`，监听地址保留源进程实际范围。
 - 继续沿用原面板、密钥、节点和受支持的限制。Redis启用且缺少`soo_redis_namespace`时，按面板地址确定命名空间；同一站点必须使用一致地址。soo与soga的Redis数据不兼容，其他主机仍运行soga时不能声称跨两种软件共享限额；脚本无法核验其他主机或不同域名是否为同一面板。
 
 原始文件不改写。生成配置和完整冻结包存放于`/var/lib/soo-migrate-auto/<run-id>/`，权限仅root可读。控制器由systemd托管，SSH断开不会终止它；终端观察器等待实际终态。默认执行只有`state=applied`且控制单元成功退出才返回成功；仅预检的成功状态为`prepared`，状态查询退出0只代表查询完成。失败时返回具体固定错误原因；发生切换后的失败由原迁移核心逆序回滚，无法确认恢复的状态阻止后续新批次。
 
-结果包含实际`run_directory`、`controller`、`transaction`、`plan_sha256`以及适用状态的`apply_command`或`rollback_command`。回滚必须执行结果内的冻结脚本，不能换新版。如果SSH在结果输出前断开，在`/var/lib/soo-migrate-auto/`读取对应目录的`request.json`、`state.json`，确认控制器和模式后，使用该目录冻结包的入口查询：
+结果包含实际`run_directory`、`controller`、`transaction`、`plan_sha256`以及适用状态的`apply_command`或`rollback_command`。`deferred_features`记录两项功能延期，`runtime_changes`记录固定周期、journal日志、系统DNS缓存、AEAD客户端要求及无效嗅探省略；仅输出字段与固定动作，不输出配置值。失败的`diagnostic`定位阶段、源服务、文件角色及检查项，可确定的配置冲突会集中列出。回滚必须执行结果内的冻结脚本，不能换新版。如果SSH在结果输出前断开，在`/var/lib/soo-migrate-auto/`读取对应目录的`request.json`、`state.json`，确认控制器和模式后，使用该目录冻结包的入口查询：
 
 ```sh
 python3 -I -B /var/lib/soo-migrate-auto/<run-id>/package/soo-migrate-auto.py \

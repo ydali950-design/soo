@@ -1,5 +1,7 @@
 # 核验事实
 
+- 客户soga同构建SHA256 54979ea748c71d8d7d80223a2bd921bfd8bb0031f77d1172c65686ec70fa2fea，在Linux测试机隔离网络运行-version输出2.14.0；-h确认默认辅助文件为/etc/soga/blockList、/etc/soga/whiteList、/etc/soga/routes.toml、/etc/soga/dns.yml。客户四文件root0644普通单链接且仅#注释/空行；routes.toml解析为空对象。此证据不外推所有soga版本的默认行为。
+
 - 用户要求使用代理后，读取本机实际系统代理并用HTTP CONNECT建立SSH，保持原主机密钥验证。固定soga 4fd75e0d1d6771952adbc4ae6328de7362540a5f776648f323b6321c7b8e4945的16项合成面板探测证实：node_id/webapi_key精确同名环境变量覆盖文件，文件缺失仍读取环境；两项压力元数据不影响该业务请求。原4服务/6文件不变；此结果只证明这两项的配置行为，不外推全部版本。
 - 公开旧文档中-h为帮助的用法不适用于当前固定soga，实际返回flag needs an argument；该探测退出2，未启动实例。后续不继续猜命令，采用已知配置与隔离面板的实测；只读二进制元数据检查未找到完整环境映射，不把没有匹配当成忽略环境的证据。
 
@@ -158,3 +160,9 @@
 - 本轮22项真实soga探测确认node_id与webapi_key环境值优先；空值不回退，webapi_key边缘空白实际影响认证。源Environment按systemd强类型D-Bus核验，业务声明与proc双向一致，未知机器元数据不复制。NeedDaemonReload字段在活动和not-found单元均已实际读取。
 
 - 环境兼容真实迁移中，文件节点43/错误合成密钥由源Environment的42/正确值覆盖，两协议新soo回显与恢复旧soga均成功。声明修改或仅删除节点声明再daemon-reload，活动进程不变时均在停旧前拒绝。WATCH单项及WATCH+WRITE、自定义元数据不再被机器名单拒绝；未覆盖254+自动注入现场。
+
+- 新现场.2错误file_untrusted只有固定reason，state失败覆盖上阶段，无路径或子检查。两处触发已核：core四项，auto还含大小；gid非0和仅组可读不单独触发。transaction/plan均null，未进入apply。准备固定核心SHA校验后的只读discover_sources诊断，仅输出失败时原fstat字段及路径；不能将当前扫描等同历史错误，也不能用测试机替代未知客户机器。
+
+- 现场证据补全：两份root单链接普通unit为0777、无xattr；core读取FragmentPath时由mode&0022触发file_untrusted，非执行用户权限不足。共享ELF0755、源配置0644、父目录0755正常。最小修正仅移除0022并私有备份，真实末次核验源文件均通过信任检查；不放宽迁移文件保护。
+- 权限之外：实际After=network.target nss-lookup.target，Wants=network.target；core不接收前者中的解析顺序目标。两实例都仅-c，没有显式-b/-w/-r/-d；auto首先拒绝隐式辅助文件来源。独立运行原strip_legacy_fields均实报forbidden_bit_torrent_unsupported，原设置true不能直接删除。random_interval_range/log_file_dir/domain_sniff/vmess_auth_mode未显式声明，旧字段及默认值仍需适配，不声称只剩一个依赖问题。
+- 客户运行构建与既有Linux合成测试的soga摘要不同，不能将此前环境/默认语义测试直接推广。权限修正后无核心交易或迁移，旧失败收据仍是file_untrusted属历史结果；当前扫描阻断已变为source_dependencies_unsupported。原始机址、凭据、配置、运行证据和备份路径仅留私有目录。
