@@ -19,7 +19,7 @@
 
 ## Next Step
 
-已按用户授权通过本机代理恢复SSH；Linux固定soga已验证node_id/webapi_key环境优先于文件、文件缺失时仍可由环境给值。继续集成environment_compat和environment_tests两项、独立审查、Linux真实迁移及回滚验收，再发布新的固定版本。
+已通过本机代理恢复SSH，环境修复完成集成，22项配置探测、独立helper及十组Linux真实迁移/回滚验收通过。发布固定migration-20270101.2，完成匿名下载核验后交付新一键命令；原节点保持。
 
 ## 当前：现场环境变量兼容拒绝
 
@@ -28,6 +28,7 @@
 - [x] 获取现场变量名；官方systemd文档确认两项属于内存压力监测元数据。
 - [x] 复核实际应用配置与启动语义；按用户最新要求取消脆弱的机器变量白名单，不以只追加两个名字交付。22 项固定 soga 配置探测、systemd 强类型接口与 not-found 单元属性已核验。
 - [ ] 实现兼容修复和独立回归；Linux隔离验证、交叉审计、新版本发布。
+- [x] 核心6b1e46a与测试897bdf0固定审查，集成6b1edfe/382183a。实际包源b9f42c1，旧产品9c959逐字节保持；Linux十组首次174.807626218秒通过，32CLI、46会话/92回显、4事务/8账本、11控制器/28临时业务单元，原4/6未变，无残留。原始归档4d364d64保留私有。
 - [x] 6.3与迁移作者完成只读交叉审查，形成docs/MIGRATION_COMPATIBILITY_PLAN.md，区分机器差异与实际功能缺口。
 - [x] 通过本机实际系统代理HTTP CONNECT恢复SSH，沿用known_hosts严格校验；测试机原4服务/6文件身份一致。两协议各8项环境配置探测完成；另6项空值/空白探测完成。未修改原节点。
 - environment_compat：base4f0cb27727b2f0d9e41f5256844cf73db0a1e5de；branch codex/20270101-230711/environment_compat；worktree C:/Users/barne/.codex/worktrees/parallel/soo/20270101-230711/environment_compat；仅deploy/soo-migrate.py、soo-migrate-auto.py及两schema。作者本机AST/diff，root Linux验收。
