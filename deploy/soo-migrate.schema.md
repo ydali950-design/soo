@@ -33,9 +33,26 @@ sudo python3 deploy/soo-migrate.py rollback --transaction /var/lib/soo-migrate/T
 
 `instance` 为 1–48 字符的小写 ASCII 字母/数字，以单个连字符分段。绝对文件路径仅接受 ASCII 字母、数字和 `_ . / @ : + -`，拒绝软链接、非规范路径、非 root 所有或组/其他用户可写的祖先目录。输入文件必须为 root 所有、非组/其他用户可写、单硬链接的普通文件。共享状态目录是唯一例外：精确 `/var/lib/soo` 必须为 `soo:soo 0700`，账本必须是其直接子文件。
 
-映射必须完整覆盖本次发现的所有运行中 soga。`inspect` 同时扫描 systemd running services 和 `/proc/*/exe`，basename 必须精确为 `soga`；任何未归属支持的 systemd 服务的 soga 都会阻塞。源配置须显式通过 `-c` 指定，支持 `-b/-w/-r/-d` 单值附加文件，但附加文件必须为空；未知参数、子进程、自定义环境文件、`PassEnvironment/UnsetEnvironment`、drop-in、复杂启动钩子、别名和非 enabled/disabled 状态均明确拒绝。源服务支持直接 ExecStart 和 `%i/%n`，不解释 shell。非空附加文件须先人工迁移其语义，本工具不忽略它们。
+映射必须完整覆盖本次发现的所有运行中 soga。`inspect` 同时扫描 systemd running services 和 `/proc/*/exe`，basename 必须精确为 `soga`。任何未归属支持的 systemd 服务的 soga 都会阻塞。源配置须显式通过 `-c` 指定。未知参数、子进程、自定义环境文件、`PassEnvironment/UnsetEnvironment`、drop-in、复杂启动钩子、别名和非 enabled/disabled 状态均明确拒绝。源服务支持直接 ExecStart 和 `%i/%n`，不解释 shell。
 
-源进程环境不使用机器变量名白名单。`effective_source_config(config_data, environment)` 将文件与实际 `/proc/<pid>/environ` 合成有效配置，识别范围是原文件的精确键、已核配置文档的 152 个明确接口名、21 个具体 DNS 接口名以及既有 `vless/tunnel_proxy_protocol` 接口；不推断大小写、前缀、`DNS_xxx` 占位或带 `~` 的弃用标记。环境存在即覆盖，空值也不回退；已实测 soga 两协议的 `node_id/webapi_key` 覆盖、缺失文件值、空值及 `webapi_key` 首尾空白行为。其他字段的识别用于防止功能被遗漏，不表示每项迁移语义已通过运行验收。未知环境项不解码其值、不复制给 soo；这不是未知运行库开关或外部代理策略的等价保证。精确列举的 17 个 soo 目标扩展环境项也不覆盖文件、不激活目标行为；原文件明确提供的迁移设置保留。
+`-b/-w/-r/-d` 分别支持单个显式绝对路径，显式文件必须存在。省略时按下表记录默认路径和存在状态。现存文件必须通过与源配置相同的文件信任检查，且内容仅限 UTF-8 空文件、空白行或以 `#` 开头的注释行。允许 LF、CRLF 及行首空格或制表符，拒绝有效规则、控制字符（制表符除外）、Unicode 分行符和无效编码。
+
+| 参数 | 默认路径 |
+| --- | --- |
+| `-b` | `/etc/soga/blockList` |
+| `-w` | `/etc/soga/whiteList` |
+| `-r` | `/etc/soga/routes.toml` |
+| `-d` | `/etc/soga/dns.yml` |
+
+`source.auxiliary_files` 冻结四项。显式项记录 `{flag,file}`，默认项另含 `default_path`。默认文件缺失时 `file=null`，不创建占位文件。切换和恢复前复核现存文件指纹以及缺失状态，缺失文件后来出现也会拦截操作。无法证明四项路径和冻结状态的历史事务必须使用创建它的原版脚本。
+
+`inspect` 仅建立静态快照。存在省略项时，`prepare` 在停旧前核对备份与源二进制的 SHA256，按每个不同摘要隔离运行一次 `/soga -h`。每个省略项必须有唯一的 Go 风格 `  -b string` 同型声明，紧邻下一行必须给出与冻结路径完全一致的默认值。格式、路径不符或重复声明以 `source_default_path_unconfirmed` 拒绝。不会按机器摘要放行。四项都显式提供时跳过探测。含省略项的实例在 plan 记录 `source_help_sha256`，取 stdout 和 stderr 顺序合并的字节摘要，非空 stdout 无末尾 LF 时先补 LF。只复用本次 prepare 的结果，apply 与 rollback 不再次执行帮助命令。
+
+探测使用 `systemd-run --wait` 临时服务，`RootDirectory` 为 `/opt/soo-help-probe-<32位小写hex>`，只提供源程序副本、root 私有的两个输出文件和只读时区库。采用动态用户、私有网络、私有设备、私有临时目录、只读系统、禁用提权与网络系统调用、清空能力集并隔离 `/proc /sys /run`。运行上限 12 秒，停止上限 2 秒，内存 128 MiB，最多 32 个任务，stdout 和 stderr 每份最多 65536 字节。无法在该环境启动的构建（包括需要缺失动态库的程序）拒绝迁移，`sandbox_execution_failed` 后不会切换为宿主机直接执行。
+
+`check_source_defaults` 阶段结束时，先停止临时服务、清除失败状态并验证 `inactive/dead`、`MainPID=0` 及空 `ControlGroup`。只删除已确认的副本、私有输出文件和已知空挂载目录。停止未确认时报告 `sandbox_stop_unconfirmed` 并保留现场，发现意外路径或链接时报告 `sandbox_cleanup_unsafe`。探测失败时不能进入 apply。
+
+源进程环境不使用机器变量名白名单。`effective_source_config(config_data, environment)` 将文件与实际 `/proc/<pid>/environ` 合成有效配置，识别范围是原文件的精确键、已核配置文档的 152 个明确接口名、21 个具体 DNS 接口名以及 `vless/vless_flow/tunnel_enable/tunnel_proxy_protocol`。不推断大小写、前缀、`DNS_xxx` 占位或带 `~` 的弃用标记。环境存在即覆盖，空值也不回退。已实测 soga 两协议的 `node_id/webapi_key` 覆盖、缺失文件值、空值及 `webapi_key` 首尾空白行为。其他字段的识别用于防止功能被遗漏，不表示每项迁移语义已通过运行验收。未知环境项不解码其值、不复制给 soo，无法保证未知运行库开关或外部代理策略等价。精确列举的 17 个 soo 目标扩展环境项也不覆盖文件、不激活目标行为，原文件明确提供的迁移设置保留。
 
 已识别业务环境值必须是 UTF-8，且可原样序列化为单行 flat 配置；拒绝控制字符、Unicode 分行和首尾空白，保留内部 `=`，绝不 trim 凭据。解析固定错误为 `source_environment_format_unsupported/source_environment_duplicate_key/source_environment_encoding_invalid/source_environment_value_unrepresentable`。源 unit 支持多次 `Environment=` 声明和空重置，实际取值由 systemd 完成；脚本不解析声明的引号、转义或执行其中内容。要求 `NeedDaemonReload=no`；非空声明时，使用 `busctl --json=short` 的 Manager `GetUnit` 返回对象路径，再读取 Service `Environment` 的强类型字符串数组。已识别业务项必须与实际进程双向一致，删除或修改声明但未重启也会在停旧前以 `source_environment_declaration_mismatch` 拒绝。无业务声明却存在业务环境也拒绝；manager 全局业务环境来源尚未适配。未知机器元数据不参与该一致性比较；无显式 Environment 时不要求 busctl。
 
@@ -60,7 +77,7 @@ sudo python3 deploy/soo-migrate.py rollback --transaction /var/lib/soo-migrate/T
 | apply | applied | `transaction`, `plan_sha256`, `retained_resources`, `acceptance:"listener_and_panel_sync_only"` |
 | rollback | rolled_back | 同 apply；acceptance 不是客户端/Redis 验收声明 |
 
-事务为 `/var/lib/soo-migrate/<32位小写hex>/`、root `0700`。含 `inputs/soo`、`inputs/<instance>/{soo.conf,soo.service,可选soo.env}`，`backups/<instance>/{unit,soga,soga.conf,按原参数提供的aux-b/aux-w/aux-r/aux-d}`，以及 `plan.json`、`state.json`。备份和输入为 root 私有文件；含原配置秘密，**不得公开分发事务目录**。
+事务为 `/var/lib/soo-migrate/<32位小写hex>/`、root `0700`。含 `inputs/soo`、`inputs/<instance>/{soo.conf,soo.service,可选soo.env}`，`backups/<instance>/{unit,soga,soga.conf,现存附加文件的aux-b/aux-w/aux-r/aux-d}`，以及 `plan.json`、`state.json`。备份和输入为 root 私有文件，含原配置秘密，**不得公开分发事务目录**。
 
 `plan.json` 固定字段：`schema_version, transaction_id, prepared_unix, account, binary, mapping, existing_release, release_directory, target_binary, instances`。`account={uid,gid}`；文件指纹为 `path,sha256,bytes,mode,uid,gid,device,inode`，mode 是整数。`existing_release` 为 null 或 `{directory_device,directory_inode,binary}`。各实例含 `instance,source,node,input_config,input_environment,external_files,ledger,ledger_guards,target_directory,target_config,target_environment,target_unit,target_unit_path,readiness_seconds,unit_sha256`。
 

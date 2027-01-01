@@ -38,6 +38,9 @@ USERADD = 'useradd'
 MAX_TEXT = 256 * 1024
 MAX_BINARY = 256 * 1024 * 1024
 STOP_SECONDS = 180
+# Linux soga 2.14.0 -h. Do not infer these paths from -c or WorkingDirectory.
+DEFAULT_AUXILIARY = {'-b': '/etc/soga/blockList', '-w': '/etc/soga/whiteList',
+                     '-r': '/etc/soga/routes.toml', '-d': '/etc/soga/dns.yml'}
 SAFE_PATH = re.compile(r'/[A-Za-z0-9_./@:+-]+\Z')
 UNIT_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.@-]{0,180}\.service\Z')
 INSTANCE = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*\Z')
@@ -86,7 +89,7 @@ DNS_CF_Account_ID DNS_CF_Email DNS_CF_Key DNS_CF_Token DNS_CF_Zone_ID
 DNS_DP_Id DNS_DP_Key DNS_GD_Key DNS_GD_Secret DNS_NAMECHEAP_API_KEY
 DNS_NAMECHEAP_API_USER DNS_NAMECHEAP_SOURCEIP DNS_Namesilo_Key
 DNS_TENCENTCLOUD_SECRET_ID DNS_TENCENTCLOUD_SECRET_KEY DNS_Tencent_SecretId
-DNS_Tencent_SecretKey'''.split()) | frozenset(('vless', 'tunnel_proxy_protocol'))
+DNS_Tencent_SecretKey'''.split()) | frozenset(('vless', 'vless_flow', 'tunnel_enable', 'tunnel_proxy_protocol'))
 # These exact soo extensions are accepted only from the reviewed file. Source
 # environment must not activate target-only features or redirect target storage.
 SOO_TARGET_CONFIG_KEYS = frozenset('''soo_webapi_key_env soo_listen_port
@@ -329,6 +332,78 @@ def source_arguments(argv):
         flags[argv[i]] = str(absolute(argv[i + 1]))
     require('-c' in flags, 'source_config_not_explicit')
     return flags
+
+
+def auxiliary_missing(path):
+    p = no_symlinks(path, missing=True)
+    try:
+        p.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def inactive_auxiliary(data):
+    try:
+        text = data.decode('utf-8').replace('\r\n', '\n')
+    except UnicodeError:
+        return False
+    for line in text.split('\n'):
+        body = line.lstrip(' \t')
+        if body and not body.startswith('#'):
+            return False
+        if any((ord(c) < 32 and c != '\t') or 127 <= ord(c) <= 159
+               or c in ('\u2028', '\u2029') for c in body):
+            return False
+    return True
+
+
+def source_auxiliary_files(flags):
+    entries = []
+    for flag, default in DEFAULT_AUXILIARY.items():
+        with failure_context(file_role='source_auxiliary_' + flag[1:]):
+            entry = {'flag': flag, 'file': None}
+            if flag not in flags:
+                entry['default_path'] = default
+            if flag in flags or not auxiliary_missing(default):
+                record, data = file_record(flags.get(flag, default))
+                require(inactive_auxiliary(data), 'source_auxiliary_file_nonempty')
+                entry['file'] = record
+            entries.append(entry)
+    return entries
+
+
+def verify_source_auxiliary(entries):
+    for item in entries:
+        flag = item['flag']
+        require(flag in DEFAULT_AUXILIARY, 'transaction_auxiliary_schema_unsupported')
+        with failure_context(file_role='source_auxiliary_' + flag[1:]):
+            if item['file'] is None:
+                require(item.get('default_path') == DEFAULT_AUXILIARY[flag],
+                        'transaction_auxiliary_schema_unsupported')
+                require(auxiliary_missing(item['default_path']), 'source_auxiliary_file_appeared')
+            else:
+                same_file(item['file'])
+
+
+def verify_help_defaults(data, entries):
+    # Match one complete Go flag declaration and its immediately adjacent
+    # description. An example elsewhere in the help is not a declaration.
+    lines = data.split(b'\n')
+    for entry in entries:
+        if 'default_path' not in entry:
+            continue
+        flag = entry['flag'].encode('ascii')
+        with failure_context(file_role='source_auxiliary_' + entry['flag'][1:]):
+            matches = [i for i, line in enumerate(lines) if line.split(None, 1)[:1] == [flag]]
+            require(len(matches) == 1, 'source_default_path_unconfirmed')
+            i = matches[0]
+            require(lines[i] == b'  ' + flag + b' string' and i + 1 < len(lines),
+                    'source_default_path_unconfirmed')
+            description = lines[i + 1]
+            match = re.fullmatch(rb'[ \t]+[^\s\x00][^\r\n\x00]* \(default "([^"\r\n\x00]+)"\)', description)
+            require(match and description.count(b'(default "') == 1
+                    and match[1] == entry['default_path'].encode('ascii'), 'source_default_path_unconfirmed')
 
 
 def flat_config(data):
@@ -669,14 +744,7 @@ def inspect_source(unit, process):
         fields = effective_source_config(config_data, env)
         verify_source_environment_declaration(unit, properties, config_data, env)
         node = node_identity(fields)
-    extras = []
-    for flag, path in flags.items():
-        if flag == '-c':
-            continue
-        with failure_context(file_role='source_auxiliary_' + flag[1:]):
-            record, data = file_record(path)
-            require(not data, 'source_auxiliary_file_nonempty')
-        extras.append({'flag': flag, 'file': record})
+    extras = source_auxiliary_files(flags)
     listeners = inbound_sockets(process['pid'], node['protocol'])
     require(proc_identity(process['pid']) == process
             and (PROC / str(process['pid']) / 'environ').read_bytes() == env
@@ -932,6 +1000,90 @@ def unit_bytes(item, binary):
     return unit.encode()
 
 
+def stop_help_probe(unit):
+    # Do not use command() here: its cancellation checkpoint must not interrupt
+    # cleanup. An already collected transient unit can reject stop/reset-failed.
+    def control(*args):
+        try:
+            return subprocess.run([SYSTEMCTL, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, timeout=8, env=FIXED_ENV)
+        except (OSError, subprocess.TimeoutExpired):
+            raise MigrationError('sandbox_stop_unconfirmed') from None
+
+    try:
+        control('stop', unit)
+    finally:
+        control('reset-failed', unit)
+    status = control('show', unit, '--property=ActiveState,SubState,MainPID,ControlGroup')
+    require(status.returncode == 0 and sorted(status.stdout.splitlines()) ==
+            [b'ActiveState=inactive', b'ControlGroup=', b'MainPID=0', b'SubState=dead'],
+            'sandbox_stop_unconfirmed')
+
+
+def remove_help_root(directory):
+    # Only files created by this probe and empty mount-point directories from
+    # the isolated systemd root. Never traverse a link or recursively delete.
+    allowed = {'dev', 'etc', 'proc', 'root', 'run', 'sys', 'tmp', 'usr', 'usr/share',
+               'usr/share/zoneinfo', 'var', 'var/tmp'}
+    directories = [directory]
+    files = []
+    for parent in directories:
+        for path in parent.iterdir():
+            relative = str(path.relative_to(directory))
+            info = path.lstat()
+            if relative in ('soga', 'stdout', 'stderr'):
+                require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1,
+                        'sandbox_cleanup_unsafe')
+                files.append(path)
+            else:
+                require(relative in allowed and stat.S_ISDIR(info.st_mode), 'sandbox_cleanup_unsafe')
+                directories.append(path)
+    for path in files:
+        path.unlink()
+    for path in reversed(directories):
+        path.rmdir()
+
+
+def sandbox_source_help(backup, expected_sha):
+    record, data = file_record(backup, MAX_BINARY)
+    require(record['sha256'] == expected_sha, 'backup_changed')
+    directory = Path('/opt') / ('soo-help-probe-' + uuid.uuid4().hex)
+    unit = directory.name + '.service'
+    require(systemd(unit)['LoadState'] == 'not-found', 'sandbox_unit_exists')
+    create_directory(directory, 0o755)
+    stopped = True
+    try:
+        out, err = directory / 'stdout', directory / 'stderr'
+        create_file(directory / 'soga', data, 0o555)
+        create_file(out, b'')
+        create_file(err, b'')
+        properties = [
+            'BindReadOnlyPaths=/usr/share/zoneinfo', 'InaccessiblePaths=/proc /sys /run',
+            'RootDirectory=' + str(directory), 'SystemCallFilter=~@network-io',
+            'CapabilityBoundingSet=', 'KillMode=control-group', 'DynamicUser=yes',
+            'PrivateNetwork=yes', 'ProtectSystem=strict', 'ProtectHome=yes', 'PrivateTmp=yes',
+            'NoNewPrivileges=yes', 'PrivateDevices=yes', 'RuntimeMaxSec=12', 'TimeoutStopSec=2',
+            'MemoryMax=134217728', 'TasksMax=32', 'LimitFSIZE=65536', 'WorkingDirectory=/',
+            'StandardOutput=file:' + str(out), 'StandardError=file:' + str(err),
+        ]
+        argv = ['systemd-run', '--quiet', '--wait', '--unit', unit]
+        for setting in properties:
+            argv.extend(['--property', setting])
+        stopped = False
+        try:
+            result = command([*argv, '--', '/soga', '-h'], timeout=20, allow_failure=True)
+        finally:
+            stop_help_probe(unit)
+            stopped = True
+        require(result.returncode == 0, 'sandbox_execution_failed')
+        _, stdout = file_record(out, 65536)
+        _, stderr = file_record(err, 65536)
+        return stdout + (b'\n' if stdout and not stdout.endswith(b'\n') else b'') + stderr
+    finally:
+        if stopped:
+            remove_help_root(directory)
+
+
 def local_check(tx, binary_data, config_data, account):
     tx.intent('ensure_check_root')
     root_directory(CHECK_ROOT)
@@ -1093,6 +1245,7 @@ def prepare(binary, binary_sha, mapping_path):
         create_directory(directory / 'inputs')
         create_directory(directory / 'backups')
         create_file(directory / 'inputs' / 'soo', binary_data, 0o700)
+        help_by_binary = {}
         for item in instances:
             name = item['instance']
             backup = directory / 'backups' / name
@@ -1102,9 +1255,21 @@ def prepare(binary, binary_sha, mapping_path):
             source = item['source']
             for filename, record in [('unit', source['unit_file']), ('soga', source['binary']),
                                      ('soga.conf', source['config'])] + [
-                                     ('aux-' + e['flag'][1:], e['file']) for e in source['auxiliary_files']]:
-                same_file(record)
-                create_file(backup / filename, Path(record['path']).read_bytes())
+                                     ('aux-' + e['flag'][1:], e['file']) for e in source['auxiliary_files']
+                                     if e['file'] is not None]:
+                current, data = file_record(record['path'], MAX_BINARY)
+                require(current == record, 'frozen_file_changed')
+                create_file(backup / filename, data)
+            if any('default_path' in entry for entry in source['auxiliary_files']):
+                with failure_context(stage='check_source_defaults', source_unit=source['unit'],
+                                     file_role='source_binary'):
+                    digest = source['binary']['sha256']
+                    if digest not in help_by_binary:
+                        tx.intent('check_source_defaults', name)
+                        help_by_binary[digest] = sandbox_source_help(backup / 'soga', digest)
+                    help_data = help_by_binary[digest]
+                    verify_help_defaults(help_data, source['auxiliary_files'])
+                    item['source_help_sha256'] = sha(help_data)
             same_file(item['input_config'])
             config_data = Path(item['input_config']['path']).read_bytes()
             create_file(inputs / 'soo.conf', config_data)
@@ -1170,6 +1335,22 @@ def validate_frozen(tx, plan):
                 and bool(HEX.fullmatch(source['properties']['Environment']))
                 and source['properties'].get('NeedDaemonReload') == 'no',
                 'transaction_environment_schema_unsupported')
+        flags = source_arguments(source_start_declaration(source['properties'])['argv[]'].split(' '))
+        extras = source['auxiliary_files']
+        require(len(extras) == len(DEFAULT_AUXILIARY)
+                and {e['flag'] for e in extras} == set(DEFAULT_AUXILIARY),
+                'transaction_auxiliary_schema_unsupported')
+        if any('default_path' in entry for entry in extras):
+            require(isinstance(item.get('source_help_sha256'), str)
+                    and bool(HEX.fullmatch(item['source_help_sha256'])),
+                    'transaction_auxiliary_schema_unsupported')
+        for entry in extras:
+            flag, record = entry['flag'], entry['file']
+            path = flags.get(flag, DEFAULT_AUXILIARY[flag])
+            require(entry.get('default_path') == (None if flag in flags else path)
+                    and ((record is None and flag not in flags)
+                         or (isinstance(record, dict) and record.get('path') == path)),
+                    'transaction_auxiliary_schema_unsupported')
     _, data = file_record(tx.path / 'inputs' / 'soo', MAX_BINARY)
     require(sha(data) == plan['binary']['sha256'], 'frozen_binary_changed')
     for item in plan['instances']:
@@ -1184,16 +1365,19 @@ def validate_frozen(tx, plan):
         source = item['source']
         for filename, original in [('unit', source['unit_file']), ('soga', source['binary']),
                                    ('soga.conf', source['config'])] + [
-                                   ('aux-' + e['flag'][1:], e['file']) for e in source['auxiliary_files']]:
+                                   ('aux-' + e['flag'][1:], e['file']) for e in source['auxiliary_files']
+                                   if e['file'] is not None]:
             record, _ = file_record(tx.path / 'backups' / item['instance'] / filename, MAX_BINARY)
             require(record['sha256'] == original['sha256'] and record['bytes'] == original['bytes'],
                     'backup_changed')
 
 
 def source_files_unchanged(source):
-    for record in [source['unit_file'], source['binary'], source['config']] + [
-            e['file'] for e in source['auxiliary_files']]:
-        same_file(record)
+    for key, role in (('unit_file', 'source_unit'), ('binary', 'source_binary'), ('config', 'source_config')):
+        with failure_context(source_unit=source['unit'], file_role=role):
+            same_file(source[key])
+    with failure_context(source_unit=source['unit']):
+        verify_source_auxiliary(source['auxiliary_files'])
 
 
 def target_files_unchanged(item, plan, allow_missing=False):

@@ -31,6 +31,13 @@ DEFERRED_ACTIONS = {
     'forbidden_bit_torrent': 'disable_bt_filter',
     'submit_alive_ip_min_traffic': 'disable_online_ip_threshold',
 }
+RUNTIME_ACTIONS = {
+    'random_interval_range': 'use_fixed_intervals',
+    'log_file_dir': 'use_systemd_journal',
+    'dns_cache_time': 'use_system_resolver_cache',
+    'vmess_auth_mode': 'require_aead_clients',
+    'domain_sniff': 'omit_inactive_sniffing',
+}
 # Exact supported flat keys from src/config/flat.rs; the product check remains
 # authoritative for values, ranges, combinations and supported panel features.
 CONFIG_KEYS = frozenset('''type api server_type node_id webapi_url webapi_key
@@ -244,6 +251,7 @@ def public_result(core, state, controller=None):
     value.update(schema_version=1, terminal=current['state'] in TERMINAL and complete,
                  rollback_command=None, apply_command=None,
                  deferred_features=current.get('deferred_features', []),
+                 runtime_changes=current.get('runtime_changes', []),
                  acceptance='listener_and_panel_sync_only')
     if current.get('diagnostic'):
         value['diagnostic'] = current['diagnostic']
@@ -292,22 +300,44 @@ def listen_address(source):
     return str(address)
 
 
+def reject_blockers(blockers):
+    if blockers:
+        first = dict(blockers[0])
+        reason = first.pop('reason')
+        raise AutoError(reason, **first, blockers=blockers)
+
+
 def strip_legacy_fields(fields, changes, protocol, known_fields=()):
+    # Only field compatibility errors may be accumulated. Identity, input
+    # trust and state checks still abort immediately, without a partial plan.
+    blockers = []
+
+    def check(ok, reason, field):
+        if not ok:
+            error = {'field': field, 'reason': reason}
+            if error not in blockers:
+                blockers.append(error)
+
     def remove(name, permitted, reason):
         if name in fields:
-            require(fields[name] in permitted, reason, field=name)
+            check(fields[name] in permitted, reason, name)
             del fields[name]
             changes.append({'field': name, 'action': 'remove_explicit_inactive_field'})
+
+    def adapt(name, permitted, reason):
+        if name in fields:
+            check(fields.pop(name) in permitted, reason, name)
+        changes.append({'field': name, 'action': RUNTIME_ACTIONS[name]})
+
     for name, action in DEFERRED_ACTIONS.items():
         if name not in fields:
             continue
         value = fields.pop(name)
         if name == 'forbidden_bit_torrent':
-            require(value in ('true', 'false'), 'forbidden_bit_torrent_unsupported', field=name)
+            check(value in ('true', 'false'), 'forbidden_bit_torrent_unsupported', name)
             enabled = value == 'true'
         else:
-            require(value.isascii() and value.isdecimal(),
-                    'submit_alive_ip_min_traffic_unsupported', field=name)
+            check(value.isascii() and value.isdecimal(), 'submit_alive_ip_min_traffic_unsupported', name)
             enabled = bool(value.strip('0'))
         changes.append({'field': name, 'action': action if enabled else 'remove_explicit_inactive_field'})
     for name in ('user_conn_limit', 'user_tcp_limit', 'user_speed_limit', 'node_speed_limit',
@@ -315,22 +345,34 @@ def strip_legacy_fields(fields, changes, protocol, known_fields=()):
         remove(name, {'0'}, 'nonzero_legacy_limit_unsupported')
     for name in ('sniff_redirect', 'detect_packet', 'auto_update', 'geo_update_enable', 'access_log_enable'):
         remove(name, {'false'}, 'enabled_legacy_feature_unsupported')
+    remove('tunnel_enable', {'false'}, 'enabled_legacy_feature_unsupported')
+    remove('tunnel_proxy_protocol', {'true', 'false'}, 'source_config_field_unsupported')
     remove('log_level', {'info'}, 'legacy_log_level_unsupported')
+    if fields.get('api') == 'webapi':
+        remove('db_port', {''}, 'nonempty_template_field_unsupported')
+    if protocol == 'v2ray' and fields.get('vless') == 'false':
+        remove('vless_flow', {''}, 'nonempty_template_field_unsupported')
+        if all(fields.get(name) == '' for name in ('cert_file', 'key_file', 'cert_domain', 'cert_mode')):
+            remove('cert_mode', {''}, 'nonempty_template_field_unsupported')
+            remove('cert_key_length', {'ec-256'}, 'source_config_field_unsupported')
+            remove('force_close_ssl', {'false'}, 'enabled_legacy_feature_unsupported')
+            remove('v2ray_reduce_memory', {'false'}, 'enabled_legacy_feature_unsupported')
     if 'vless' in fields:
-        require(protocol == 'v2ray', 'vless_field_not_applicable', field='vless')
+        check(protocol == 'v2ray', 'vless_field_not_applicable', 'vless')
         remove('vless', {'false'}, 'vless_not_supported')
-    for name, permitted in (('random_interval_range', {'0'}), ('log_file_dir', {'', 'false'}),
-                            ('domain_sniff', {''})):
-        require(name in fields, name + '_explicit_disable_required', field=name)
-        remove(name, permitted, name + '_unsupported')
+    adapt('random_interval_range', {'0', '10'}, 'random_interval_range_unsupported')
+    adapt('log_file_dir', {'', 'false', '/etc/soga/'}, 'log_file_dir_unsupported')
+    # sniff_redirect and detect_packet checked above. All four auxiliary
+    # inputs have to pass the core's inactive-file checks before conversion.
+    adapt('domain_sniff', {'', 'tls,http,quic'}, 'domain_sniff_unsupported')
+    remove('default_dns', {''}, 'source_config_field_unsupported')
+    remove('dns_strategy', {'ipv4_first'}, 'source_config_field_unsupported')
+    adapt('dns_cache_time', {'10'}, 'source_config_field_unsupported')
     if protocol == 'ssr':
-        require(fields.get('ssr_cid_limit') == 'false', 'ssr_cid_limit_explicit_false_required',
-                field='ssr_cid_limit')
+        check(fields.get('ssr_cid_limit') == 'false', 'ssr_cid_limit_explicit_false_required',
+              'ssr_cid_limit')
     if protocol == 'v2ray':
-        require(fields.get('vmess_auth_mode') == 'aead', 'vmess_auth_mode_explicit_aead_required',
-                field='vmess_auth_mode')
-        del fields['vmess_auth_mode']
-        changes.append({'field': 'vmess_auth_mode', 'action': 'remove_confirmed_aead_selection'})
+        adapt('vmess_auth_mode', {'auto', 'aead'}, 'vmess_auth_mode_explicit_aead_required')
     if 'soga_key' in fields:
         del fields['soga_key']
         changes.append({'field': 'soga_key', 'action': 'remove_source_license'})
@@ -345,16 +387,18 @@ def strip_legacy_fields(fields, changes, protocol, known_fields=()):
             del fields[name]
             changes.append({'field': name, 'action': 'remove_empty_non_tls_path'})
         elif fields.get(name) and protocol != 'trojan':
-            raise AutoError('non_trojan_tls_files_unsupported', field=name)
-    require(fields.get('redis_tcp_limit_enable', 'false') == 'false', 'redis_tcp_limit_unsupported',
-            field='redis_tcp_limit_enable')
+            check(False, 'non_trojan_tls_files_unsupported', name)
+    check(fields.get('redis_tcp_limit_enable', 'false') == 'false', 'redis_tcp_limit_unsupported',
+          'redis_tcp_limit_enable')
     for name in fields:
-        require(name in CONFIG_KEYS, 'source_config_field_unsupported',
-                field=name if name in known_fields else 'unknown')
+        check(name in CONFIG_KEYS, 'source_config_field_unsupported',
+              name if name in known_fields else 'unknown')
+    reject_blockers(blockers)
 
 
 def convert_config(core, source):
-    require({item['flag'] for item in source['auxiliary_files']} == {'-b', '-w', '-r', '-d'},
+    require(len(source['auxiliary_files']) == len(core.DEFAULT_AUXILIARY)
+            and {item['flag'] for item in source['auxiliary_files']} == set(core.DEFAULT_AUXILIARY),
             'source_implicit_auxiliary_files_unsupported')
     record, data = core.file_record(source['config']['path'])
     require(record == source['config'], 'source_config_changed_before_conversion')
@@ -363,12 +407,20 @@ def convert_config(core, source):
     # Direct node/key override is observed. Other environment values must not
     # erase unsupported features (including unsupported defaults) in the file.
     original_changes = []
-    with core.failure_context(stage='convert_original', file_role='source_config'):
-        strip_legacy_fields(dict(original), original_changes, source['node']['protocol'], core.SOGA_CONFIG_KEYS)
     changes = [{'field': name, 'action': 'read_effective_environment_value'}
                for name in sorted(fields) if name not in original or fields[name] != original[name]]
-    with core.failure_context(stage='convert_effective', file_role='source_config'):
-        strip_legacy_fields(fields, changes, source['node']['protocol'], core.SOGA_CONFIG_KEYS)
+    blockers = {}
+    for stage, layer, actions in (('convert_original', dict(original), original_changes),
+                                  ('convert_effective', fields, changes)):
+        try:
+            strip_legacy_fields(layer, actions, source['node']['protocol'], core.SOGA_CONFIG_KEYS)
+        except AutoError as error:
+            if not error.diagnostic.get('blockers'):
+                raise
+            for issue in error.diagnostic['blockers']:
+                blockers.setdefault((issue['field'], issue['reason']),
+                                    {**issue, 'stage': stage, 'file_role': 'source_config'})
+    reject_blockers(list(blockers.values()))
     # An override cannot hide a feature enabled in the original file. Keep
     # its warning even when the effective value has explicitly disabled it.
     deferred = {item['field'] for item in original_changes if item['action'] in DEFERRED_ACTIONS.values()}
@@ -412,10 +464,18 @@ def failure_reason(error, core):
     return 'local_state_or_io_error'
 
 
-def deferred_features(report):
+def reported_changes(report, actions):
     selected = {change['field'] for item in report for change in item['changes']
-                if change['action'] == DEFERRED_ACTIONS.get(change['field'])}
-    return [{'field': key, 'action': DEFERRED_ACTIONS[key]} for key in sorted(selected)]
+                if change['action'] == actions.get(change['field'])}
+    return [{'field': key, 'action': actions[key]} for key in sorted(selected)]
+
+
+def deferred_features(report):
+    return reported_changes(report, DEFERRED_ACTIONS)
+
+
+def runtime_changes(report):
+    return reported_changes(report, RUNTIME_ACTIONS)
 
 
 def transaction_directories(core):
@@ -434,12 +494,19 @@ def controller_work(core, directory, request, state):
         sources = core.discover_sources()
         require(bool(sources), 'no_running_soga')
         core.create_directory(directory / 'configs')
-        rows, report = [], []
+        rows, report, blockers = [], [], []
         namespaces, panels = {}, {}
         for source in sources:
             name = 'node-' + str(source['node']['node_id']) + '-' + source['node']['scope'][:16]
-            with core.failure_context(stage='convert_source', source_unit=source['unit']):
-                data, changes, redis_enabled = convert_config(core, source)
+            try:
+                with core.failure_context(stage='convert_source', source_unit=source['unit']):
+                    data, changes, redis_enabled = convert_config(core, source)
+            except AutoError as error:
+                if not error.diagnostic.get('blockers'):
+                    raise
+                blockers.extend({**issue, 'source_unit': source['unit']}
+                                for issue in error.diagnostic['blockers'])
+                continue
             fields = core.flat_config(data)
             if redis_enabled:
                 panel = core.panel_endpoint(fields['webapi_url'], 0)
@@ -452,7 +519,9 @@ def controller_work(core, directory, request, state):
             rows.append({'source_unit': source['unit'], 'instance': name, 'config': str(config), 'environment_file': None})
             report.append({'source_unit': source['unit'], 'instance': name, 'changes': changes,
                            'redis_isolated_from_soga': redis_enabled})
+        reject_blockers(blockers)
         state['deferred_features'] = deferred_features(report)
+        state['runtime_changes'] = runtime_changes(report)
         core.create_file(directory / 'conversion.json', core.encoded({'schema_version': 1, 'instances': report}))
         mapping = directory / 'mapping.json'
         core.create_file(mapping, core.encoded({'schema_version': 1, 'instances': rows}))
@@ -600,7 +669,7 @@ def main(argv=None):
                 reason = error.args[0]
         diagnostic = {'stage': 'status' if args.status else 'submit', **getattr(error, 'diagnostic', {})}
         print(json.dumps({'schema_version': 1, 'state': 'failed', 'reason': reason, 'diagnostic': diagnostic,
-                          'run_directory': args.status, 'deferred_features': [],
+                          'run_directory': args.status, 'deferred_features': [], 'runtime_changes': [],
                           'transaction': None, 'plan_sha256': None, 'controller': None, 'rollback_command': None}))
         return 1
 
