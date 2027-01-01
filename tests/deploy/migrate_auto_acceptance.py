@@ -95,7 +95,35 @@ def inputs(h, args):
               and manifest["binary_sha256"] == hashes["soo"], "package_identity")
     for name in ("script", "auto", "soo"):
         h.require(manifest["files"][files[name].name] == hashes[name], "package_digest")
+    if args.source_license_config is not None:
+        core = h.load(args.script)
+        record, _ = core.file_record(str(args.source_license_config))
+        hashes["source_license_config"] = record["sha256"]
     return hashes
+
+
+def read_source_license(h, args, hashes):
+    if args.source_license_config is None:
+        return None
+    core = h.load(args.script)
+    record, data = core.file_record(str(args.source_license_config))
+    h.require(record["sha256"] == hashes["source_license_config"], "source_license_config_changed")
+    value = core.flat_config(data).get("soga_key")
+    h.require(isinstance(value, str) and bool(value), "source_license_missing")
+    return value
+
+
+def check_license_absent(h, case, data):
+    value = case.source_license
+    if value is not None:
+        encoded = (value.encode(), json.dumps(value, ensure_ascii=True)[1:-1].encode())
+        h.require(all(secret not in data for secret in encoded), "source_license_exposed")
+
+
+def license_safe_json(h, case, path):
+    data = path.read_bytes()
+    check_license_absent(h, case, data)
+    return json.loads(data)
 
 
 def fixture_environment(case, peer):
@@ -227,6 +255,9 @@ def setup(h, case):
             del old["ssr_cid_limit"]
         if case.name == "environment_override" or (case.name == "environment_declaration_removed" and protocol == "ssr"):
             old.update(node_id="43", webapi_key="different-local-fixture")
+        if case.source_license is not None:
+            old["soga_key"] = case.source_license
+            h.require("soga_key" not in template, "source_license_in_target_template")
         return old, template
 
     h.source_guard([])
@@ -302,7 +333,7 @@ def bind_transaction(h, case, result):
         trusted(path, directory=True)
     plan_path = tx / "plan.json"
     h.require(h.digest(plan_path) == result["plan_sha256"], "wrong_plan_digest")
-    plan = json.loads(plan_path.read_bytes())
+    plan = license_safe_json(h, case, plan_path)
     h.require(plan["transaction_id"] == tx.name and plan["binary"]["sha256"] == case.binary_sha
               and plan["target_binary"] == str(case.release) and len(plan["instances"]) == 2, "wrong_plan")
     for peer, item in zip(case.peers, plan["instances"]):
@@ -328,20 +359,24 @@ def transaction(h, case, result):
     mapping = run / "mapping.json"
     h.require(json.loads(mapping.read_bytes()) == {"schema_version": 1, "instances": rows}
               and h.digest(mapping) == plan["mapping"]["sha256"], "generated_mapping_mismatch")
-    report = json.loads((run / "conversion.json").read_bytes())
+    report = license_safe_json(h, case, run / "conversion.json")
+    for path in (tx / "state.json", run / "state.json"):
+        check_license_absent(h, case, path.read_bytes())
     if case.name == "environment_override":
         for path in (tx / "plan.json", tx / "state.json", run / "state.json", run / "conversion.json"):
             h.require(case.base.KEY.encode() not in path.read_bytes(), "exposed_fixture_environment")
     h.require(report["schema_version"] == 1 and len(report["instances"]) == 2, "conversion_report")
     h.require(result["deferred_features"] == expected_deferred(case), "public_deferred_features")
     h.require(result["runtime_changes"] == expected_runtime(), "public_runtime_changes")
-    receipt = json.loads((run / "state.json").read_bytes())
+    receipt = license_safe_json(h, case, run / "state.json")
     h.require(receipt["deferred_features"] == result["deferred_features"]
               and receipt["runtime_changes"] == result["runtime_changes"], "conversion_state_receipt")
     for peer, converted in zip(case.peers, report["instances"]):
         h.require(converted["instance"] == peer.name and converted["source_unit"] == peer.old
                   and converted["redis_isolated_from_soga"] is False, "conversion_identity")
         changes = {row["field"]: row["action"] for row in converted["changes"]}
+        if case.source_license is not None:
+            h.require(changes.get("soga_key") == "remove_source_license", "source_license_not_removed")
         h.require(all(set(row) == {"field", "action"} for row in converted["changes"]),
                   "conversion_contains_values")
         deferred = expected_deferred(case, peer)
@@ -373,6 +408,7 @@ def transaction(h, case, result):
         h.require(item["input_config"]["path"] == str(generated)
                   and item["input_config"]["sha256"] == h.digest(generated) == h.digest(peer.config),
                   "generated_input_mismatch")
+        check_license_absent(h, case, generated.read_bytes())
         # Check the generated values against the independent loopback fixture.
         values = {}
         for line in peer.config.read_text().splitlines():
@@ -380,6 +416,7 @@ def transaction(h, case, result):
                 key, value = line.split("=", 1)
                 h.require(key.strip() not in values, "duplicate_generated_key")
                 values[key.strip()] = value.strip()
+        h.require("soga_key" not in values, "source_license_in_target")
         _, expected = h.settings(case.base, peer.protocol, peer.panel)
         if case.name in NORMAL_CASES:
             _, expected = normal_settings({}, expected)
@@ -423,7 +460,7 @@ def transaction(h, case, result):
                   "generated_defaults_changed")
         if peer.protocol == "ssr":
             h.require(values.get("ssr_cid_limit") == "false", "generated_cid_limit")
-    state = json.loads((tx / "state.json").read_bytes())
+    state = license_safe_json(h, case, tx / "state.json")
     if case.name in NORMAL_CASES:
         h.require(len({item["source_help_sha256"] for item in plan["instances"]}) == 1
                   and [event["instance"] for event in state["events"] if event["action"] == "check_source_defaults"]
@@ -454,6 +491,10 @@ def invoke(h, case, label, *params, package=None, core=None):
                 proc.kill()  # The detached controller is independent of its observer.
             out, err = proc.communicate(timeout=360)
     entry.update(exit=proc.returncode, finished_ns=time.monotonic_ns())
+    # Reject before saving raw CLI streams so a leaked real license never
+    # enters the fixture's command evidence or public state.
+    check_license_absent(h, case, out)
+    check_license_absent(h, case, err)
     for stream, data in (("stdout", out), ("stderr", err)):
         path = case.directory / f"cli-{label}.{stream}"
         with path.open("xb") as saved:
@@ -511,7 +552,7 @@ def core_transition(h, case, action, expected):
     expect(h, case, result, 0, expected)
     h.require(result["action"] == action and result["transaction"] == str(case.tx)
               and result["plan_sha256"] == case.plan == h.digest(case.tx / "plan.json"), "wrong_core_transition")
-    state = json.loads((case.tx / "state.json").read_bytes())
+    state = license_safe_json(h, case, case.tx / "state.json")
     h.require(state["state"] == expected, "unexpected_core_state")
     case.base.dump(case.directory / ("core-" + action + "-state.json"), state)
     return state
@@ -544,13 +585,13 @@ def controller_evidence(h, case, result, mode):
               and unit == "soo-migrate-auto-" + run.name + ".service"
               and run not in case.prior_runs and unit not in case.record["controllers"], "controller_identity")
     trusted(run, directory=True)
-    request = json.loads((run / "request.json").read_bytes())
+    request = license_safe_json(h, case, run / "request.json")
     h.require(request["schema_version"] == 1 and request["run_directory"] == str(run)
               and request["mode"] == mode and request["controller"] == unit
               and request["manifest_sha256"] == h.digest(case.args.package / "manifest.json"),
               "wrong_controller_request")
     record = case.record["controllers"][unit] = {"request": request}
-    state = json.loads((run / "state.json").read_bytes())
+    state = license_safe_json(h, case, run / "state.json")
     props = controller_state(h, unit)
     record.update(properties=props, receipt=state)
     h.require(result["terminal"] is True and state["controller_completed"] is True
@@ -598,6 +639,7 @@ def final_checks(h, case, before, state):
         h.require(restored[peer.name]["InvocationID"] != before[peer.name]["InvocationID"]
                   and state["instances"][peer.name]["restored"], "restore_identity")
         peer.backup_check()
+        check_license_absent(h, case, peer.installed.read_bytes())
         h.require(h.digest(peer.installed) == h.digest(peer.config)
                   and h.digest(h.UNITS / peer.new) == h.digest(case.tx / "inputs" / peer.name / "soo.service"),
                   "retained_install_changed")
@@ -730,10 +772,11 @@ def release_controller(h, unit, record):
               "controller_not_released")
 
 
-def trial_type(h):
+def trial_type(h, source_license):
     class Trial(h.Scenario):
         def __init__(self, *args):
             super().__init__(*args)
+            self.source_license = source_license
             if self.name in NORMAL_CASES:
                 self.peers[1].protocol = "vmess"
 
@@ -805,6 +848,8 @@ def main():
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--cases", nargs="+", choices=CASES, action="append",
                         help="Run only these cases in the given order; default: all 12 cases.")
+    parser.add_argument("--source-license-config", type=Path,
+                        help="Trusted existing test-host config supplying only soga_key to synthetic sources.")
     args = parser.parse_args()
     args.cases = list(CASES) if args.cases is None else [name for group in args.cases for name in group]
     if len(args.cases) != len(set(args.cases)):
@@ -823,12 +868,13 @@ def main():
     h.require(args.directory.name not in ("", ".", "..") and args.package not in args.directory.parents
               and re.fullmatch(r"[a-zA-Z0-9_.+-]+", args.directory.name), "bad_destination")
     hashes = inputs(h, args)
+    source_license = read_source_license(h, args, hashes)
     args.directory.mkdir()
     base, aux = h.load(args.runner), h.load(args.auxiliary)
     result = dict(schema_version=1, state="running", valid=False, started_ns=time.monotonic_ns(),
                   input_sha256=hashes, runner_sha256=h.digest(Path(__file__)), selected_cases=args.cases, cases=[])
     status = args.directory / "status.json"
-    trial = trial_type(h)
+    trial = trial_type(h, source_license)
     try:
         for name in args.cases:
             h.require(not h.STOP.is_set(), "interrupted")

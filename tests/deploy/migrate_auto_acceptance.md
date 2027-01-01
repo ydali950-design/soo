@@ -20,6 +20,10 @@ python3 -B "$REPO/tests/deploy/migrate_auto_acceptance.py" \
 
 `status.json.selected_cases` 和最终 stdout 的 `selected_cases` 记录完整选项；`cases` 保留实际已执行记录，失败后不会把剩余选项算作完成。若紧邻的已选前组记录了 `release_after`，仍要求本组 `release_before` 与其一致；第一组不假定存在前组。各组内部的 release 身份、切换、回滚和清理断言不变。可以用不同的真实 soga 二进制和不同的输出目录分别运行显式辅助文件十组与默认辅助文件两组，每次均由 `input_sha256.soga` 绑定实际输入；一个子集成功不代表另外的子集或其他构建已通过。
 
+仅在已获授权的测试机，可追加 `--source-license-config "$SOURCE_LICENSE_CONFIG"`，从该机指定现有配置中提取 `soga_key`，供本次所选场景的两个合成旧服务使用。路径必须满足包内核心 `file_record` 的信任要求：绝对路径、可信祖先、无符号链接、root 所有、组和其他用户不可写、普通单链接文件且不超过核心配置大小上限。读取同份受保护字节后使用包内 `flat_config` 解析，要求该字段非空；不读取第二个节点的授权码，也不假定两节点授权相同。不提供参数时不注入授权码，原行为不变。
+
+来源文件仅以 `input_sha256.source_license_config` 的 SHA256 记入状态，结束时再次核验。只复制该字段至私有合成 `soga.conf`，不复制来源面板 URL、密钥或其他配置，目标 soo 配置及模板均不得含 `soga_key`，转换记录须为 `remove_source_license`。原始值和 JSON 转义值在 CLI stdout/stderr 落盘前、转换回执及状态读取时检查，发现泄漏以固定类别失败，不把值输出。该参数只用于已经许可的测试，不提供授权或绕过许可证验证。合成源配置及核心原配置备份会包含授权码，必须留在测试机私有目录；外层采集归档必须排除这些内容，并另行检查其他成员不含授权码。夹具不修改来源配置或许可证。
+
 包中必须包含 `soo`、`soo-migrate.py`、`soo-migrate-auto.py`、`manifest.json`、`SHA256SUMS`。入口校验与发布渠道的归档身份核验分开，后者由外层执行。夹具不下载软件。合成旧配置显式关闭 `auto_update` 和 `geo_update_enable`，允许 HTTP 回环面板。前十组 VMess 指定 `vmess_auth_mode=aead`，另有 SSR；最后两组都使用 VMess，省略该字段以验证默认值转换。每组两个独立面板都使用节点 42，A 源单元启用，B 源单元禁用但运行。核心夹具写出的 `unused-template.conf` 仅是本地对照，自动入口不会接收人工 mapping 或目标配置。
 
 最后两组使用 `check_interval=60`、`submit_interval=60`，要求测试机已存在 `/etc/soga/blockList`、`/etc/soga/whiteList`、`/etc/soga/routes.toml`、`/etc/soga/dns.yml`，文件为 root:root 0644 的普通单链接文件，只有 UTF-8 注释和空行。测试只读这些既有文件，绝不创建、改写或删除它们。开始前、快照/备份检查及结束清理都核对 SHA256、字节数、权限、属主、设备及 inode。父目录必须 root 所有且不可由组或其他用户写入。若现场条件不符，整组拒绝执行，不替换现场文件。冻结计划须保留每项真实默认路径与文件指纹，以及同一个 soga 二进制对应的帮助输出摘要和一次有记录的帮助核验。
