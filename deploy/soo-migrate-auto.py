@@ -279,13 +279,7 @@ def listen_address(source):
     return str(address)
 
 
-def convert_config(core, source):
-    require({item['flag'] for item in source['auxiliary_files']} == {'-b', '-w', '-r', '-d'},
-            'source_implicit_auxiliary_files_unsupported')
-    record, data = core.file_record(source['config']['path'])
-    require(record == source['config'], 'source_config_changed_before_conversion')
-    fields = core.flat_config(data)
-    changes = []
+def strip_legacy_fields(fields, changes, protocol):
     def remove(name, permitted, reason):
         if name in fields:
             require(fields[name] in permitted, reason)
@@ -300,15 +294,15 @@ def convert_config(core, source):
         remove(name, {'false'}, 'enabled_legacy_feature_unsupported')
     remove('log_level', {'info'}, 'legacy_log_level_unsupported')
     if 'vless' in fields:
-        require(fields['server_type'] == 'v2ray', 'vless_field_not_applicable')
+        require(protocol == 'v2ray', 'vless_field_not_applicable')
         remove('vless', {'false'}, 'vless_not_supported')
     for name, permitted in (('random_interval_range', {'0'}), ('log_file_dir', {'', 'false'}),
                             ('domain_sniff', {''})):
         require(name in fields, name + '_explicit_disable_required')
         remove(name, permitted, name + '_unsupported')
-    if fields['server_type'] == 'ssr':
+    if protocol == 'ssr':
         require(fields.get('ssr_cid_limit') == 'false', 'ssr_cid_limit_explicit_false_required')
-    if fields['server_type'] == 'v2ray':
+    if protocol == 'v2ray':
         require(fields.get('vmess_auth_mode') == 'aead', 'vmess_auth_mode_explicit_aead_required')
         del fields['vmess_auth_mode']
         changes.append({'field': 'vmess_auth_mode', 'action': 'remove_confirmed_aead_selection'})
@@ -318,7 +312,29 @@ def convert_config(core, source):
                  'v2ray_fallback_addr', 'v2ray_fallback_port', 'trojan_remote_addr',
                  'trojan_remote_port', 'cert_domain', 'dns_provider'):
         remove(name, {''}, 'nonempty_template_field_unsupported')
+    for name in ('cert_file', 'key_file'):
+        if fields.get(name) == '' and protocol != 'trojan':
+            del fields[name]
+            changes.append({'field': name, 'action': 'remove_empty_non_tls_path'})
+        elif fields.get(name) and protocol != 'trojan':
+            raise AutoError('non_trojan_tls_files_unsupported')
+    require(fields.get('redis_tcp_limit_enable', 'false') == 'false', 'redis_tcp_limit_unsupported')
     require(set(fields) <= CONFIG_KEYS, 'source_config_field_unsupported')
+
+
+def convert_config(core, source):
+    require({item['flag'] for item in source['auxiliary_files']} == {'-b', '-w', '-r', '-d'},
+            'source_implicit_auxiliary_files_unsupported')
+    record, data = core.file_record(source['config']['path'])
+    require(record == source['config'], 'source_config_changed_before_conversion')
+    original = core.flat_config(data)
+    fields = core.read_effective_source_config(source)
+    # Direct node/key override is observed. Other environment values must not
+    # erase unsupported features (including unsupported defaults) in the file.
+    strip_legacy_fields(dict(original), [], source['node']['protocol'])
+    changes = [{'field': name, 'action': 'read_effective_environment_value'}
+               for name in sorted(fields) if name not in original or fields[name] != original[name]]
+    strip_legacy_fields(fields, changes, source['node']['protocol'])
     require(bool(fields.get('webapi_key')) and 'soo_webapi_key_env' not in fields
             and 'soo_redis_url_env' not in fields, 'automatic_environment_credentials_unsupported')
     if 'ban_private_ip' not in fields:
@@ -328,12 +344,6 @@ def convert_config(core, source):
         core.validate_listen(fields, source)
     fields['listen'] = listen_address(source)
     changes.append({'field': 'listen', 'action': 'preserve_actual_listener'})
-    for name in ('cert_file', 'key_file'):
-        if fields.get(name) == '' and fields['server_type'] != 'trojan':
-            del fields[name]
-            changes.append({'field': name, 'action': 'remove_empty_non_tls_path'})
-        elif fields.get(name) and fields['server_type'] != 'trojan':
-            raise AutoError('non_trojan_tls_files_unsupported')
     if 'soo_listen_port' in fields:
         core.validate_listen(fields, source)
     new_ip = {'redis_ip_limit_enable', 'redis_ip_limit_addr', 'redis_ip_limit_password',
@@ -341,7 +351,6 @@ def convert_config(core, source):
     ip_key = 'redis_ip_limit_enable' if new_ip & set(fields) else 'redis_enable'
     for key in (ip_key, 'redis_speed_limit_enable', 'redis_tcp_limit_enable'):
         require(fields.get(key, 'false') in ('true', 'false'), 'redis_switch_invalid')
-    require(fields.get('redis_tcp_limit_enable', 'false') == 'false', 'redis_tcp_limit_unsupported')
     max_connections = fields.get('soo_redis_max_connections_per_user', '0')
     require(max_connections.isascii() and max_connections.isdecimal(), 'redis_connection_limit_invalid')
     enabled = fields.get(ip_key, 'false') == 'true' or fields.get('redis_speed_limit_enable', 'false') == 'true' or int(max_connections) > 0

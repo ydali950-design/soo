@@ -42,9 +42,59 @@ SAFE_PATH = re.compile(r'/[A-Za-z0-9_./@:+-]+\Z')
 UNIT_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.@-]{0,180}\.service\Z')
 INSTANCE = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*\Z')
 HEX = re.compile(r'[0-9a-f]{64}\Z')
-STANDARD_ENV = frozenset(('LANG', 'PATH', 'HOME', 'LOGNAME', 'USER', 'SHELL',
-                         'INVOCATION_ID', 'JOURNAL_STREAM', 'SYSTEMD_EXEC_PID',
-                         'LANGUAGE', 'LC_ALL', 'LC_CTYPE', 'PWD'))
+# Exact interface names from the reviewed soga configuration tables and concrete
+# DNS-provider examples. Placeholders and decorated deprecated names are omitted.
+# This is a configuration-key catalogue, not a whitelist of machine environment.
+SOGA_CONFIG_KEYS = frozenset('''access_log_clickhouse_addr
+access_log_clickhouse_auto_create access_log_clickhouse_batch_size
+access_log_clickhouse_database access_log_clickhouse_password
+access_log_clickhouse_table access_log_clickhouse_tls access_log_clickhouse_user
+access_log_dir access_log_enable access_log_mode access_log_retention_hours
+anytls_fallback_addr anytls_fallback_port api auto_out_ip auto_update ban_private_ip
+block_list_url block_list_white_user_id cert_domain cert_file cert_key_length
+cert_mode check_interval conn_limit_expiry db_host db_max_conn db_max_idle_conn
+db_max_idle_time db_name db_password db_port db_user default_dns detect_packet
+detect_packet_max_len dns_cache_time dns_config_url dns_provider dns_strategy
+domain_sniff dy_limit_duration dy_limit_enable dy_limit_speed dy_limit_time
+dy_limit_trigger_speed dy_limit_trigger_time dy_limit_white_user_id
+forbidden_bit_torrent forbidden_ports force_close_ssl force_proxy_protocol
+geo_ip_url geo_site_url geo_update_enable geo_update_interval ip_user_cache_save_dir
+ip_user_cache_save_enable ip_user_cache_time key_file listen log_file_dir
+log_file_retention_days log_level mieru_force_user_hint mptcp mu_regex mu_suffix
+node_id node_speed_limit nodes proxy_protocol random_interval_range redis_addr
+redis_db redis_enable redis_ip_limit_addr redis_ip_limit_db redis_ip_limit_enable
+redis_ip_limit_expiry redis_ip_limit_password redis_ip_limit_tls redis_password
+redis_speed_limit_addr redis_speed_limit_db redis_speed_limit_enable
+redis_speed_limit_password redis_speed_limit_sync_interval redis_speed_limit_tls
+redis_tcp_limit_addr redis_tcp_limit_db redis_tcp_limit_enable
+redis_tcp_limit_password redis_tcp_limit_tls redis_tls routes_url server_type
+sniff_redirect sniff_timeout soga_key ss_invalid_access_count
+ss_invalid_access_duration ss_invalid_access_enable ss_invalid_access_forbidden_time
+ss_obfs_mode ss_obfs_udp ssr_cid_limit sub_type submit_alive_ip_min_traffic
+submit_interval submit_real_ip submit_traffic_min_traffic tcp_timeout tfo tls_alpn
+tls_cipher_suites tls_max_version tls_min_version tls_prefer_server_cipher_suites
+trojan_remote_addr trojan_remote_port type udp_proxy_protocol udp_timeout
+user_conn_limit user_ip_limit_cidr_prefix_v4 user_ip_limit_cidr_prefix_v6
+user_speed_limit user_tcp_limit v2ray_fallback_addr v2ray_fallback_port
+v2ray_reduce_memory vmess_aead_invalid_access_count
+vmess_aead_invalid_access_duration vmess_aead_invalid_access_enable
+vmess_aead_invalid_access_forbidden_time vmess_auth_mode webapi_key webapi_url
+white_list_url whmcs_alter_id whmcs_method whmcs_net whmcs_obfs whmcs_password
+whmcs_port whmcs_protocol whmcs_rate whmcs_service_name whmcs_tls whmcs_ws_path
+DNS_ALICLOUD_ACCESS_KEY DNS_ALICLOUD_SECRET_KEY DNS_Ali_Key DNS_Ali_Secret
+DNS_CF_Account_ID DNS_CF_Email DNS_CF_Key DNS_CF_Token DNS_CF_Zone_ID
+DNS_DP_Id DNS_DP_Key DNS_GD_Key DNS_GD_Secret DNS_NAMECHEAP_API_KEY
+DNS_NAMECHEAP_API_USER DNS_NAMECHEAP_SOURCEIP DNS_Namesilo_Key
+DNS_TENCENTCLOUD_SECRET_ID DNS_TENCENTCLOUD_SECRET_KEY DNS_Tencent_SecretId
+DNS_Tencent_SecretKey'''.split()) | frozenset(('vless', 'tunnel_proxy_protocol'))
+# These exact soo extensions are accepted only from the reviewed file. Source
+# environment must not activate target-only features or redirect target storage.
+SOO_TARGET_CONFIG_KEYS = frozenset('''soo_webapi_key_env soo_listen_port
+soo_state_database soo_routes soo_request_timeout_secs soo_stale_secs
+soo_proxy_trusted_cidrs soo_max_connections soo_handshake_timeout_secs
+soo_connect_timeout_secs soo_max_udp_targets soo_max_udp_sockets
+soo_allow_http_loopback soo_redis_url_env soo_redis_namespace soo_redis_timeout_secs
+soo_redis_max_connections_per_user'''.split())
 PROPERTIES = ('Id', 'LoadState', 'ActiveState', 'SubState', 'MainPID',
               'UnitFileState', 'FragmentPath', 'DropInPaths', 'Type', 'User',
               'Group', 'WorkingDirectory', 'Environment', 'EnvironmentFiles',
@@ -53,7 +103,7 @@ PROPERTIES = ('Id', 'LoadState', 'ActiveState', 'SubState', 'MainPID',
               'ExecReload', 'ControlGroup', 'InvocationID', 'KillMode',
               'RootDirectory', 'RootImage', 'PrivateNetwork', 'DynamicUser',
               'NetworkNamespacePath', 'TriggeredBy', 'NRestarts', 'Result',
-              'ExecMainCode', 'ExecMainStatus')
+              'ExecMainCode', 'ExecMainStatus', 'NeedDaemonReload')
 # systemd 252 omits these empty D-Bus arrays even with show --all:
 # EnvironmentFiles: a(sb); command properties: a(sasbttttuii).
 # No scalar identity or launch property receives a missing-value default.
@@ -288,6 +338,86 @@ def flat_config(data):
     return fields
 
 
+def source_business_environment(fields, environment):
+    require(not environment or environment.endswith(b'\0'), 'source_environment_format_unsupported')
+    names = {name.encode('ascii'): name for name in
+             (set(fields) | SOGA_CONFIG_KEYS) - SOO_TARGET_CONFIG_KEYS}
+    values = {}
+    for entry in environment.split(b'\0'):
+        if not entry:
+            continue
+        name, separator, raw = entry.partition(b'=')
+        require(bool(separator), 'source_environment_format_unsupported')
+        if name not in names:
+            continue
+        name = names[name]
+        require(name not in values, 'source_environment_duplicate_key')
+        try:
+            value = raw.decode('utf-8')
+        except UnicodeError:
+            raise MigrationError('source_environment_encoding_invalid') from None
+        require(value == value.strip() and not any(ord(c) < 32 or ord(c) == 127
+                or c in ('\x85', '\u2028', '\u2029') for c in value),
+                'source_environment_value_unrepresentable')
+        # Empty is an actual override, not a request to fall back to the file.
+        values[name] = value
+    return values
+
+
+def effective_source_config(config_data, environment):
+    fields = flat_config(config_data)
+    fields.update(source_business_environment(fields, environment))
+    serialized = ('\n'.join(name + '=' + value for name, value in fields.items()) + '\n').encode()
+    require(flat_config(serialized) == fields, 'source_environment_value_unrepresentable')
+    return fields
+
+
+def read_effective_source_config(source):
+    process = source['process']
+    require(proc_identity(process['pid']) == process, 'source_changed_before_conversion')
+    record, data = file_record(source['config']['path'])
+    require(record == source['config'], 'source_config_changed_before_conversion')
+    environment = (PROC / str(process['pid']) / 'environ').read_bytes()
+    require(sha(environment) == source['environment_sha256'], 'source_environment_changed_before_conversion')
+    fields = effective_source_config(data, environment)
+    require(sha(encoded(fields)) == source['effective_config_sha256'], 'source_effective_config_changed')
+    require(proc_identity(process['pid']) == process
+            and (PROC / str(process['pid']) / 'environ').read_bytes() == environment,
+            'source_changed_during_conversion')
+    return fields
+
+
+def source_snapshot_properties(properties):
+    # The declaration can contain credentials. Store only its exact digest;
+    # source unit bytes remain in the root-private backup used for recovery.
+    return {**properties, 'Environment': sha(properties['Environment'].encode())}
+
+
+def verify_source_environment_declaration(unit, properties, config_data, environment):
+    fields = flat_config(config_data)
+    actual = source_business_environment(fields, environment)
+    if not properties['Environment']:
+        require(not actual, 'source_environment_declaration_mismatch')
+        return
+    try:
+        reply = json.loads(command(['busctl', '--json=short', 'call', 'org.freedesktop.systemd1',
+            '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager', 'GetUnit', 's', unit]).stdout)
+        require(set(reply) == {'type', 'data'} and reply['type'] == 'o'
+                and isinstance(reply['data'], list) and len(reply['data']) == 1
+                and isinstance(reply['data'][0], str) and reply['data'][0].startswith('/'),
+                'source_environment_bus_reply_invalid')
+        reply = json.loads(command(['busctl', '--json=short', 'get-property', 'org.freedesktop.systemd1',
+            reply['data'][0], 'org.freedesktop.systemd1.Service', 'Environment']).stdout)
+        require(set(reply) == {'type', 'data'} and reply['type'] == 'as'
+                and isinstance(reply['data'], list) and all(isinstance(value, str) and '\0' not in value
+                                                          for value in reply['data']),
+                'source_environment_bus_reply_invalid')
+    except (ValueError, TypeError):
+        raise MigrationError('source_environment_bus_reply_invalid') from None
+    declared = source_business_environment(fields, ('\0'.join(reply['data']) + '\0').encode())
+    require(actual == declared, 'source_environment_declaration_mismatch')
+
+
 def node_identity(fields):
     require(fields.get('type') == 'sspanel-uim' and fields.get('api') == 'webapi',
             'panel_type_must_be_explicit')
@@ -399,7 +529,7 @@ def unit_file_compatible(data, unit, argv):
                     'Restart', 'RestartSec', 'LimitNOFILE', 'LimitNPROC',
                     'LimitAS', 'LimitRSS', 'LimitCORE', 'StartLimitInterval', 'StartLimitBurst',
                     'TasksMax', 'TimeoutStartSec', 'TimeoutStopSec', 'KillMode',
-                    'KillSignal', 'UMask', 'StandardOutput', 'StandardError'},
+                    'KillSignal', 'UMask', 'StandardOutput', 'StandardError', 'Environment'},
         'Install': {'WantedBy'},
     }
     try:
@@ -419,7 +549,7 @@ def unit_file_compatible(data, unit, argv):
         require(section in allowed and '=' in raw and not raw.endswith('\\'),
                 'source_unit_syntax_unsupported')
         key, value = (v.strip() for v in raw.split('=', 1))
-        require(key in allowed[section] and (section, key) not in entries,
+        require(key in allowed[section] and ((section, key) not in entries or key == 'Environment'),
                 'source_unit_directive_unsupported')
         entries[(section, key)] = value
     for key in ('After', 'Wants'):
@@ -485,11 +615,12 @@ def source_snapshot(unit, process):
     require(properties['Id'] == unit and properties['ActiveState'] == 'active'
             and properties['SubState'] == 'running'
             and properties['MainPID'] == str(process['pid']), 'source_not_running')
+    require(properties['NeedDaemonReload'] == 'no', 'source_unit_needs_daemon_reload')
     require(properties['Type'] in ('simple', 'exec') and properties['KillMode'] == 'control-group',
             'source_service_type_unsupported')
     require(bool(properties['ExecStart']), 'source_execstart_missing')
     require(properties['UnitFileState'] in ('enabled', 'disabled'), 'source_enable_state_unsupported')
-    for key in ('DropInPaths', 'Environment', 'EnvironmentFiles', 'PassEnvironment', 'UnsetEnvironment',
+    for key in ('DropInPaths', 'EnvironmentFiles', 'PassEnvironment', 'UnsetEnvironment',
                 'ExecStartPre', 'ExecStartPost', 'ExecStop', 'ExecStopPost', 'ExecCondition', 'ExecReload',
                 'RootDirectory', 'RootImage', 'NetworkNamespacePath', 'TriggeredBy'):
         require(not properties[key], 'source_launch_semantics_unsupported')
@@ -503,14 +634,14 @@ def source_snapshot(unit, process):
     require(declaration['path'] == process['exe'] and declaration['argv[]'] == ' '.join(argv),
             'source_execstart_process_mismatch')
     env = (PROC / str(process['pid']) / 'environ').read_bytes()
-    names = {entry.split(b'=', 1)[0].decode('ascii') for entry in env.split(b'\0') if entry}
-    require(names <= STANDARD_ENV, 'source_application_environment_unsupported')
     unit_record, unit_data = file_record(properties['FragmentPath'])
     unit_file_compatible(unit_data, unit, argv)
     binary_record, _ = file_record(process['exe'], MAX_BINARY)
     running_binary_matches(process['pid'], binary_record)
     config_record, config_data = file_record(flags['-c'])
-    node = node_identity(flat_config(config_data))
+    fields = effective_source_config(config_data, env)
+    verify_source_environment_declaration(unit, properties, config_data, env)
+    node = node_identity(fields)
     extras = []
     for flag, path in flags.items():
         if flag == '-c':
@@ -520,11 +651,13 @@ def source_snapshot(unit, process):
         extras.append({'flag': flag, 'file': record})
     listeners = inbound_sockets(process['pid'], node['protocol'])
     require(proc_identity(process['pid']) == process
+            and (PROC / str(process['pid']) / 'environ').read_bytes() == env
             and comparable_source_properties(systemd(unit)) == comparable_source_properties(properties),
             'source_changed_during_inspection')
-    return {'unit': unit, 'process': process, 'properties': properties, 'binary': binary_record,
+    return {'unit': unit, 'process': process, 'properties': source_snapshot_properties(properties), 'binary': binary_record,
             'config': config_record, 'unit_file': unit_record, 'auxiliary_files': extras,
             'arguments_sha256': sha(encoded(argv)), 'environment_sha256': sha(env),
+            'effective_config_sha256': sha(encoded(fields)),
             'node': node, 'listeners': listeners}
 
 
@@ -825,7 +958,8 @@ def target_unit_unchanged(item):
 
 def source_unit_unchanged(source):
     source_files_unchanged(source)
-    props = systemd(source['unit'])
+    props = source_snapshot_properties(systemd(source['unit']))
+    require(props['NeedDaemonReload'] == 'no', 'source_unit_needs_daemon_reload')
     # ExecStart's serialized value also includes process execution timestamps;
     # frozen unit bytes + exact FragmentPath + no drop-ins/hooks protect its
     # command while these effective launch properties must remain identical.
@@ -992,6 +1126,16 @@ def load_transaction(path, expected):
 
 
 def validate_frozen(tx, plan):
+    # Old transactions must use their original frozen script. Reject this
+    # schema difference before any apply/rollback can stop or start a service.
+    for item in plan['instances']:
+        source = item['source']
+        require(isinstance(source.get('effective_config_sha256'), str)
+                and bool(HEX.fullmatch(source['effective_config_sha256']))
+                and isinstance(source.get('properties', {}).get('Environment'), str)
+                and bool(HEX.fullmatch(source['properties']['Environment']))
+                and source['properties'].get('NeedDaemonReload') == 'no',
+                'transaction_environment_schema_unsupported')
     _, data = file_record(tx.path / 'inputs' / 'soo', MAX_BINARY)
     require(sha(data) == plan['binary']['sha256'], 'frozen_binary_changed')
     for item in plan['instances']:
@@ -1234,7 +1378,8 @@ def rollback_transaction(tx, plan):
 
 def restored_source(item, process):
     restored = source_snapshot(item['source']['unit'], process)
-    for key in ('binary', 'config', 'unit_file', 'auxiliary_files', 'arguments_sha256', 'node', 'listeners'):
+    for key in ('binary', 'config', 'unit_file', 'auxiliary_files', 'arguments_sha256',
+                'effective_config_sha256', 'node', 'listeners'):
         require(restored[key] == item['source'][key], 'original_restore_mismatch')
     return restored
 

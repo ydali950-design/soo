@@ -33,9 +33,13 @@ sudo python3 deploy/soo-migrate.py rollback --transaction /var/lib/soo-migrate/T
 
 `instance` 为 1–48 字符的小写 ASCII 字母/数字，以单个连字符分段。绝对文件路径仅接受 ASCII 字母、数字和 `_ . / @ : + -`，拒绝软链接、非规范路径、非 root 所有或组/其他用户可写的祖先目录。输入文件必须为 root 所有、非组/其他用户可写、单硬链接的普通文件。共享状态目录是唯一例外：精确 `/var/lib/soo` 必须为 `soo:soo 0700`，账本必须是其直接子文件。
 
-映射必须完整覆盖本次发现的所有运行中 soga。`inspect` 同时扫描 systemd running services 和 `/proc/*/exe`，basename 必须精确为 `soga`；任何未归属支持的 systemd 服务的 soga 都会阻塞。源配置须显式通过 `-c` 指定，支持 `-b/-w/-r/-d` 单值附加文件，但附加文件必须为空；未知参数、应用环境覆盖、子进程、自定义环境文件、drop-in、复杂启动钩子、别名和非 enabled/disabled 状态均明确拒绝。源服务支持直接 ExecStart 和 `%i/%n`，不解释 shell。非空附加文件须先人工迁移其语义，本工具不忽略它们。
+映射必须完整覆盖本次发现的所有运行中 soga。`inspect` 同时扫描 systemd running services 和 `/proc/*/exe`，basename 必须精确为 `soga`；任何未归属支持的 systemd 服务的 soga 都会阻塞。源配置须显式通过 `-c` 指定，支持 `-b/-w/-r/-d` 单值附加文件，但附加文件必须为空；未知参数、子进程、自定义环境文件、`PassEnvironment/UnsetEnvironment`、drop-in、复杂启动钩子、别名和非 enabled/disabled 状态均明确拒绝。源服务支持直接 ExecStart 和 `%i/%n`，不解释 shell。非空附加文件须先人工迁移其语义，本工具不忽略它们。
 
-源、目标必须显式 `type=sspanel-uim`、`api=webapi`、`server_type` 和 `node_id`。支持的协议字段为 `v2ray`、`ssr`、`trojan`；`server_type=v2ray`出现 `vless` 时只能为 `false`。配置必须通过真实 `soo check --config`，不以 Python 解析代替产品校验；check 以专用 soo 用户执行，不访问面板。目标配置原始字节保持不变，`cert_file`、`key_file`、`soo_routes` 必须为可信绝对路径，外部文件冻结摘要。源/目标 Config::scope、协议、node_id 必须相同。
+源进程环境不使用机器变量名白名单。`effective_source_config(config_data, environment)` 将文件与实际 `/proc/<pid>/environ` 合成有效配置，识别范围是原文件的精确键、已核配置文档的 152 个明确接口名、21 个具体 DNS 接口名以及既有 `vless/tunnel_proxy_protocol` 接口；不推断大小写、前缀、`DNS_xxx` 占位或带 `~` 的弃用标记。环境存在即覆盖，空值也不回退；已实测 soga 两协议的 `node_id/webapi_key` 覆盖、缺失文件值、空值及 `webapi_key` 首尾空白行为。其他字段的识别用于防止功能被遗漏，不表示每项迁移语义已通过运行验收。未知环境项不解码其值、不复制给 soo；这不是未知运行库开关或外部代理策略的等价保证。精确列举的 17 个 soo 目标扩展环境项也不覆盖文件、不激活目标行为；原文件明确提供的迁移设置保留。
+
+已识别业务环境值必须是 UTF-8，且可原样序列化为单行 flat 配置；拒绝控制字符、Unicode 分行和首尾空白，保留内部 `=`，绝不 trim 凭据。解析固定错误为 `source_environment_format_unsupported/source_environment_duplicate_key/source_environment_encoding_invalid/source_environment_value_unrepresentable`。源 unit 支持多次 `Environment=` 声明和空重置，实际取值由 systemd 完成；脚本不解析声明的引号、转义或执行其中内容。要求 `NeedDaemonReload=no`；非空声明时，使用 `busctl --json=short` 的 Manager `GetUnit` 返回对象路径，再读取 Service `Environment` 的强类型字符串数组。已识别业务项必须与实际进程双向一致，删除或修改声明但未重启也会在停旧前以 `source_environment_declaration_mismatch` 拒绝。无业务声明却存在业务环境也拒绝；manager 全局业务环境来源尚未适配。未知机器元数据不参与该一致性比较；无显式 Environment 时不要求 busctl。
+
+源有效配置、目标必须显式 `type=sspanel-uim`、`api=webapi`、`server_type` 和 `node_id`。支持的协议字段为 `v2ray`、`ssr`、`trojan`；`server_type=v2ray`出现 `vless` 时只能为 `false`。配置必须通过真实 `soo check --config`，不以 Python 解析代替产品校验；check 以专用 soo 用户执行，不访问面板。目标配置原始字节保持不变，`cert_file`、`key_file`、`soo_routes` 必须为可信绝对路径，外部文件冻结摘要。源/目标 Config::scope、协议、node_id 必须相同。
 
 保持产品 scope 原算法：`SHA256(webapi_url.rstrip('/') + '\n' + 十进制 node_id)`。另按 URL scheme、规范 IP 或小写 DNS 主机、有效端口和 node_id 生成 endpoint 身份，检测主机大小写或默认端口不同写法造成的重复。只支持 ASCII HTTP/HTTPS 根路径，无用户信息、查询、片段、尾点 DNS、非规范 IPv4 或歧义编码。**不同域名指向同一面板无法靠该规则识别，须人工确认别名没有重复节点。** 不修改配置 URL 或账本 scope。
 
@@ -58,7 +62,9 @@ sudo python3 deploy/soo-migrate.py rollback --transaction /var/lib/soo-migrate/T
 
 `plan.json` 固定字段：`schema_version, transaction_id, prepared_unix, account, binary, mapping, existing_release, release_directory, target_binary, instances`。`account={uid,gid}`；文件指纹为 `path,sha256,bytes,mode,uid,gid,device,inode`，mode 是整数。`existing_release` 为 null 或 `{directory_device,directory_inode,binary}`。各实例含 `instance,source,node,input_config,input_environment,external_files,ledger,ledger_guards,target_directory,target_config,target_environment,target_unit,target_unit_path,readiness_seconds,unit_sha256`。
 
-`source` 含 `unit,process,properties,binary,config,unit_file,auxiliary_files,arguments_sha256,environment_sha256,node,listeners`。`process={pid,start_ticks,exe}`；`node={scope,protocol,node_id,endpoint_node}`；`listeners` 项为 `transport,family,address_hex,port`，地址是 `/proc/net` 的实际格式。`auxiliary_files` 项为 `{flag,file}`。`properties` 为脚本 `PROPERTIES` 中 systemd show 的精确原值，不应由调用方构造。
+`source` 含 `unit,process,properties,binary,config,unit_file,auxiliary_files,arguments_sha256,environment_sha256,effective_config_sha256,node,listeners`。`process={pid,start_ticks,exe}`；`node={scope,protocol,node_id,endpoint_node}`；`listeners` 项为 `transport,family,address_hex,port`，地址是 `/proc/net` 的实际格式。`auxiliary_files` 项为 `{flag,file}`。`properties` 为脚本 `PROPERTIES` 的 systemd show 值，但源 `Environment` 单项只保存其原字符串 UTF-8 字节的 SHA-256，避免声明中的秘密进入 plan；目标校验仍使用原始属性。`NeedDaemonReload` 必须为 `no`。调用方不得自行构造这些字段。
+
+`environment_sha256` 为完整原始 environ 字节摘要，在同一 PID 的发现、转换和 apply 比较时保持严格；`effective_config_sha256=SHA256(encoded(effective_fields))`，其中 encoded 为键排序、indent=2、ensure_ascii=True 的 JSON 加末尾 LF。恢复后比较有效配置摘要，不将 PID/Invocation 等运行元数据的改变当成配置漂移。`read_effective_source_config(source)` 重新核对文件记录、进程身份、完整环境摘要及有效配置摘要，再返回有效字段；秘密只进入私有转换文件和原 unit/config 备份，不进入错误类别。缺少新摘要或源属性格式仍为旧版的交易以 `transaction_environment_schema_unsupported` 在任何启停前拒绝，必须使用该交易原版冻结脚本恢复，不用新脚本混读。
 
 `state.json` 含 `schema_version,state,events,instances,retained_resources,failure,updated_unix`；准备完成后增加 `plan_sha256`；回滚增加 `rollback_errors`。阶段值为 `preparing/prepare_failed/prepared/applying/applied/rolling_back/rolled_back/rollback_failed`。`events` 每项为 `{action,instance,unix}`，代表操作前已持久化的 intent，**不代表操作已经成功**。实例状态为 `source_touched,target_touched,ready,restored`，就绪后增加 `readiness={process,invocation_id,events,listeners}`。冻结 plan、输入、备份、源文件和已有 release 的指纹在使用前复核。
 

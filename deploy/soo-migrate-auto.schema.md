@@ -36,7 +36,7 @@ sudo python3 -I -B /ABS/PACKAGE/soo-migrate-auto.py --status /var/lib/soo-migrat
 
 ## 自动转换边界
 
-- 复用核心发现所有 running systemd soga，并用 `/proc` 互核；只支持核心已核验的直接启动 unit、可信 `.conf`、单节点、无应用环境覆盖等条件。
+- 复用核心发现所有 running systemd soga，并用 `/proc` 互核；支持核心已核验的直接启动 unit、可信 `.conf`、单节点及 `Environment=` 生效业务覆盖。机器环境不按固定名称白名单拒绝；业务来源、无损表示及停旧前核验见 [核心契约](soo-migrate.schema.md)。`EnvironmentFiles/PassEnvironment/UnsetEnvironment/drop-in` 仍未适配，manager 全局业务覆盖不混作机器元数据。
 - 源 argv 必须完整显式提供 `-c/-b/-w/-r/-d`，四个附加文件必须为空。未提供不能认定隐式路由、DNS、审计或白名单不存在，因此拒绝。
 - 实例名固定 `node-<十进制node_id>-<原scope前16位hex>`。源/目标面板、节点、scope、协议保持一致；`listen` 从实际 TCP 监听精确恢复，已写的非空 listen 先与实际核对。只支持一个监听地址，不将特定地址扩大成通配地址。端口仍按核心的原监听及就绪验证，不任意改节点或端口。
 - `ban_private_ip` 缺失时补 `false`，保留已核 soga 缺省值；显式值保留。不会自动打开 `soo_allow_http_loopback`。隔离 HTTP 测试配置须原先显式指定 `soo_allow_http_loopback=true`。
@@ -46,9 +46,11 @@ sudo python3 -I -B /ABS/PACKAGE/soo-migrate-auto.py --status /var/lib/soo-migrat
 - 可以剔除的明确禁用项：`forbidden_bit_torrent=false`，`submit_alive_ip_min_traffic=0`，`submit_traffic_min_traffic=0`，`user_conn_limit/user_tcp_limit/user_speed_limit/node_speed_limit=0`，`sniff_redirect/detect_packet/auto_update/geo_update_enable/access_log_enable=false`，`log_level=info`。仅 VMess 可剔除 `vless=false`。任何其他值拒绝，逐字段记录操作，不输出值。
 - 可剔除的已确认空模板项：`soga_key/nodes/db_host/db_name/db_user/db_password/v2ray_fallback_addr/v2ray_fallback_port/trojan_remote_addr/trojan_remote_port/cert_domain/dns_provider`。仅空值可剔除。非 Trojan 的空 `cert_file/key_file` 可剔除，非空则拒绝，不能将原 TLS 配置静默忽略。Trojan 文件继续按核心验证。
 - 其余只接受 `src/config/flat.rs` 已支持的精确字段；产品 `check` 仍决定值、范围和组合有效性。未知字段即便为空也拒绝。旧 `tunnel_proxy_protocol` 等未证实兼容项不自动推导。
-- 此入口只接受原配置内联 `webapi_key`，不导入应用环境或自动生成环境文件；`soo_webapi_key_env/soo_redis_url_env` 拒绝。转换文件和备份仅存本机 root 私有目录，正式安装的 `/etc/soo/<instance>/soo.conf` 沿用核心的 root:soo `0640`，stdout 不打印正文。
+- 此入口将源有效配置中的 `webapi_key` 写入私有转换文件，不复制整份原进程环境、不自动生成目标环境文件；原文件的 `soo_webapi_key_env/soo_redis_url_env` 仍拒绝。源环境中的精确 soo 扩展键被忽略，不能借此打开 `soo_allow_http_loopback`、更改 `soo_state_database/soo_routes` 或其他目标设置。转换文件和备份仅存本机 root 私有目录，正式安装的 `/etc/soo/<instance>/soo.conf` 沿用核心的 root:soo `0640`，stdout 不打印正文。
 
-转换输出按已解析 key=value 保存。源配置完全不改。每次转换通过一次受保护的文件读取取得指纹和同份字节，指纹必须与发现快照相等，再解析该份字节并复查全部源快照；核心 prepare 后还将其 plan 中源快照与转换前快照逐项比较，禁止转换和 prepare 之间配置漂移造成错配。
+两层执行同一组旧功能兼容检查：先检查原文件，再检查合成的有效配置。已实测的 `node_id/webapi_key` 可以由环境覆盖或补齐；其他环境值不能把原文件已开启或缺省开启的未支持功能消解后放行。例如文件 BT=true/环境 false、SSR 缺失 cid 配置/环境 false、VMess 缺省 auto/环境 aead、缺失 domain_sniff/环境空值仍拒绝。环境新增的 `default_dns/routes_url` 等已知但未实现项进入兼容检查，不会被当作元数据丢掉。每个未知接口的完整语义尚未得到验证，不宣称所有 soga 版本和功能可无损替换。
+
+转换输出按已解析 key=value 保存。源配置完全不改。原文件能力检查从受保护的读取取得指纹和同份字节，必须与发现快照相等；合成过程通过核心 `read_effective_source_config` 再核同一 PID、原环境摘要、文件记录和有效配置摘要。之后复查全部源快照；核心 prepare 后还将其 plan 中源快照与转换前快照逐项比较，禁止转换和 prepare 之间配置漂移造成错配。conversion 的新增动作 `read_effective_environment_value` 只记录字段名，不含原值或生效值。
 
 ## Redis
 
