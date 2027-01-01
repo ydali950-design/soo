@@ -16,6 +16,10 @@ python3 -B "$REPO/tests/deploy/migrate_auto_acceptance.py" \
   --directory "$NEW_DIRECTORY"
 ```
 
+默认按下表顺序执行全部 12 组。可在命令末尾追加 `--cases` 和一个或多个表中精确名称，只运行所选组，并保持给定顺序。例如 `--cases normal_defaults_success normal_defaults_failure` 仅运行最后两组；未知名称、空列表、重复名称（包括重复 `--cases` 中的重复项）都会在创建输出目录或启动服务前拒绝。不会隐式补跑前置组。
+
+`status.json.selected_cases` 和最终 stdout 的 `selected_cases` 记录完整选项；`cases` 保留实际已执行记录，失败后不会把剩余选项算作完成。若紧邻的已选前组记录了 `release_after`，仍要求本组 `release_before` 与其一致；第一组不假定存在前组。各组内部的 release 身份、切换、回滚和清理断言不变。可以用不同的真实 soga 二进制和不同的输出目录分别运行显式辅助文件十组与默认辅助文件两组，每次均由 `input_sha256.soga` 绑定实际输入；一个子集成功不代表另外的子集或其他构建已通过。
+
 包中必须包含 `soo`、`soo-migrate.py`、`soo-migrate-auto.py`、`manifest.json`、`SHA256SUMS`。入口校验与发布渠道的归档身份核验分开，后者由外层执行。夹具不下载软件。合成旧配置显式关闭 `auto_update` 和 `geo_update_enable`，允许 HTTP 回环面板。前十组 VMess 指定 `vmess_auth_mode=aead`，另有 SSR；最后两组都使用 VMess，省略该字段以验证默认值转换。每组两个独立面板都使用节点 42，A 源单元启用，B 源单元禁用但运行。核心夹具写出的 `unused-template.conf` 仅是本地对照，自动入口不会接收人工 mapping 或目标配置。
 
 最后两组使用 `check_interval=60`、`submit_interval=60`，要求测试机已存在 `/etc/soga/blockList`、`/etc/soga/whiteList`、`/etc/soga/routes.toml`、`/etc/soga/dns.yml`，文件为 root:root 0644 的普通单链接文件，只有 UTF-8 注释和空行。测试只读这些既有文件，绝不创建、改写或删除它们。开始前、快照/备份检查及结束清理都核对 SHA256、字节数、权限、属主、设备及 inode。父目录必须 root 所有且不可由组或其他用户写入。若现场条件不符，整组拒绝执行，不替换现场文件。冻结计划须保留每项真实默认路径与文件指纹，以及同一个 soga 二进制对应的帮助输出摘要和一次有记录的帮助核验。
@@ -76,6 +80,6 @@ NSS 检查通过原 `unit_file_compatible` 和 `unit_bytes` 确认源 `After=net
 
 ## 证据与清理
 
-查看 `status.json`、每组的 `result.json`、`attempt.json`、`cli-*.stdout` 和 `cli-*.stderr`。已提交的控制单元需同时具备匹配的请求、完成回执、退出码、空控制组及 `--status` 结果。查询自身退出 0 与迁移成功分开核对。保留核心交易初始状态与手动切换后的状态快照。全组完成、输入摘要不变、清理无误才会返回 0 和 `valid=true`。第一处未符合预期的结果即停止，失败目录不得重用。
+查看 `status.json`、每组的 `result.json`、`attempt.json`、`cli-*.stdout` 和 `cli-*.stderr`。已提交的控制单元需同时具备匹配的请求、完成回执、退出码、空控制组及 `--status` 结果。查询自身退出 0 与迁移成功分开核对。保留核心交易初始状态与手动切换后的状态快照。所选全部组完成、输入摘要不变、清理无误才会返回 0 和 `valid=true`。第一处未符合预期的结果即停止，失败目录不得重用。
 
 单次命令等待上限 900 秒，超时后终止前台观察器或向独立核心发送 SIGTERM，并额外等待最多 360 秒收集输出。清理前每个新控制单元另有 360 秒等待完成回执和空控制组。仍不能确认时记录 `defer_units` 并交由外层复核，不抢停处于切换中的服务。正常清理只释放已核实本组身份的控制单元，停止本组测试实例、客户端和面板，删除夹具创建的旧服务单元文件。保留新实例禁用状态及其文件、release、账本、账号、运行目录和交易备份。所有结果目录应保持 root 私有。

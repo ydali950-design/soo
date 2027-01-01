@@ -22,6 +22,8 @@ DECLARATION_CASES = ("environment_declaration_drift", "environment_declaration_r
 PREPARE_CASES = ("prepare_only", "deferred_file_features")
 NORMAL_CASES = ("normal_defaults_success", "normal_defaults_failure")
 FAILURE_CASES = ("cold_failure", "normal_defaults_failure")
+CASES = ("bad_package", "deferred_file_features", "incompatible_ssr", "cold_failure", "success", "prepare_only",
+         "environment_override", "environment_bt", *DECLARATION_CASES, *NORMAL_CASES)
 DEFERRED_ACTIONS = {"forbidden_bit_torrent": "disable_bt_filter",
                     "submit_alive_ip_min_traffic": "disable_online_ip_threshold"}
 RUNTIME_ACTIONS = {"random_interval_range": "use_fixed_intervals", "log_file_dir": "use_systemd_journal",
@@ -801,7 +803,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("package", "harness", "soga", "mihomo", "runner", "auxiliary", "directory"):
         parser.add_argument("--" + key, type=Path, required=True)
+    parser.add_argument("--cases", nargs="+", choices=CASES, action="append",
+                        help="Run only these cases in the given order; default: all 12 cases.")
     args = parser.parse_args()
+    args.cases = list(CASES) if args.cases is None else [name for group in args.cases for name in group]
+    if len(args.cases) != len(set(args.cases)):
+        parser.error("--cases must not contain duplicate case names")
     if sys.platform != "linux" or os.geteuid() != 0 or sys.version_info < (3, 9) or sys.flags.optimize:
         raise RuntimeError("unsupported_runtime")
     os.umask(0o077)
@@ -819,19 +826,18 @@ def main():
     args.directory.mkdir()
     base, aux = h.load(args.runner), h.load(args.auxiliary)
     result = dict(schema_version=1, state="running", valid=False, started_ns=time.monotonic_ns(),
-                  input_sha256=hashes, runner_sha256=h.digest(Path(__file__)), cases=[])
+                  input_sha256=hashes, runner_sha256=h.digest(Path(__file__)), selected_cases=args.cases, cases=[])
     status = args.directory / "status.json"
     trial = trial_type(h)
     try:
-        for name in ("bad_package", "deferred_file_features", "incompatible_ssr", "cold_failure", "success", "prepare_only",
-                     "environment_override", "environment_bt", *DECLARATION_CASES, *NORMAL_CASES):
+        for name in args.cases:
             h.require(not h.STOP.is_set(), "interrupted")
             record = dict(name=name, valid=False, started_ns=time.monotonic_ns())
             result["cases"].append(record)
             base.dump(status, result)
             trial(argparse.Namespace(**vars(args)), base, aux, name, record).run()
-            if name in ("success", "prepare_only", "environment_override", "environment_bt", "normal_defaults_failure"):
-                h.require(result["cases"][-2]["release_after"] == record["release_before"],
+            if len(result["cases"]) > 1 and "release_after" in result["cases"][-2]:
+                h.require(result["cases"][-2]["release_after"] == record.get("release_before"),
                           "release_changed_between_runs")
             base.dump(status, result)
         h.require(hashes == inputs(h, args), "inputs_changed")
@@ -841,7 +847,7 @@ def main():
     result.update(finished_ns=time.monotonic_ns())
     base.dump(status, result)
     print(json.dumps(dict(state=result["state"], valid=result["valid"],
-                          cases=len(result["cases"]), status_sha256=h.digest(status))))
+                          cases=len(result["cases"]), selected_cases=args.cases, status_sha256=h.digest(status))))
     return 0 if result["valid"] else 1
 
 
