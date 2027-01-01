@@ -20,6 +20,8 @@ python3 -B "$REPO/tests/deploy/migrate_auto_acceptance.py" \
 
 `status.json.selected_cases` 和最终 stdout 的 `selected_cases` 记录完整选项；`cases` 保留实际已执行记录，失败后不会把剩余选项算作完成。若紧邻的已选前组记录了 `release_after`，仍要求本组 `release_before` 与其一致；第一组不假定存在前组。各组内部的 release 身份、切换、回滚和清理断言不变。可以用不同的真实 soga 二进制和不同的输出目录分别运行显式辅助文件十组与默认辅助文件两组，每次均由 `input_sha256.soga` 绑定实际输入；一个子集成功不代表另外的子集或其他构建已通过。
 
+以下参数只供开发验收时启动合成旧soga服务，**不是一键迁移或soo运行的要求**，不在发布安装器中提供，也不要求用户填写。
+
 仅在已获授权的测试机，可追加 `--source-license-config "$SOURCE_LICENSE_CONFIG"`，从该机指定现有配置中提取 `soga_key`，供本次所选场景的两个合成旧服务使用。路径必须满足包内核心 `file_record` 的信任要求：绝对路径、可信祖先、无符号链接、root 所有、组和其他用户不可写、普通单链接文件且不超过核心配置大小上限。读取同份受保护字节后使用包内 `flat_config` 解析，要求该字段非空；不读取第二个节点的授权码，也不假定两节点授权相同。不提供参数时不注入授权码，原行为不变。
 
 来源文件仅以 `input_sha256.source_license_config` 的 SHA256 记入状态，结束时再次核验。只复制该字段至私有合成 `soga.conf`，不复制来源面板 URL、密钥或其他配置，目标 soo 配置及模板均不得含 `soga_key`，转换记录须为 `remove_source_license`。原始值和 JSON 转义值在 CLI stdout/stderr 落盘前、转换回执及状态读取时检查，发现泄漏以固定类别失败，不把值输出。该参数只用于已经许可的测试，不提供授权或绕过许可证验证。合成源配置及核心原配置备份会包含授权码，必须留在测试机私有目录；外层采集归档必须排除这些内容，并另行检查其他成员不含授权码。夹具不修改来源配置或许可证。

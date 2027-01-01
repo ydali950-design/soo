@@ -10,6 +10,8 @@
 
 默认执行会读取本机全部运行中soga的systemd服务和实际配置，生成soo映射、整批预检与备份，再切换。无需逐个手填面板、密钥和节点ID。只支持Linux x86_64 glibc、Python 3.9+、systemd、cgroup v2；不安装依赖，也不提供ARM或Windows包。仅下载时运行`bash soo-install.sh --download-only`，仅预检运行`bash soo-install.sh --prepare-only`。
 
+**迁移和soo运行均不需要soga授权码。** 安装器不会要求填写或验证该授权码；源配置的`soga_key`可以不存在或为空，存在时会从生成配置中移除。原面板密钥`webapi_key`自动保留，用于节点和用户同步，它不是soga授权码。旧soga配置只作为回滚备份保留；旧程序的运行条件不属于soo授权要求。
+
 自动转换只处理已核验的配置语义，以下是主要边界；完整规则见[自动入口合同](soo-migrate-auto.schema.md)：
 
 - 原服务必须直接传入`-c`，满足下文的systemd服务要求。四个辅助参数`-b`、`-w`、`-r`、`-d`可以显式传入，也支持标准默认文件`/etc/soga/blockList`、`/etc/soga/whiteList`、`/etc/soga/routes.toml`、`/etc/soga/dns.yml`。仅接受空文件或整行`#`注释；默认文件缺失会冻结缺失状态，随后出现文件即拒绝切换。省略参数时，停旧前必须在独立、非root、无网络的临时根目录中运行冻结源二进制的`-h`，验证实际默认路径一致。隔离设施不足、帮助不兼容或路径不一致时拒绝，不用二进制哈希白名单猜默认值。普通机器环境变量不按固定名单拒绝，运行元数据不复制到soo。
