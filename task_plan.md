@@ -3,7 +3,7 @@
 ## 已批准
 - 当前仅交付 Linux 程序包，Windows 暂不构建或交付。
 - Rust 原生代理核心。
-- 软件和新 GitHub 仓库名称均为 soo；默认创建私有仓库。
+- 软件和新 GitHub 仓库名称均为 soo；用户随后明确授权公开，仓库现已设置为公开。
 - 6.3 Astra Ultra 独立审计。
 - 当前验收要求VMess/SSR上传和下载四向满载有效吞吐必须高于soga，同速CPU秒/GiB允许持平、不高于soga，并报告单核CPU百分比；RSS、p95、失败率和稳定性不得退步。不要求两倍吞吐或CPU减半，必要时全部自有代码可Rust重构；详见docs/PERFORMANCE_TARGET.md。
 - 用户允许全部自有代码按需要使用Rust重构，包括产品模块及测试、部署工具；继续仅交付Linux产品，重构须保留协议、面板、计量和故障语义，不以语言变化代替实测收益。
@@ -19,7 +19,18 @@
 
 ## Next Step
 
-新增任务：交付将现有soga实例迁移为soo的Linux脚本。先核对已观察的systemd/配置/就绪契约，提供预检、备份、逐实例切换和回滚；不实际替换现有运行节点，不静默删除不兼容配置。新软件/服务/配置路径统一soo命名，旧soga仅作为来源及回滚备份。运行验证限授权Linux测试机隔离环境，产品保持本轮已验证Thin基线。
+实现单命令自动迁移并发布GitHub公开Release。沿用已验证迁移核心，自动读取旧配置、生成确定性soo实例映射，整批兼容预检成功后切换；不悄悄取消未实现能力。不改Rust产品与线上实例。主任务负责下载入口、打包、Linux测试、文档及发布，6.3独立审计。
+
+## 当前：一键迁移发布
+
+- [x] 读取既有CLI、配置语义、GitHub权限及四Skill。基准b227cd7；仓库私有且无Release。
+- [x] 用户明确要求公开；gh repo edit成功，随后读取visibility=PUBLIC。公开下载不需要GitHub登录。
+- [ ] 自动迁移入口：可信包校验、源配置转换、备份、受systemd托管执行、终态及回滚路径输出。
+- [ ] 独立测试：Linux真实VMess/SSR自动成功、故障回滚、配置拒绝、重复运行和下载包校验。
+- [ ] 6.3及主任务审计，发布固定版本Release并核对下载字节，交付一条命令。
+
+- {"task": "migration_auto", "path": "C:\\Users\\barne\\.codex\\worktrees\\parallel\\soo\\20270101-180742\\migration_auto", "branch": "codex/20270101-180742/migration_auto", "base": "b227cd7534c5431b16757268b3ccf37a65604cf2"}
+- {"task": "migration_auto_tests", "path": "C:\\Users\\barne\\.codex\\worktrees\\parallel\\soo\\20270101-180742\\migration_auto_tests", "branch": "codex/20270101-180742/migration_auto_tests", "base": "b227cd7534c5431b16757268b3ccf37a65604cf2"}
 
 ## 当前：soo迁移脚本
 

@@ -22,14 +22,14 @@ Rust 原生 SSPanel 节点服务端。代理数据由本进程处理，TLS 使�
 
 ## 获取与构建
 
-仓库为私有仓库，需要已获授权的 GitHub 账号：
+仓库已公开，无需GitHub登录即可克隆：
 
 ```sh
-gh repo clone ydali950-design/soo
+git clone https://github.com/ydali950-design/soo.git
 cd soo
 ```
 
-也可从 [GitHub 仓库](https://github.com/ydali950-design/soo) 使用自己的 Git 凭据克隆。不要把访问令牌写进克隆 URL。
+迁移工具和程序包见[GitHub Releases](https://github.com/ydali950-design/soo/releases)。迁移前阅读[迁移说明](deploy/MIGRATE.md)，确认原配置在支持范围内。
 
 已使用的本地编译器为 **Rust 1.96.0**；CI 固定同一版本。`Cargo.toml` 声明 `rust-version = "1.89"`，但 Rust 1.89 尚未实测，不作为当前可用构建版本的承诺。
 

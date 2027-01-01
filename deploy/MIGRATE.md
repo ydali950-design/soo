@@ -4,6 +4,33 @@
 
 这不是把soga名称全局替换成soo。两者存在尚未等价的功能，原soga配置必须先整理为[soo配置](../docs/FLAT_CONFIG.md)。脚本不删除不支持的字段，不调整节点身份，不清空账本，也不自动重发计费。切换会中断该实例已有连接。
 
+## 单命令自动迁移入口
+
+公开[Release](https://github.com/ydali950-design/soo/releases)提供固定版本的`soo-install.sh`和Linux x86_64 GNU迁移包，不需要GitHub登录。使用对应Release正文中的一条完整命令：先完整下载安装脚本并验证其SHA256，再执行；脚本内固定包URL和包SHA256，下载完成后才在root专用目录解包。源码中的`deploy/soo-install.sh`是发布模板，不能直接执行。
+
+默认执行会读取本机全部运行中soga的systemd服务和实际配置，生成soo映射、整批预检与备份，再切换。无需逐个手填面板、密钥和节点ID。只支持Linux x86_64 glibc、Python 3.9+、systemd、cgroup v2；不安装依赖，也不提供ARM或Windows包。仅下载时运行`bash soo-install.sh --download-only`，仅预检运行`bash soo-install.sh --prepare-only`。
+
+自动转换只处理已核验的配置语义，以下是主要边界；完整规则见[自动入口合同](soo-migrate-auto.schema.md)：
+
+- 原服务必须明确传入`-c`及`-b`、`-w`、`-r`、`-d`，四份附加文件为空，且满足下文的直接systemd服务要求；隐式附加文件、复杂启动脚本和环境覆盖拒绝。
+- 原配置必须明确`random_interval_range=0`、`domain_sniff=`，以及`log_file_dir=`或`log_file_dir=false`。缺省值会启用原软件功能，不能当成关闭。不要为了通过预检而直接删除或关闭仍需要的功能。
+- VMess要求原配置明确`vmess_auth_mode=aead`，面板下发裸TCP和`alterId=0`；SSR要求明确`ssr_cid_limit=false`，且符合当前支持的加密/协议/混淆组合。其他协议或传输不自动转换。
+- 已关闭的`forbidden_bit_torrent=false`、`submit_alive_ip_min_traffic=0`等已核验无效项可剔除，并写入`conversion.json`；启用值、未知字段或未支持行为停止迁移。原配置不含`ban_private_ip`时补`false`以保留soga缺省行为；实际监听地址由源进程确定。
+- 继续沿用原面板、密钥、节点和受支持的限制。Redis启用且缺少`soo_redis_namespace`时，按面板地址确定命名空间；同一站点必须使用一致地址。soo与soga的Redis数据不兼容，其他主机仍运行soga时不能声称跨两种软件共享限额；脚本无法核验其他主机或不同域名是否为同一面板。
+
+原始文件不改写。生成配置和完整冻结包存放于`/var/lib/soo-migrate-auto/<run-id>/`，权限仅root可读。控制器由systemd托管，SSH断开不会终止它；终端观察器等待实际终态，只有`state=applied`且控制单元成功退出才返回成功。失败时返回具体固定错误原因；发生切换后的失败由原迁移核心逆序回滚，无法确认恢复的状态阻止后续新批次。
+
+结果包含实际`run_directory`、`controller`、`transaction`、`plan_sha256`以及适用状态的`apply_command`或`rollback_command`。回滚必须执行结果内的冻结脚本，不能换新版。如果SSH在结果输出前断开，在`/var/lib/soo-migrate-auto/`读取对应目录的`request.json`、`state.json`，确认控制器和模式后，使用该目录冻结包的入口查询：
+
+```sh
+python3 -I -B /var/lib/soo-migrate-auto/<run-id>/package/soo-migrate-auto.py \
+  --status /var/lib/soo-migrate-auto/<run-id>
+```
+
+`<run-id>`替换为现场实际目录名，不要重新下载运行来代替查询。`--prepare-only`会留下可审阅事务，重复自动执行会拒绝，使用结果中的`apply_command`继续；原人工核心独立生成且尚未触碰源服务的`prepared`事务不会因此被删除或自动执行。迁移后的重复运行不会重启已有soo；原soga已无运行实例时返回`no_running_soga`。
+
+下文保留显式映射的人工工作流，适用于需要先审阅整理配置的场景。自动预检的拒绝不表示可以跳过兼容审查。
+
 ## 运行前
 
 需要root、Python 3.9或更新版本、支持`Type=exec`的systemd、cgroup v2，以及对应CPU架构的Linux soo二进制。使用随交付包提供的SHA256校验值，不根据程序显示的版本号判断是否同一构建。现有服务、配置或账本冲突会阻止迁移；此脚本不是已运行soo实例的升级器。
