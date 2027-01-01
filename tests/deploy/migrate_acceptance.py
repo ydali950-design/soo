@@ -12,6 +12,7 @@ import re
 import secrets
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -25,6 +26,8 @@ PROPS = ("Id", "MainPID", "InvocationID", "ActiveState", "SubState", "UnitFileSt
          "FragmentPath", "DropInPaths", "NRestarts", "ControlGroup")
 STOP = threading.Event()
 PANEL_PORTS = set()
+DEFAULT_AUXILIARY = {"b": Path("/etc/soga/blockList"), "w": Path("/etc/soga/whiteList"),
+                     "r": Path("/etc/soga/routes.toml"), "d": Path("/etc/soga/dns.yml")}
 
 
 class Failure(Exception):
@@ -42,6 +45,36 @@ def reason(exc):
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def default_auxiliary_identity():
+    records = {}
+    for flag, path in DEFAULT_AUXILIARY.items():
+        for parent in path.parents:
+            info = parent.lstat()
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+                    "default_auxiliary_parent_untrusted")
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == info.st_gid == 0
+                    and stat.S_IMODE(info.st_mode) == 0o644 and info.st_size <= 4 * 1024 * 1024,
+                    "default_auxiliary_untrusted")
+            data = handle.read(4 * 1024 * 1024 + 1)
+            after = os.fstat(handle.fileno())
+            require(len(data) == info.st_size and os.path.samestat(info, path.lstat())
+                    and all(getattr(after, key) == getattr(info, key) for key in
+                            ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns", "st_mode",
+                             "st_uid", "st_gid", "st_nlink")), "default_auxiliary_changed_during_read")
+        text = data.decode("utf-8").replace("\r\n", "\n")
+        require(all(char in "\t\n" or (ord(char) >= 32 and not 127 <= ord(char) <= 159
+                    and char not in "\u2028\u2029") for char in text)
+                and all(not line.strip(" \t") or line.lstrip(" \t").startswith("#") for line in text.split("\n")),
+                "default_auxiliary_active_or_invalid")
+        records[flag] = {"path": str(path), "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
+                         "mode": stat.S_IMODE(info.st_mode), "uid": info.st_uid, "gid": info.st_gid,
+                         "device": info.st_dev, "inode": info.st_ino}
+    return records
 
 
 def load(path):
@@ -199,13 +232,13 @@ class Peer:
         self.files = {}
         self.ledger = None
 
-    def setup(self, environment=None, *, after_nss_lookup=False):
+    def setup(self, environment=None, *, after_nss_lookup=False, default_auxiliary=False):
         for p in (UNITS / self.old, UNITS / self.new, self.installed.parent):
             require(not os.path.lexists(p), "fixture_name_collision")
 
         class Handler(self.case.base.Panel):
             def do_GET(handler):
-                if urlsplit(handler.path).path == "/mod_mu/nodes/42/info" and self.protocol == "ssr":
+                if urlsplit(handler.path).path == "/mod_mu/nodes/42/info" and self is self.case.peers[1]:
                     if self.case.fault(handler):
                         return
                 super().do_GET()
@@ -230,10 +263,15 @@ class Peer:
         unit = UNITS / self.old
         self.files = {"soga.conf": self.source, "unit": unit, "soga": self.case.args.soga}
         argv = [str(self.case.args.soga), "-c", str(self.source)]
+        if default_auxiliary:
+            self.default_auxiliary_records = default_auxiliary_identity()
         for flag, filename in (("b", "blockList"), ("w", "whiteList"), ("r", "routes.toml"), ("d", "dns.yml")):
-            path = self.directory / filename
-            path.touch(exist_ok=False)
-            argv.extend(["-" + flag, str(path)])
+            if default_auxiliary:
+                path = DEFAULT_AUXILIARY[flag]
+            else:
+                path = self.directory / filename
+                path.touch(exist_ok=False)
+                argv.extend(["-" + flag, str(path)])
             self.files["aux-" + flag] = path
         # These are fixture-owned simple assignments, never an arbitrary unit fragment.
         assignments = []
@@ -299,6 +337,9 @@ class Peer:
     def check_inputs(self, override=None):
         expected = self.original | (override or {})
         require(expected == {key: digest(path) for key, path in self.files.items()}, "source_modified")
+        if hasattr(self, "default_auxiliary_records"):
+            require(default_auxiliary_identity() == self.default_auxiliary_records,
+                    "default_auxiliary_identity_changed")
 
     def stop_unit(self, migrated):
         unit = self.new if migrated else self.old

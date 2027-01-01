@@ -20,14 +20,45 @@ RUNS = Path("/var/lib/soo-migrate-auto")
 METADATA = ("MEMORY_PRESSURE_WATCH", "MEMORY_PRESSURE_WRITE", "MIGRATION_TEST_MACHINE_METADATA")
 DECLARATION_CASES = ("environment_declaration_drift", "environment_declaration_removed")
 PREPARE_CASES = ("prepare_only", "deferred_file_features")
+NORMAL_CASES = ("normal_defaults_success", "normal_defaults_failure")
+FAILURE_CASES = ("cold_failure", "normal_defaults_failure")
 DEFERRED_ACTIONS = {"forbidden_bit_torrent": "disable_bt_filter",
                     "submit_alive_ip_min_traffic": "disable_online_ip_threshold"}
+RUNTIME_ACTIONS = {"random_interval_range": "use_fixed_intervals", "log_file_dir": "use_systemd_journal",
+                   "dns_cache_time": "use_system_resolver_cache", "vmess_auth_mode": "require_aead_clients",
+                   "domain_sniff": "omit_inactive_sniffing"}
 
 
 def expected_deferred(case, peer=None):
-    active = (case.name == "deferred_file_features"
+    active = (case.name in ("deferred_file_features", *NORMAL_CASES)
               or (case.name == "environment_bt" and (peer is None or peer.protocol == "ssr")))
     return [{"field": field, "action": DEFERRED_ACTIONS[field]} for field in sorted(DEFERRED_ACTIONS)] if active else []
+
+
+def expected_runtime(peer=None):
+    return [{"field": field, "action": RUNTIME_ACTIONS[field]} for field in sorted(RUNTIME_ACTIONS)
+            if peer is None or peer.protocol == "vmess" or field != "vmess_auth_mode"]
+
+
+def normal_settings(old, expected):
+    # Synthetic panel, identity and limits stay local. Only the documented
+    # defaults under test are omitted; no production license or credentials.
+    for key in ("vmess_auth_mode", "domain_sniff", "random_interval_range", "ssr_cid_limit",
+                "redis_ip_limit_enable"):
+        old.pop(key, None)
+    for key in ("ssr_cid_limit", "redis_ip_limit_enable"):
+        expected.pop(key)
+    preserved = dict(check_interval="60", submit_interval="60", proxy_protocol="true",
+                     redis_enable="false", redis_addr="127.0.0.1:6379",
+                     redis_db="0", redis_password="", conn_limit_expiry="60")
+    old.update(preserved)
+    expected.update(preserved)
+    old.update(forbidden_bit_torrent="true", submit_alive_ip_min_traffic="30", log_file_dir="false",
+               default_dns="", dns_cache_time="10", dns_strategy="ipv4_first", db_port="", db_host="",
+               db_name="", db_user="", db_password="", cert_mode="", cert_file="", key_file="",
+               cert_domain="", cert_key_length="ec-256", dns_provider="", force_close_ssl="false",
+               tunnel_proxy_protocol="true", v2ray_reduce_memory="false", vless="false", vless_flow="")
+    return old, expected
 
 
 def trusted(path, *, directory=False):
@@ -185,6 +216,9 @@ def setup(h, case):
             old["vmess_auth_mode"] = "aead"
             if case.name == "prepare_only":
                 del old["ban_private_ip"]
+        if case.name in NORMAL_CASES:
+            h.require(protocol == "vmess", "normal_defaults_protocol")
+            old, template = normal_settings(old, template)
         if case.name == "deferred_file_features":
             old.update(forbidden_bit_torrent="true", submit_alive_ip_min_traffic="30")
         if case.name == "incompatible_ssr" and protocol == "ssr":
@@ -200,7 +234,9 @@ def setup(h, case):
         for peer in case.peers:
             # No target configuration or mapping is supplied to the package.
             peer.config = peer.directory / "unused-template.conf"
-            peer.setup(fixture_environment(case, peer), after_nss_lookup=case.name == "deferred_file_features")
+            peer.setup(fixture_environment(case, peer),
+                       after_nss_lookup=case.name in ("deferred_file_features", *NORMAL_CASES),
+                       default_auxiliary=case.name in NORMAL_CASES)
             url = f"http://{h.HOST}:{peer.panel.server_port}"
             scope = hashlib.sha256((url + "\n42").encode()).hexdigest()
             peer.name = "node-42-" + scope[:16]
@@ -214,6 +250,19 @@ def setup(h, case):
     if case.name in DECLARATION_CASES:
         change_declaration(h, case)
     before = case.snapshot("before", echo=True)
+    if case.name in NORMAL_CASES:
+        defaults = h.default_auxiliary_identity()
+        h.require(all(peer.default_auxiliary_records == defaults for peer in case.peers),
+                  "default_auxiliary_changed_during_setup")
+        h.require(defaults == case.record["default_auxiliary_before"], "default_auxiliary_changed_before_probe")
+        case.record["source_argv"] = {}
+        for peer in case.peers:
+            pid = before[peer.name]["MainPID"]
+            argv = Path("/proc", pid, "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+            expected = [str(case.args.soga).encode(), b"-c", str(peer.source).encode()]
+            h.require(argv == expected and h.state(peer.old)["MainPID"] == pid, "source_not_only_config_argument")
+            case.record["source_argv"][peer.old] = dict(pid=pid, argc=3, only_config=True,
+                sha256=hashlib.sha256(b"\0".join(argv) + b"\0").hexdigest())
     source_environment(h, case, "before")
     return before
 
@@ -283,6 +332,10 @@ def transaction(h, case, result):
             h.require(case.base.KEY.encode() not in path.read_bytes(), "exposed_fixture_environment")
     h.require(report["schema_version"] == 1 and len(report["instances"]) == 2, "conversion_report")
     h.require(result["deferred_features"] == expected_deferred(case), "public_deferred_features")
+    h.require(result["runtime_changes"] == expected_runtime(), "public_runtime_changes")
+    receipt = json.loads((run / "state.json").read_bytes())
+    h.require(receipt["deferred_features"] == result["deferred_features"]
+              and receipt["runtime_changes"] == result["runtime_changes"], "conversion_state_receipt")
     for peer, converted in zip(case.peers, report["instances"]):
         h.require(converted["instance"] == peer.name and converted["source_unit"] == peer.old
                   and converted["redis_isolated_from_soga"] is False, "conversion_identity")
@@ -304,10 +357,12 @@ def transaction(h, case, result):
                       "unexpected_deferred_environment_conversion")
         for key in ("auto_update", "geo_update_enable"):
             h.require(changes[key] == "remove_explicit_inactive_field", "update_setting")
-        if peer.protocol == "vmess":
-            h.require(changes["vmess_auth_mode"] == "remove_confirmed_aead_selection", "vmess_selection")
-            if case.name == "prepare_only":
-                h.require(changes["ban_private_ip"] == "preserve_soga_default_false", "default_private_ip")
+        runtime = [{"field": row["field"], "action": row["action"]} for row in converted["changes"]
+                   if row["field"] in RUNTIME_ACTIONS and row["action"] == RUNTIME_ACTIONS[row["field"]]]
+        h.require(sorted(runtime, key=lambda row: row["field"]) == expected_runtime(peer),
+                  "runtime_conversion_action")
+        if peer.protocol == "vmess" and case.name == "prepare_only":
+            h.require(changes["ban_private_ip"] == "preserve_soga_default_false", "default_private_ip")
     case.record["conversion_sha256"] = h.digest(run / "conversion.json")
     case.record["backups"] = {p.name: p.backup_check() for p in case.peers}
     for peer, item in zip(case.peers, plan["instances"]):
@@ -324,8 +379,18 @@ def transaction(h, case, result):
                 h.require(key.strip() not in values, "duplicate_generated_key")
                 values[key.strip()] = value.strip()
         _, expected = h.settings(case.base, peer.protocol, peer.panel)
+        if case.name in NORMAL_CASES:
+            _, expected = normal_settings({}, expected)
+            h.require(values == expected, "normal_default_generated_values")
+            flags = {entry["flag"]: entry for entry in item["source"]["auxiliary_files"]}
+            prior = case.record["default_auxiliary_before"]
+            h.require(set(flags) == {"-" + flag for flag in h.DEFAULT_AUXILIARY}
+                      and all(flags["-" + flag] == {"flag": "-" + flag, "default_path": str(path),
+                                                  "file": prior[flag]}
+                              for flag, path in h.DEFAULT_AUXILIARY.items()), "default_auxiliary_plan")
+            h.require(re.fullmatch("[0-9a-f]{64}", item["source_help_sha256"]), "missing_source_help_confirmation")
         h.require(not set(DEFERRED_ACTIONS).intersection(values), "deferred_field_in_target")
-        nss = case.name == "deferred_file_features"
+        nss = case.name in ("deferred_file_features", *NORMAL_CASES)
         h.require(item["source"]["after_nss_lookup"] is nss, "nss_source_marker")
         unit_lines = (tx / "inputs" / peer.name / "soo.service").read_text().splitlines()
         h.require([line for line in unit_lines if line.startswith("After=")]
@@ -350,11 +415,17 @@ def transaction(h, case, result):
                     "proxy_protocol": "false", "udp_proxy_protocol": "false", "force_proxy_protocol": "false",
                     "redis_ip_limit_enable": "false", "redis_speed_limit_enable": "false",
                     "redis_tcp_limit_enable": "false"}
+        if case.name in NORMAL_CASES:
+            del defaults["redis_ip_limit_enable"]
         h.require(all(values.get(key, default) == expected[key] for key, default in defaults.items()),
                   "generated_defaults_changed")
         if peer.protocol == "ssr":
             h.require(values.get("ssr_cid_limit") == "false", "generated_cid_limit")
     state = json.loads((tx / "state.json").read_bytes())
+    if case.name in NORMAL_CASES:
+        h.require(len({item["source_help_sha256"] for item in plan["instances"]}) == 1
+                  and [event["instance"] for event in state["events"] if event["action"] == "check_source_defaults"]
+                  == [case.peers[0].name], "source_help_not_bound_to_binary")
     case.base.dump(case.directory / "initial-state.json", state)
     return state
 
@@ -402,6 +473,13 @@ def invoke(h, case, label, *params, package=None, core=None):
                           and row["action"] == DEFERRED_ACTIONS[row["field"]] for row in deferred)
                   and [row["field"] for row in deferred] == sorted({row["field"] for row in deferred}),
                   "unsafe_or_duplicate_deferred_features")
+        runtime = result["runtime_changes"]
+        h.require(isinstance(runtime, list)
+                  and all(isinstance(row, dict) and set(row) == {"field", "action"}
+                          and row["field"] in RUNTIME_ACTIONS
+                          and row["action"] == RUNTIME_ACTIONS[row["field"]] for row in runtime)
+                  and [row["field"] for row in runtime] == sorted({row["field"] for row in runtime}),
+                  "unsafe_or_duplicate_runtime_changes")
     if not core and params[0] == "--package" and result["run_directory"] is not None:
         controller_evidence(h, case, result, "prepare_only" if "--prepare-only" in params else "apply")
     return result
@@ -502,6 +580,7 @@ def status(h, case, label, result, expected):
     h.require(all(current[key] == result[key] for key in ("run_directory", "transaction", "plan_sha256", "controller")),
               "status_identity_mismatch")
     h.require(current["deferred_features"] == result["deferred_features"], "status_deferred_features_changed")
+    h.require(current["runtime_changes"] == result["runtime_changes"], "status_runtime_changes_changed")
     check_public_status(h, current, case.record["controllers"][result["controller"]]["properties"])
     check_commands(h, case, current)
 
@@ -550,7 +629,7 @@ def exercise(h, case, before):
                "environment_declaration_removed": "source_environment_declaration_mismatch",
                "incompatible_ssr": "ssr_cid_limit_explicit_false_required"}
     package = bad_package(h, case) if case.name == "bad_package" else case.args.package
-    case.inject = case.name == "cold_failure"
+    case.inject = case.name in FAILURE_CASES
     extra = ["--prepare-only"] if case.name in PREPARE_CASES else []
     result = invoke(h, case, "auto", "--package", package, *extra, package=package)
     if case.name in rejects:
@@ -565,7 +644,7 @@ def exercise(h, case, before):
         return
 
     state = transaction(h, case, result)
-    if case.name == "cold_failure":
+    if case.name in FAILURE_CASES:
         expect(h, case, result, 1, "rolled_back", "apply_failed_rolled_back")
         status(h, case, "cold_status", result, "rolled_back")
         h.require(case.record.get("fault", {}).get("status") == 503 and "injection_error" not in case.record,
@@ -648,13 +727,29 @@ def release_controller(h, unit, record):
 
 def trial_type(h):
     class Trial(h.Scenario):
+        def __init__(self, *args):
+            super().__init__(*args)
+            if self.name in NORMAL_CASES:
+                self.peers[1].protocol = "vmess"
+
         def exercise(self):
             self.record["controllers"] = {}
             self.prior_runs = set(RUNS.iterdir()) if RUNS.exists() else set()
             if self.release.exists():
                 self.record["release_before"] = self.release_identity()
+            if self.name in NORMAL_CASES:
+                self.record["default_auxiliary_before"] = h.default_auxiliary_identity()
             before = setup(h, self)
             exercise(h, self, before)
+
+        def check_defaults(self):
+            if self.name in NORMAL_CASES and "default_auxiliary_before" in self.record:
+                try:
+                    self.record["default_auxiliary_after"] = h.default_auxiliary_identity()
+                    h.require(self.record["default_auxiliary_after"] == self.record["default_auxiliary_before"],
+                              "default_auxiliary_modified")
+                except Exception as exc:
+                    self.record["cleanup_errors"].append({"operation": "default_auxiliary", "error": h.reason(exc)})
 
         def cleanup(self):
             try:
@@ -671,6 +766,7 @@ def trial_type(h):
                         resource()
                     except Exception as close_error:
                         self.record["cleanup_errors"].append({"operation": "fixture", "error": h.reason(close_error)})
+                self.check_defaults()
                 return
             for unit, record in self.record["controllers"].items():
                 try:
@@ -678,6 +774,7 @@ def trial_type(h):
                 except Exception as exc:
                     self.record["cleanup_errors"].append({"operation": unit, "error": h.reason(exc)})
             super().cleanup()
+            self.check_defaults()
 
         def fault(self, handler):
             # At this instant the CLI is still waiting for the controller. The prepared
@@ -724,13 +821,13 @@ def main():
     trial = trial_type(h)
     try:
         for name in ("bad_package", "deferred_file_features", "incompatible_ssr", "cold_failure", "success", "prepare_only",
-                     "environment_override", "environment_bt", *DECLARATION_CASES):
+                     "environment_override", "environment_bt", *DECLARATION_CASES, *NORMAL_CASES):
             h.require(not h.STOP.is_set(), "interrupted")
             record = dict(name=name, valid=False, started_ns=time.monotonic_ns())
             result["cases"].append(record)
             base.dump(status, result)
             trial(argparse.Namespace(**vars(args)), base, aux, name, record).run()
-            if name in ("success", "prepare_only", "environment_override", "environment_bt"):
+            if name in ("success", "prepare_only", "environment_override", "environment_bt", "normal_defaults_failure"):
                 h.require(result["cases"][-2]["release_after"] == record["release_before"],
                           "release_changed_between_runs")
             base.dump(status, result)

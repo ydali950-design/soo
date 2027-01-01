@@ -20,6 +20,13 @@ ACTIONS = {
     "forbidden_bit_torrent": "disable_bt_filter",
     "submit_alive_ip_min_traffic": "disable_online_ip_threshold",
 }
+RUNTIME_ACTIONS = {
+    "random_interval_range": "use_fixed_intervals",
+    "log_file_dir": "use_systemd_journal",
+    "dns_cache_time": "use_system_resolver_cache",
+    "vmess_auth_mode": "require_aead_clients",
+    "domain_sniff": "omit_inactive_sniffing",
+}
 INACTIVE = "remove_explicit_inactive_field"
 SECRET = "migration-local-secret-sentinel"
 
@@ -105,6 +112,69 @@ def strip_checks(auto, checks):
                                 dict(original, **{field: value}), [], protocol)
                 require(getattr(error, "diagnostic", {}).get("field") == field, "wrong_rejection_field")
                 checks.append(f"invalid_{protocol}_{field}_{index}")
+
+
+def runtime_report(protocol):
+    return [{"field": key, "action": RUNTIME_ACTIONS[key]} for key in sorted(RUNTIME_ACTIONS)
+            if protocol == "v2ray" or key != "vmess_auth_mode"]
+
+
+def runtime_strip_checks(auto, checks):
+    permitted = {
+        "random_interval_range": (None, "0", "10"),
+        "log_file_dir": (None, "", "false", "/etc/soga/"),
+        "dns_cache_time": (None, "10"),
+        "vmess_auth_mode": (None, "auto", "aead"),
+        "domain_sniff": (None, "", "tls,http,quic"),
+    }
+    rejected = (
+        ("random_interval_range", "11", "random_interval_range_unsupported"),
+        ("log_file_dir", "/migration-custom-log/", "log_file_dir_unsupported"),
+        ("dns_cache_time", "0", "source_config_field_unsupported"),
+        ("dns_cache_time", "11", "source_config_field_unsupported"),
+        ("vmess_auth_mode", "md5", "vmess_auth_mode_explicit_aead_required"),
+        ("domain_sniff", "http", "domain_sniff_unsupported"),
+        ("default_dns", "127.0.0.1:15353", "source_config_field_unsupported"),
+        ("dns_strategy", "ipv6_first", "source_config_field_unsupported"),
+        ("sniff_redirect", "true", "enabled_legacy_feature_unsupported"),
+        ("detect_packet", "true", "enabled_legacy_feature_unsupported"),
+        ("access_log_enable", "true", "enabled_legacy_feature_unsupported"),
+        ("tunnel_enable", "true", "enabled_legacy_feature_unsupported"),
+        ("tunnel_proxy_protocol", "TRUE", "source_config_field_unsupported"),
+    )
+    for protocol in ("v2ray", "ssr"):
+        for field, values in permitted.items():
+            if field == "vmess_auth_mode" and protocol != "v2ray":
+                continue
+            for index, value in enumerate(values):
+                current, changes = fields(protocol), []
+                current.pop(field, None)
+                if value is not None:
+                    current[field] = value
+                auto.strip_legacy_fields(current, changes, protocol)
+                require(field not in current and action_for(changes, field) == RUNTIME_ACTIONS[field],
+                        "wrong_runtime_adaptation")
+                require(auto.runtime_changes([{"changes": changes}]) == runtime_report(protocol),
+                        "missing_runtime_adaptation")
+                require(auto.deferred_features([{"changes": changes}]) == [], "runtime_reported_as_deferred")
+                checks.append(f"runtime_{protocol}_{field}_{index}")
+        for index, (field, value, reason) in enumerate(rejected):
+            if field == "vmess_auth_mode" and protocol != "v2ray":
+                continue
+            current = dict(fields(protocol), domain_sniff="tls,http,quic")
+            current[field] = value
+            error = rejects(auto, reason, auto.strip_legacy_fields, current, [], protocol)
+            require(error.diagnostic["field"] == field, "wrong_runtime_blocker")
+            checks.append(f"runtime_reject_{protocol}_{index}")
+        for value in ("true", "false"):
+            current, changes = dict(fields(protocol), tunnel_proxy_protocol=value, tunnel_enable="false"), []
+            auto.strip_legacy_fields(current, changes, protocol)
+            require("tunnel_proxy_protocol" not in current and "tunnel_enable" not in current
+                    and action_for(changes, "tunnel_proxy_protocol") == INACTIVE
+                    and action_for(changes, "tunnel_enable") == INACTIVE
+                    and current["udp_proxy_protocol"] == "false" and current["proxy_protocol"] == "true",
+                    "inactive_tunnel_changed_proxy")
+            checks.append(f"runtime_tunnel_{protocol}_{value}")
 
 
 @contextmanager
@@ -197,6 +267,128 @@ def conversion_checks(core, auto, directory, checks):
     require(SECRET not in json.dumps(result), "sensitive_public_result")
     require(auto.public_result(core, dict(state="failed"))["deferred_features"] == [], "missing_empty_public_list")
     checks.append("public_deferred_sorted_unique_no_values")
+
+
+def runtime_conversion_checks(core, auto, directory, checks):
+    reports = []
+    for protocol in ("v2ray", "ssr"):
+        original = fields(protocol)
+        for key in RUNTIME_ACTIONS:
+            original.pop(key, None)
+        original.update(default_dns="", dns_strategy="ipv4_first", soga_key=SECRET + "-license")
+        with source_fixture(core, directory, original, {}) as source:
+            data, changes, enabled = auto.convert_config(core, source)
+            actual = core.flat_config(data)
+            expected = {key: value for key, value in original.items()
+                        if key not in ("default_dns", "dns_strategy", "soga_key")}
+            require(actual == expected and enabled is True, "default_runtime_changed_target")
+            require(action_for(changes, "soga_key") == "remove_source_license"
+                    and SECRET not in json.dumps(changes), "license_not_separate_from_panel_key")
+            reports.append({"changes": changes})
+            require(auto.runtime_changes(reports[-1:]) == runtime_report(protocol), "default_runtime_receipt")
+        checks.append("runtime_default_conversion_" + protocol)
+        negatives = [
+            ("random_interval_range", "11", "10", "random_interval_range_unsupported"),
+            ("log_file_dir", "/migration-custom-log/", "false", "log_file_dir_unsupported"),
+            ("domain_sniff", "http", "tls,http,quic", "domain_sniff_unsupported"),
+            ("dns_cache_time", "11", "10", "source_config_field_unsupported"),
+            ("default_dns", "127.0.0.1:15353", "", "source_config_field_unsupported"),
+            ("dns_strategy", "ipv6_first", "ipv4_first", "source_config_field_unsupported"),
+            ("sniff_redirect", "true", "false", "enabled_legacy_feature_unsupported"),
+            ("detect_packet", "true", "false", "enabled_legacy_feature_unsupported"),
+            ("access_log_enable", "true", "false", "enabled_legacy_feature_unsupported"),
+            ("tunnel_enable", "true", "false", "enabled_legacy_feature_unsupported"),
+        ]
+        if protocol == "v2ray":
+            negatives.append(("vmess_auth_mode", "md5", "aead", "vmess_auth_mode_explicit_aead_required"))
+        for field, invalid, valid, reason in negatives:
+            for original_bad in (True, False):
+                initial = dict(fields(protocol), **{field: invalid if original_bad else valid})
+                if field != "domain_sniff":
+                    initial["domain_sniff"] = "tls,http,quic"
+                environment = {field: valid if original_bad else invalid}
+                with source_fixture(core, directory, initial, environment) as source:
+                    error = rejects(auto, reason, auto.convert_config, core, source)
+                    require(error.diagnostic["field"] == field
+                            and error.diagnostic["stage"] == ("convert_original" if original_bad else "convert_effective")
+                            and error.diagnostic["file_role"] == "source_config", "wrong_runtime_rejection_layer")
+                checks.append(f"runtime_layer_{protocol}_{field}_{'original' if original_bad else 'effective'}")
+        original = dict(fields(protocol), forbidden_bit_torrent="invalid", submit_alive_ip_min_traffic="-1",
+                        random_interval_range="11", domain_sniff="http")
+        with source_fixture(core, directory, original, {}) as source:
+            error = rejects(auto, "forbidden_bit_torrent_unsupported", auto.convert_config, core, source)
+            blockers = error.diagnostic["blockers"]
+            require([item["field"] for item in blockers] == ["forbidden_bit_torrent", "submit_alive_ip_min_traffic",
+                                                             "random_interval_range", "domain_sniff"]
+                    and all(set(item) == {"field", "reason", "stage", "file_role"}
+                            and item["stage"] == "convert_original" for item in blockers),
+                    "aggregate_blockers_missing_or_duplicated")
+        checks.append("runtime_aggregate_blockers_" + protocol)
+    expected = runtime_report("v2ray")
+    require(auto.runtime_changes(reports + list(reversed(reports))) == expected,
+            "runtime_changes_not_sorted_or_deduplicated")
+    state = dict(state="prepared", transaction=None, controller_completed=True, runtime_changes=expected,
+                 deferred_features=[{"field": key, "action": ACTIONS[key]} for key in sorted(ACTIONS)])
+    result = auto.public_result(core, state)
+    require(result["runtime_changes"] == expected and result["deferred_features"] == state["deferred_features"]
+            and SECRET not in json.dumps(result), "runtime_public_receipt")
+    require(auto.public_result(core, dict(state="failed"))["runtime_changes"] == [], "missing_empty_runtime_list")
+    checks.append("public_runtime_sorted_unique_separate_from_deferred")
+
+
+def template_checks(core, auto, checks):
+    template = dict(vless="false", vless_flow="", cert_mode="", cert_file="", key_file="", cert_domain="",
+                    cert_key_length="ec-256", force_close_ssl="false", v2ray_reduce_memory="false",
+                    default_dns="", dns_strategy="ipv4_first", dns_cache_time="10", db_port="",
+                    db_host="", db_name="", db_user="", db_password="", dns_provider="",
+                    tunnel_proxy_protocol="true")
+    current, changes = dict(fields(), **template), []
+    auto.strip_legacy_fields(current, changes, "v2ray", core.SOGA_CONFIG_KEYS)
+    require(not set(template).intersection(current) and current["webapi_key"] == SECRET
+            and current["proxy_protocol"] == "true" and current["udp_proxy_protocol"] == "false",
+            "template_changed_live_fields")
+    checks.append("template_explicit_empty_non_tls_fields")
+    for field, value, reason in (
+            ("vless", "true", "vless_not_supported"),
+            ("vless_flow", "xtls-rprx-vision", "nonempty_template_field_unsupported"),
+            ("cert_mode", "http", "source_config_field_unsupported"),
+            ("cert_key_length", "2048", "source_config_field_unsupported"),
+            ("force_close_ssl", "true", "enabled_legacy_feature_unsupported"),
+            ("v2ray_reduce_memory", "true", "enabled_legacy_feature_unsupported")):
+        values = dict(template, **{field: value})
+        rejects(auto, reason, auto.strip_legacy_fields, dict(fields(), **values), [], "v2ray", core.SOGA_CONFIG_KEYS)
+        checks.append("template_reject_" + field)
+    incomplete = dict(template)
+    del incomplete["cert_mode"]
+    rejects(auto, "source_config_field_unsupported", auto.strip_legacy_fields, dict(fields(), **incomplete), [],
+            "v2ray", core.SOGA_CONFIG_KEYS)
+    checks.append("template_missing_cert_mode_not_treated_as_empty")
+
+
+def help_defaults_checks(core, checks):
+    descriptions = {"-b": "Set blockList file", "-w": "Set whiteList file",
+                    "-r": "Set routes config file", "-d": "Set dns config file"}
+    entries = [{"flag": flag, "file": None, "default_path": path}
+               for flag, path in core.DEFAULT_AUXILIARY.items()]
+    blocks = {row["flag"]: ("  " + row["flag"] + " string\n    \t" + descriptions[row["flag"]]
+              + ' (default "' + row["default_path"] + '")\n').encode() for row in entries}
+    valid = b"Usage of isolated fixture:\n" + b"".join(blocks.values())
+    core.verify_help_defaults(valid, entries)
+    core.verify_help_defaults(b"", [{"flag": row["flag"], "file": None} for row in entries])
+    checks.append("auxiliary_help_defaults_and_explicit_flags")
+    for row in entries:
+        flag, block = row["flag"], blocks[row["flag"]]
+        path = row["default_path"].encode()
+        for index, changed in enumerate((
+                valid.replace(block, b""), valid + block,
+                valid.replace(block, block.replace(path, b"/migration-other/default")),
+                valid.replace(block, block.replace(b" string\n", b" bool\n")),
+                valid.replace(block, block.replace(b" string\n", b" string\n\n")),
+                valid.replace(block, block.replace(b" (default", b"\0 (default")),
+                valid.replace(block, block.replace(b" (default", b' (default "decoy") (default')))):
+            error = rejects(core, "source_default_path_unconfirmed", core.verify_help_defaults, changed, entries)
+            require(error.diagnostic["file_role"] == "source_auxiliary_" + flag[1:], "wrong_help_failure_role")
+            checks.append("auxiliary_help_reject_" + flag[1:] + "_" + str(index))
 
 
 def nss_checks(core, checks):
@@ -318,9 +510,13 @@ def main():
     hashes = {"core_sha256": digest(args.core), "auto_sha256": digest(args.auto)}
     checks = []
     strip_checks(auto, checks)
+    runtime_strip_checks(auto, checks)
+    template_checks(core, auto, checks)
+    help_defaults_checks(core, checks)
     with tempfile.TemporaryDirectory(prefix="soo-deferred-test-", dir="/run") as name:
         directory = Path(name)
         conversion_checks(core, auto, directory, checks)
+        runtime_conversion_checks(core, auto, directory, checks)
         auxiliary = directory / "auxiliary"
         auxiliary.mkdir()
         auxiliary_checks(core, auxiliary, checks)
