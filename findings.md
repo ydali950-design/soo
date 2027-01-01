@@ -1,5 +1,12 @@
 # 核验事实
 
+- 用户要求使用代理后，读取本机实际系统代理并用HTTP CONNECT建立SSH，保持原主机密钥验证。固定soga 4fd75e0d1d6771952adbc4ae6328de7362540a5f776648f323b6321c7b8e4945的16项合成面板探测证实：node_id/webapi_key精确同名环境变量覆盖文件，文件缺失仍读取环境；两项压力元数据不影响该业务请求。原4服务/6文件不变；此结果只证明这两项的配置行为，不外推全部版本。
+- 公开旧文档中-h为帮助的用法不适用于当前固定soga，实际返回flag needs an argument；该探测退出2，未启动实例。后续不继续猜命令，采用已知配置与隔离面板的实测；只读二进制元数据检查未找到完整环境映射，不把没有匹配当成忽略环境的证据。
+
+- 用户现场两个soga进程环境名一致，超出原STANDARD_ENV的仅MEMORY_PRESSURE_WATCH、MEMORY_PRESSURE_WRITE。官方systemd.exec(254)与systemd.resource-control(255)说明它们为系统内存压力监测路径和写入参数，服务可以忽略；来源 https://www.freedesktop.org/software/systemd/man/254/systemd.exec.html 和 https://www.freedesktop.org/software/systemd/man/255/systemd.resource-control.html 。用户进一步明确要求跨机器兼容，不能仅追加两个变量继续维持封闭系统环境名单。
+
+- 公开迁移入口现场拒绝source_application_environment_unsupported：deploy/soo-migrate.py:505–507读取原进程/proc/PID/environ，对变量名集合执行names <= STANDARD_ENV。unit中的Environment等非空先触发另一类source_launch_semantics_unsupported，不应将本错误直接归因为unit配置。auto在discover_sources中失败，尚未进入转换/prepare/apply；用户输出plan_sha256=null与该阶段一致。现场实际变量名未提供，不能猜为某项系统或应用变量。
+
 - 迁移现场systemd252：ExecStart含启动声明与执行元数据。enable/disable隐含daemon-reload可清空其他运行服务的start_time/pid记录，而/proc与InvocationID不变；单加--no-reload会导致UnitFileState缓存错误，不能直接用该选项修复。已采受控正常/no-reload对照；ae92d52完整解析八字段，保持实际/proc与InvocationID等身份检查，第六轮五组与13项边界验收通过。
 
 - 迁移脚本前置核验：现有deploy仅手工systemd安装，无可交付安装/迁移脚本；soo check --config只检查本地配置/路由/TLS，不联系面板或创建账本。原soga配置未知/未实现字段会拒绝，不能直接改名后启动；BT、SSR设备数、在线IP流量门槛为已记录差异。
@@ -147,3 +154,5 @@
 - 原build_test_bundle仅保存argv/cwd/target、原始编译输出及ELF字节摘要，无结构化阶段elapsed/RSS。Fat试验先补单阶段采集并重编Thin；wait4的ru_maxrss是单一进程最高水位而非并发进程总和，短期CI资源只描述本次构建。保持不执行产品/测试及两个独立target目录。
 - Thin/Fat纯编译实际包已由root和独立审查逐成员复核，normal Thin字节与旧基线全等。普通release大小11630456→11077880（−4.7511%），墙钟170.866547→173.847075秒，总CPU319.204233→293.785042秒，单进程峰值747996→746968KiB。两组CI各一次，不推导运行时性能；测试构建峰值841516→934816KiB亦保留，不能只挑普通产品构建的内存数值。
 - TCP关闭入站NODELAY：VMess上传满载−9.93%，下载+13.03%，SSR上传+2.57%、下载+30.56%；SSR空闲合池p95 1.458894→44.062742ms，定速新建service窗口p95 U6.763477→48.173158、D5.886854→46.107595ms，三轮全升。21/24定速窗、10/12对合格，VMess上传和SSR下载缺第三对；SSR上传合格CPU+1.87%。有局部下载收益但已触发多项拒绝，不合入，不归因内核机制或套用soga历史结果。
+
+- 本轮22项真实soga探测确认node_id与webapi_key环境值优先；空值不回退，webapi_key边缘空白实际影响认证。源Environment按systemd强类型D-Bus核验，业务声明与proc双向一致，未知机器元数据不复制。NeedDaemonReload字段在活动和not-found单元均已实际读取。

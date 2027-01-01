@@ -19,7 +19,19 @@
 
 ## Next Step
 
-单命令自动迁移已完成并发布公开Release migration-20270101.1。源码包固定a4857b2，原Thin产品不变；六组Linux迁移、八项解包和公开匿名下载验证通过，root/6.3/独立验收作者核验一致。配置不兼容时停服务前拒绝，不静默取消功能；原节点未切换。详见docs/SOO_AUTO_MIGRATION_ACCEPTANCE.md。
+已按用户授权通过本机代理恢复SSH；Linux固定soga已验证node_id/webapi_key环境优先于文件、文件缺失时仍可由环境给值。继续集成environment_compat和environment_tests两项、独立审查、Linux真实迁移及回滚验收，再发布新的固定版本。
+
+## 当前：现场环境变量兼容拒绝
+
+- [x] 核对公开版本、错误触发条件与切换时序；下载校验成功不代表迁移成功。
+- [x] 准备只读诊断命令：枚举实际可执行名soga，仅读取进程环境并输出变量名，不输出值/命令行/配置。
+- [x] 获取现场变量名；官方systemd文档确认两项属于内存压力监测元数据。
+- [x] 复核实际应用配置与启动语义；按用户最新要求取消脆弱的机器变量白名单，不以只追加两个名字交付。22 项固定 soga 配置探测、systemd 强类型接口与 not-found 单元属性已核验。
+- [ ] 实现兼容修复和独立回归；Linux隔离验证、交叉审计、新版本发布。
+- [x] 6.3与迁移作者完成只读交叉审查，形成docs/MIGRATION_COMPATIBILITY_PLAN.md，区分机器差异与实际功能缺口。
+- [x] 通过本机实际系统代理HTTP CONNECT恢复SSH，沿用known_hosts严格校验；测试机原4服务/6文件身份一致。两协议各8项环境配置探测完成；另6项空值/空白探测完成。未修改原节点。
+- environment_compat：base4f0cb27727b2f0d9e41f5256844cf73db0a1e5de；branch codex/20270101-230711/environment_compat；worktree C:/Users/barne/.codex/worktrees/parallel/soo/20270101-230711/environment_compat；仅deploy/soo-migrate.py、soo-migrate-auto.py及两schema。作者本机AST/diff，root Linux验收。
+- environment_tests：同base；branch codex/20270101-230711/environment_tests；同run目录的environment_tests工作树；仅tests/deploy迁移测试和说明。独立实现环境覆盖、元数据、有效功能拒绝和恢复测试；运行依赖主任务集成。两工作树均附加当前聊天，root独占远端和集成；6.3只读交叉审计。
 
 ## 当前：一键迁移发布
 

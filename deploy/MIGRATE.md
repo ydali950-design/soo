@@ -12,7 +12,9 @@
 
 自动转换只处理已核验的配置语义，以下是主要边界；完整规则见[自动入口合同](soo-migrate-auto.schema.md)：
 
-- 原服务必须明确传入`-c`及`-b`、`-w`、`-r`、`-d`，四份附加文件为空，且满足下文的直接systemd服务要求；隐式附加文件、复杂启动脚本和环境覆盖拒绝。
+- 原服务必须明确传入`-c`及`-b`、`-w`、`-r`、`-d`，四份附加文件为空，且满足下文的直接systemd服务要求；隐式附加文件和复杂启动脚本仍拒绝。普通机器环境变量不再按固定名单拒绝，内存压力监测等元数据不复制到soo。
+- 源服务的`Environment=`可提供已识别业务配置，按原进程实际值读取；节点和密钥的环境覆盖已在固定soga上分别实测。有效声明与进程业务环境必须一致，声明已更改或删除但进程仍用旧值时拒绝。非空声明使用支持JSON输出的`busctl`读取systemd实际数组，不猜显示文本转义。`EnvironmentFile`、`PassEnvironment`、`UnsetEnvironment`、drop-in及未核验的全局业务环境来源仍不自动迁移。
+- 环境值为空不回退到文件；无法无损写入目标配置的边缘空白或控制字符明确拒绝。源环境不能激活soo专属扩展。不能只凭尚未独立验证的环境覆盖关闭原文件启用或缺省启用的不支持功能，然后声称已经兼容。
 - 原配置必须明确`random_interval_range=0`、`domain_sniff=`，以及`log_file_dir=`或`log_file_dir=false`。缺省值会启用原软件功能，不能当成关闭。不要为了通过预检而直接删除或关闭仍需要的功能。
 - VMess要求原配置明确`vmess_auth_mode=aead`，面板下发裸TCP和`alterId=0`；SSR要求明确`ssr_cid_limit=false`，且符合当前支持的加密/协议/混淆组合。Trojan按核心支持的TLS证书组合检查，本轮自动迁移黑箱验收不覆盖Trojan。其余未支持协议或传输不自动转换。
 - 已关闭的`forbidden_bit_torrent=false`、`submit_alive_ip_min_traffic=0`等已核验无效项可剔除，并写入`conversion.json`；启用值、未知字段或未支持行为停止迁移。原配置不含`ban_private_ip`时补`false`以保留soga缺省行为；实际监听地址由源进程确定。
