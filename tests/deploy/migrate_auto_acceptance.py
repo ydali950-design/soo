@@ -643,9 +643,15 @@ def exercise(h, case, before):
         source_environment(h, case, "rejected")
         return
 
-    state = transaction(h, case, result)
     if case.name in FAILURE_CASES:
         expect(h, case, result, 1, "rolled_back", "apply_failed_rolled_back")
+    elif case.name in PREPARE_CASES:
+        expect(h, case, result, 0, "prepared")
+    else:
+        expect(h, case, result, 0, "applied")
+
+    state = transaction(h, case, result)
+    if case.name in FAILURE_CASES:
         status(h, case, "cold_status", result, "rolled_back")
         h.require(case.record.get("fault", {}).get("status") == 503 and "injection_error" not in case.record,
                   "cold_fault_missing")
@@ -660,7 +666,6 @@ def exercise(h, case, before):
         return
 
     if case.name in PREPARE_CASES:
-        expect(h, case, result, 0, "prepared")
         status(h, case, "prepared_status", result, "prepared")
         h.require(state["state"] == "prepared" and all(not row["source_touched"] and not row["target_touched"]
                   for row in state["instances"].values()), "prepared_touched_source")
@@ -668,8 +673,6 @@ def exercise(h, case, before):
         unchanged_on_repeat(h, case, "unfinished_run_requires_attention", before)
         check_untouched(h, case, "blocked", before)
         state = core_transition(h, case, "apply", "applied")
-    else:
-        expect(h, case, result, 0, "applied")
     h.require(state["state"] == "applied", "not_applied")
     status(h, case, "applied_status", result, "applied")
     running = case.snapshot("migrated", migrated=True, echo=True)
