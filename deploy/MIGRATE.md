@@ -55,7 +55,7 @@ sudo python3 "$SOO_PACKAGE/soo-migrate.py" inspect --output /root/soo-mapping.js
 
 密钥使用配置内`webapi_key`或受限环境文件，不放在命令行。脚本不执行环境文件中的shell代码。配置、环境文件与备份都含敏感信息，保留在root控制的目录，不上传GitHub。
 
-证书、私钥、路由及显式账本路径必须使用绝对路径，防止配置复制后改变相对路径含义。目标服务启用`ProtectHome=true`，证书及路由不能放在`/root`或用户家目录；应放在soo可读的独立受控位置。脚本不会复制这些外部文件，也不能预先创建目标`/etc/soo/<instance>/`目录。原soga的黑白名单、路由和DNS附加文件非空时，脚本会停止并要求先处理差异，不把它们当作soo格式直接复制。
+证书、私钥、路由及显式账本路径必须使用绝对路径，防止配置复制后改变相对路径含义。目标服务启用`ProtectHome=true`，证书及路由不能放在`/root`或用户家目录；应放在soo可读的独立受控位置。脚本不会复制这些外部文件，也不能预先创建目标`/etc/soo/<instance>/`目录。原soga的黑白名单、路由和DNS附加文件仅允许空白与完整注释行；存在有效规则时，脚本会停止并要求先处理差异，不把它们当作soo格式直接复制。
 
 原配置涉及BT识别、SSR设备数限制、在线IP上报门槛或旧PROXY字段时，先阅读[已核验的配置语义与差异](../docs/SOGA_CONFIG_SEMANTICS.md)。相同字段格式不代表功能等价，删除不支持项也不代表原功能已迁移。
 
@@ -145,4 +145,4 @@ sudo python3 "$SOO_PACKAGE/soo-migrate.py" rollback \
 
 已在Debian 12 x86_64、systemd 252主机上，使用独立临时systemd实例与合成回环面板，通过五组实际迁移验收及13项解析/身份检查；24次Mihomo会话完成48次TCP回显。原有节点未切换。详细范围、失败修复过程和未覆盖项目见[验收记录](../docs/SOO_MIGRATION_ACCEPTANCE.md)。
 
-历史公开包`migration-20270101.1`的自动入口另通过六组完整Linux验收、28次TCP会话及八项解包检查，源码和包身份、业务数量与未覆盖范围见[自动迁移验收](../docs/SOO_AUTO_MIGRATION_ACCEPTANCE.md)。两轮测试分别统计，不能视为独立功能数相加。本文新增环境兼容能力不适用于旧包；新版身份和验收结果以对应Release及[环境迁移验收记录](../docs/SOO_ENVIRONMENT_MIGRATION_ACCEPTANCE.md)为准。
+历史公开包`migration-20270101.1`的自动入口另通过六组完整Linux验收、28次TCP会话及八项解包检查，源码和包身份、业务数量与未覆盖范围见[自动迁移验收](https://github.com/ydali950-design/soo/blob/main/docs/SOO_AUTO_MIGRATION_ACCEPTANCE.md)。两轮测试分别统计，不能视为独立功能数相加。环境兼容能力不适用于该旧包；后续环境验收见[环境迁移验收记录](https://github.com/ydali950-design/soo/blob/main/docs/SOO_ENVIRONMENT_MIGRATION_ACCEPTANCE.md)。本轮新增默认配置兼容的身份与验证结果以对应Release为准，不套用历史验收。
