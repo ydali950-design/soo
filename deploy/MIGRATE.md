@@ -14,11 +14,11 @@
 
 - 原服务必须明确传入`-c`及`-b`、`-w`、`-r`、`-d`，四份附加文件为空，且满足下文的直接systemd服务要求；隐式附加文件、复杂启动脚本和环境覆盖拒绝。
 - 原配置必须明确`random_interval_range=0`、`domain_sniff=`，以及`log_file_dir=`或`log_file_dir=false`。缺省值会启用原软件功能，不能当成关闭。不要为了通过预检而直接删除或关闭仍需要的功能。
-- VMess要求原配置明确`vmess_auth_mode=aead`，面板下发裸TCP和`alterId=0`；SSR要求明确`ssr_cid_limit=false`，且符合当前支持的加密/协议/混淆组合。其他协议或传输不自动转换。
+- VMess要求原配置明确`vmess_auth_mode=aead`，面板下发裸TCP和`alterId=0`；SSR要求明确`ssr_cid_limit=false`，且符合当前支持的加密/协议/混淆组合。Trojan按核心支持的TLS证书组合检查，本轮自动迁移黑箱验收不覆盖Trojan。其余未支持协议或传输不自动转换。
 - 已关闭的`forbidden_bit_torrent=false`、`submit_alive_ip_min_traffic=0`等已核验无效项可剔除，并写入`conversion.json`；启用值、未知字段或未支持行为停止迁移。原配置不含`ban_private_ip`时补`false`以保留soga缺省行为；实际监听地址由源进程确定。
 - 继续沿用原面板、密钥、节点和受支持的限制。Redis启用且缺少`soo_redis_namespace`时，按面板地址确定命名空间；同一站点必须使用一致地址。soo与soga的Redis数据不兼容，其他主机仍运行soga时不能声称跨两种软件共享限额；脚本无法核验其他主机或不同域名是否为同一面板。
 
-原始文件不改写。生成配置和完整冻结包存放于`/var/lib/soo-migrate-auto/<run-id>/`，权限仅root可读。控制器由systemd托管，SSH断开不会终止它；终端观察器等待实际终态，只有`state=applied`且控制单元成功退出才返回成功。失败时返回具体固定错误原因；发生切换后的失败由原迁移核心逆序回滚，无法确认恢复的状态阻止后续新批次。
+原始文件不改写。生成配置和完整冻结包存放于`/var/lib/soo-migrate-auto/<run-id>/`，权限仅root可读。控制器由systemd托管，SSH断开不会终止它；终端观察器等待实际终态。默认执行只有`state=applied`且控制单元成功退出才返回成功；仅预检的成功状态为`prepared`，状态查询退出0只代表查询完成。失败时返回具体固定错误原因；发生切换后的失败由原迁移核心逆序回滚，无法确认恢复的状态阻止后续新批次。
 
 结果包含实际`run_directory`、`controller`、`transaction`、`plan_sha256`以及适用状态的`apply_command`或`rollback_command`。回滚必须执行结果内的冻结脚本，不能换新版。如果SSH在结果输出前断开，在`/var/lib/soo-migrate-auto/`读取对应目录的`request.json`、`state.json`，确认控制器和模式后，使用该目录冻结包的入口查询：
 
