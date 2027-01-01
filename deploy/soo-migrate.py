@@ -115,12 +115,25 @@ CANCELLED = False
 
 
 class MigrationError(Exception):
-    pass
+    def __init__(self, reason, **diagnostic):
+        super().__init__(reason)
+        self.diagnostic = diagnostic
 
 
-def require(condition, reason):
+def require(condition, reason, **diagnostic):
     if not condition:
-        raise MigrationError(reason)
+        raise MigrationError(reason, **diagnostic)
+
+
+@contextlib.contextmanager
+def failure_context(**labels):
+    # Callers supply fixed labels and validated unit names only. A nested
+    # operation may have identified a more specific failure than its caller.
+    try:
+        yield
+    except Exception as error:
+        error.diagnostic = {**labels, **getattr(error, 'diagnostic', {})}
+        raise
 
 
 def sha(data):
@@ -160,8 +173,10 @@ def file_record(path, limit=MAX_TEXT):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     with os.fdopen(os.open(p, flags), 'rb') as handle:
         first = os.fstat(handle.fileno())
-        require(stat.S_ISREG(first.st_mode) and first.st_uid == 0
-                and not first.st_mode & 0o022 and first.st_nlink == 1, 'file_untrusted')
+        require(stat.S_ISREG(first.st_mode), 'file_untrusted', check='not_regular')
+        require(first.st_uid == 0, 'file_untrusted', check='not_root_owned')
+        require(not first.st_mode & 0o022, 'file_untrusted', check='group_or_other_writable')
+        require(first.st_nlink == 1, 'file_untrusted', check='link_count')
         require(first.st_size <= limit, 'file_too_large')
         data = handle.read(limit + 1)
         last = os.fstat(handle.fileno())
@@ -351,14 +366,15 @@ def source_business_environment(fields, environment):
         if name not in names:
             continue
         name = names[name]
-        require(name not in values, 'source_environment_duplicate_key')
+        label = name if name in SOGA_CONFIG_KEYS else 'unknown'
+        require(name not in values, 'source_environment_duplicate_key', field=label)
         try:
             value = raw.decode('utf-8')
         except UnicodeError:
-            raise MigrationError('source_environment_encoding_invalid') from None
+            raise MigrationError('source_environment_encoding_invalid', field=label) from None
         require(value == value.strip() and not any(ord(c) < 32 or ord(c) == 127
                 or c in ('\x85', '\u2028', '\u2029') for c in value),
-                'source_environment_value_unrepresentable')
+                'source_environment_value_unrepresentable', field=label)
         # Empty is an actual override, not a request to fall back to the file.
         values[name] = value
     return values
@@ -552,9 +568,11 @@ def unit_file_compatible(data, unit, argv):
         require(key in allowed[section] and ((section, key) not in entries or key == 'Environment'),
                 'source_unit_directive_unsupported')
         entries[(section, key)] = value
-    for key in ('After', 'Wants'):
-        require(set(entries.get(('Unit', key), '').split()) <= {'network.target', 'network-online.target'},
-                'source_dependencies_unsupported')
+    after = set(entries.get(('Unit', 'After'), '').split())
+    wants = set(entries.get(('Unit', 'Wants'), '').split())
+    network = {'network.target', 'network-online.target'}
+    require(after <= network | {'nss-lookup.target'}, 'source_dependencies_unsupported', field='After')
+    require(wants <= network, 'source_dependencies_unsupported', field='Wants')
     require(entries.get(('Install', 'WantedBy'), '') in ('', 'multi-user.target'),
             'source_install_semantics_unsupported')
     start = entries.get(('Service', 'ExecStart'), '')
@@ -563,6 +581,7 @@ def unit_file_compatible(data, unit, argv):
     tokens = start.split()
     require(tokens == argv and all(bool(SAFE_PATH.fullmatch(v)) or v in ('-c', '-b', '-w', '-r', '-d')
                                   for v in tokens), 'source_execstart_not_direct')
+    return 'nss-lookup.target' in after
 
 
 def source_start_declaration(properties):
@@ -611,6 +630,11 @@ def sources_equal(expected, actual):
 
 def source_snapshot(unit, process):
     require(bool(UNIT_NAME.fullmatch(unit)), 'source_unit_name_unsupported')
+    with failure_context(stage='inspect_source', source_unit=unit):
+        return inspect_source(unit, process)
+
+
+def inspect_source(unit, process):
     properties = systemd(unit)
     require(properties['Id'] == unit and properties['ActiveState'] == 'active'
             and properties['SubState'] == 'running'
@@ -634,20 +658,24 @@ def source_snapshot(unit, process):
     require(declaration['path'] == process['exe'] and declaration['argv[]'] == ' '.join(argv),
             'source_execstart_process_mismatch')
     env = (PROC / str(process['pid']) / 'environ').read_bytes()
-    unit_record, unit_data = file_record(properties['FragmentPath'])
-    unit_file_compatible(unit_data, unit, argv)
-    binary_record, _ = file_record(process['exe'], MAX_BINARY)
-    running_binary_matches(process['pid'], binary_record)
-    config_record, config_data = file_record(flags['-c'])
-    fields = effective_source_config(config_data, env)
-    verify_source_environment_declaration(unit, properties, config_data, env)
-    node = node_identity(fields)
+    with failure_context(file_role='source_unit'):
+        unit_record, unit_data = file_record(properties['FragmentPath'])
+        after_nss_lookup = unit_file_compatible(unit_data, unit, argv)
+    with failure_context(file_role='source_binary'):
+        binary_record, _ = file_record(process['exe'], MAX_BINARY)
+        running_binary_matches(process['pid'], binary_record)
+    with failure_context(file_role='source_config'):
+        config_record, config_data = file_record(flags['-c'])
+        fields = effective_source_config(config_data, env)
+        verify_source_environment_declaration(unit, properties, config_data, env)
+        node = node_identity(fields)
     extras = []
     for flag, path in flags.items():
         if flag == '-c':
             continue
-        record, data = file_record(path)
-        require(not data, 'source_auxiliary_file_nonempty')
+        with failure_context(file_role='source_auxiliary_' + flag[1:]):
+            record, data = file_record(path)
+            require(not data, 'source_auxiliary_file_nonempty')
         extras.append({'flag': flag, 'file': record})
     listeners = inbound_sockets(process['pid'], node['protocol'])
     require(proc_identity(process['pid']) == process
@@ -658,7 +686,7 @@ def source_snapshot(unit, process):
             'config': config_record, 'unit_file': unit_record, 'auxiliary_files': extras,
             'arguments_sha256': sha(encoded(argv)), 'environment_sha256': sha(env),
             'effective_config_sha256': sha(encoded(fields)),
-            'node': node, 'listeners': listeners}
+            'node': node, 'listeners': listeners, 'after_nss_lookup': after_nss_lookup}
 
 
 def discover_sources():
@@ -881,9 +909,12 @@ def target_environment(fields, data):
 
 
 def unit_bytes(item, binary):
+    after = 'After=network-online.target'
+    if item['source'].get('after_nss_lookup'):
+        after += ' nss-lookup.target'
     unit = '\n'.join([
         '[Unit]', 'Description=soo migrated instance', 'Wants=network-online.target',
-        'After=network-online.target', 'Conflicts=' + item['source']['unit'],
+        after, 'Conflicts=' + item['source']['unit'],
         'Before=' + item['source']['unit'], '', '[Service]', 'Type=exec',
         'User=soo', 'Group=soo', 'WorkingDirectory=' + str(STATE_DIRECTORY),
         'UMask=0077', 'ExecStartPre=' + binary + ' check --config ' + item['target_config'],
@@ -1082,7 +1113,9 @@ def prepare(binary, binary_sha, mapping_path):
                 create_file(inputs / 'soo.env', Path(item['input_environment']['path']).read_bytes())
             create_file(inputs / 'soo.service', unit_bytes(item, str(release / 'soo')))
             tx.intent('check_configuration', name)
-            local_check(tx, binary_data, config_data, account)
+            with failure_context(stage='check_configuration', source_unit=source['unit'],
+                                 file_role='target_config'):
+                local_check(tx, binary_data, config_data, account)
             tx.state['instances'][name] = {'source_touched': False, 'target_touched': False,
                                            'ready': False, 'restored': False}
         require(sources_equal(sources, discover_sources()), 'sources_changed_during_prepare')
@@ -1100,8 +1133,9 @@ def prepare(binary, binary_sha, mapping_path):
         return {'schema_version': 1, 'action': 'prepare', 'state': 'prepared',
                 'transaction': str(directory), 'plan_sha256': tx.state['plan_sha256'],
                 'instances': len(instances), 'retained_resources': tx.state['retained_resources']}
-    except BaseException:
+    except BaseException as error:
         tx.state['state'] = 'prepare_failed'
+        tx.state['diagnostic'] = {'stage': 'preparing', **getattr(error, 'diagnostic', {})}
         tx.save()
         raise
 
@@ -1477,9 +1511,10 @@ def apply_transaction(tx, plan):
         tx.save()
     except BaseException as error:
         tx.state['failure'] = error.args[0] if isinstance(error, MigrationError) else 'apply_interrupted_or_io_error'
+        tx.state['diagnostic'] = {'stage': 'applying', **getattr(error, 'diagnostic', {})}
         tx.save()
         rollback_transaction(tx, plan)
-        raise MigrationError('apply_failed_rolled_back') from None
+        raise MigrationError('apply_failed_rolled_back', **tx.state['diagnostic']) from None
 
 
 @contextlib.contextmanager
@@ -1552,7 +1587,9 @@ def main(argv=None):
     except (MigrationError, OSError, ValueError, KeyError, TypeError, UnicodeError):
         error = sys.exc_info()[1]
         reason = error.args[0] if isinstance(error, MigrationError) else 'local_state_or_io_error'
-        print(json.dumps({'schema_version': 1, 'action': args.action, 'state': 'failed', 'reason': reason}))
+        diagnostic = {'stage': args.action, **getattr(error, 'diagnostic', {})}
+        print(json.dumps({'schema_version': 1, 'action': args.action, 'state': 'failed', 'reason': reason,
+                          'diagnostic': diagnostic}))
         return 1
 
 

@@ -49,7 +49,9 @@ sudo python3 deploy/soo-migrate.py rollback --transaction /var/lib/soo-migrate/T
 
 ## 输出与磁盘契约
 
-每次成功 stdout 为单行 JSON，`schema_version=1`。失败退出码 1，stdout 为 `{schema_version, action, state:"failed", reason}`，`reason` 为固定类别。失败详情还在事务状态中；不会将子进程错误正文回显。CLI 参数语法错误由 argparse 返回退出码 2。
+每次成功 stdout 为单行 JSON，`schema_version=1`。失败退出码 1，保留原 `schema_version, action, state:"failed", reason`，新增 `diagnostic` 对象。CLI 参数语法错误由 argparse 返回退出码 2。
+
+`diagnostic.stage` 标识失败操作，默认使用命令名。检查源服务时为 `inspect_source`，附带已核验的 `source_unit`。可定位时另给 `file_role`、固定接口名 `field` 和失败条件 `check`。例如源单元组或其他用户可写时，仍报 `file_untrusted`，并给出 `file_role=source_unit`、`check=group_or_other_writable`。检查目标配置失败的阶段为 `check_configuration`。不会回显配置值、整行原文、进程环境或子进程输出。已开始的 prepare 或 apply 失败时，同步在事务 `state.json` 中保存诊断。
 
 | action | state | 其余成功字段 |
 | --- | --- | --- |
@@ -62,7 +64,9 @@ sudo python3 deploy/soo-migrate.py rollback --transaction /var/lib/soo-migrate/T
 
 `plan.json` 固定字段：`schema_version, transaction_id, prepared_unix, account, binary, mapping, existing_release, release_directory, target_binary, instances`。`account={uid,gid}`；文件指纹为 `path,sha256,bytes,mode,uid,gid,device,inode`，mode 是整数。`existing_release` 为 null 或 `{directory_device,directory_inode,binary}`。各实例含 `instance,source,node,input_config,input_environment,external_files,ledger,ledger_guards,target_directory,target_config,target_environment,target_unit,target_unit_path,readiness_seconds,unit_sha256`。
 
-`source` 含 `unit,process,properties,binary,config,unit_file,auxiliary_files,arguments_sha256,environment_sha256,effective_config_sha256,node,listeners`。`process={pid,start_ticks,exe}`；`node={scope,protocol,node_id,endpoint_node}`；`listeners` 项为 `transport,family,address_hex,port`，地址是 `/proc/net` 的实际格式。`auxiliary_files` 项为 `{flag,file}`。`properties` 为脚本 `PROPERTIES` 的 systemd show 值，但源 `Environment` 单项只保存其原字符串 UTF-8 字节的 SHA-256，避免声明中的秘密进入 plan；目标校验仍使用原始属性。`NeedDaemonReload` 必须为 `no`。调用方不得自行构造这些字段。
+`source` 含 `unit,process,properties,binary,config,unit_file,auxiliary_files,arguments_sha256,environment_sha256,effective_config_sha256,node,listeners,after_nss_lookup`。`process={pid,start_ticks,exe}`；`node={scope,protocol,node_id,endpoint_node}`；`listeners` 项为 `transport,family,address_hex,port`，地址是 `/proc/net` 的实际格式。`auxiliary_files` 项为 `{flag,file}`。`properties` 为脚本 `PROPERTIES` 的 systemd show 值，但源 `Environment` 单项只保存其原字符串 UTF-8 字节的 SHA-256，避免声明中的秘密进入 plan；目标校验仍使用原始属性。`NeedDaemonReload` 必须为 `no`。调用方不得自行构造这些字段。
+
+源单元 `After` 可含 `network.target`、`network-online.target`、`nss-lookup.target`。仅当最后一项存在时才记录 `after_nss_lookup=true`，并生成 `After=network-online.target nss-lookup.target`。否则保持 `After=network-online.target`。源 `Wants` 仍只接收前两个网络目标，目标单元仍为 `Wants=network-online.target`。不会主动拉起名称解析目标。
 
 `environment_sha256` 为完整原始 environ 字节摘要，在同一 PID 的发现、转换和 apply 比较时保持严格；`effective_config_sha256=SHA256(encoded(effective_fields))`，其中 encoded 为键排序、indent=2、ensure_ascii=True 的 JSON 加末尾 LF。恢复后比较有效配置摘要，不将 PID/Invocation 等运行元数据的改变当成配置漂移。`read_effective_source_config(source)` 重新核对文件记录、进程身份、完整环境摘要及有效配置摘要，再返回有效字段；秘密只进入私有转换文件和原 unit/config 备份，不进入错误类别。缺少新摘要或源属性格式仍为旧版的交易以 `transaction_environment_schema_unsupported` 在任何启停前拒绝，必须使用该交易原版冻结脚本恢复，不用新脚本混读。
 

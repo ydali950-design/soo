@@ -43,12 +43,14 @@ sudo python3 -I -B /ABS/PACKAGE/soo-migrate-auto.py --status /var/lib/soo-migrat
 - SSR 必须显式 `ssr_cid_limit=false`。缺失代表原缺省设备限制开启，不转成按 IP 限制。
 - VMess 必须显式 `vmess_auth_mode=aead`，转换后移除该已确认选择；缺失、`auto` 或 `md5` 拒绝。soo 仅已支持的 AEAD、alterId=0、裸 TCP；面板实际协议参数仍由正常产品与核心就绪检查核验，不宣称完整 soga 协议能力。
 - `random_interval_range` 必须显式 `0`；`log_file_dir` 必须显式空值或 `false`；`domain_sniff` 必须显式空值。原缺省分别为随机同步、文件日志、域名探测，soo 无相同配置功能，省略不能视为禁用。
-- 可以剔除的明确禁用项：`forbidden_bit_torrent=false`，`submit_alive_ip_min_traffic=0`，`submit_traffic_min_traffic=0`，`user_conn_limit/user_tcp_limit/user_speed_limit/node_speed_limit=0`，`sniff_redirect/detect_packet/auto_update/geo_update_enable/access_log_enable=false`，`log_level=info`。仅 VMess 可剔除 `vless=false`。任何其他值拒绝，逐字段记录操作，不输出值。
-- 可剔除的已确认空模板项：`soga_key/nodes/db_host/db_name/db_user/db_password/v2ray_fallback_addr/v2ray_fallback_port/trojan_remote_addr/trojan_remote_port/cert_domain/dns_provider`。仅空值可剔除。非 Trojan 的空 `cert_file/key_file` 可剔除，非空则拒绝，不能将原 TLS 配置静默忽略。Trojan 文件继续按核心验证。
+- **迁移后暂不提供 BT 过滤和在线 IP 流量门槛。** `forbidden_bit_torrent` 仅接受 `true/false`，启用时记录 `disable_bt_filter`。`submit_alive_ip_min_traffic` 只接受非空 ASCII 十进制数字，非零时记录 `disable_online_ip_threshold`。原文件或有效配置任一处开启，就在该实例的 `changes` 和全批 `deferred_features` 中提示。仅在两层都未开启时按 `remove_explicit_inactive_field` 移除显式禁用值。两个字段都不写入 soo 配置。在线 IP 报送门槛与流量计费分开处理。回滚仍使用原 soga 配置。
+- 可以剔除的明确禁用项：`submit_traffic_min_traffic=0`，`user_conn_limit/user_tcp_limit/user_speed_limit/node_speed_limit=0`，`sniff_redirect/detect_packet/auto_update/geo_update_enable/access_log_enable=false`，`log_level=info`。仅 VMess 可剔除 `vless=false`。任何其他值拒绝，逐字段记录操作，不输出值。
+- `soga_key` 是原软件授权码，记录 `remove_source_license` 后移除，不传给 soo。面板密钥 `webapi_key` 保留。原配置及其备份仍按敏感文件保护。
+- 可剔除的已确认空模板项：`nodes/db_host/db_name/db_user/db_password/v2ray_fallback_addr/v2ray_fallback_port/trojan_remote_addr/trojan_remote_port/cert_domain/dns_provider`。仅空值可剔除。非 Trojan 的空 `cert_file/key_file` 可剔除，非空则拒绝，不能将原 TLS 配置静默忽略。Trojan 文件继续按核心验证。
 - 其余只接受 `src/config/flat.rs` 已支持的精确字段；产品 `check` 仍决定值、范围和组合有效性。未知字段即便为空也拒绝。旧 `tunnel_proxy_protocol` 等未证实兼容项不自动推导。
 - 此入口将源有效配置中的 `webapi_key` 写入私有转换文件，不复制整份原进程环境、不自动生成目标环境文件；原文件的 `soo_webapi_key_env/soo_redis_url_env` 仍拒绝。源环境中的精确 soo 扩展键被忽略，不能借此打开 `soo_allow_http_loopback`、更改 `soo_state_database/soo_routes` 或其他目标设置。转换文件和备份仅存本机 root 私有目录，正式安装的 `/etc/soo/<instance>/soo.conf` 沿用核心的 root:soo `0640`，stdout 不打印正文。
 
-两层执行同一组旧功能兼容检查：先检查原文件，再检查合成的有效配置。已实测的 `node_id/webapi_key` 可以由环境覆盖或补齐；其他环境值不能把原文件已开启或缺省开启的未支持功能消解后放行。例如文件 BT=true/环境 false、SSR 缺失 cid 配置/环境 false、VMess 缺省 auto/环境 aead、缺失 domain_sniff/环境空值仍拒绝。环境新增的 `default_dns/routes_url` 等已知但未实现项进入兼容检查，不会被当作元数据丢掉。每个未知接口的完整语义尚未得到验证，不宣称所有 soga 版本和功能可无损替换。
+两层执行同一组旧功能兼容检查。先检查原文件，再检查合成的有效配置。已实测的 `node_id/webapi_key` 可以由环境覆盖或补齐。SSR 缺失 cid 配置而环境写 false、VMess 缺省 auto 而环境写 aead、缺失 domain_sniff 而环境写空值仍拒绝。环境新增的 `default_dns/routes_url` 等已知但未实现项进入兼容检查，不会被当作元数据丢掉。每个未知接口的完整语义尚未得到验证，不宣称所有 soga 版本和功能可无损替换。
 
 转换输出按已解析 key=value 保存。源配置完全不改。原文件能力检查从受保护的读取取得指纹和同份字节，必须与发现快照相等；合成过程通过核心 `read_effective_source_config` 再核同一 PID、原环境摘要、文件记录和有效配置摘要。之后复查全部源快照；核心 prepare 后还将其 plan 中源快照与转换前快照逐项比较，禁止转换和 prepare 之间配置漂移造成错配。conversion 的新增动作 `read_effective_environment_value` 只记录字段名，不含原值或生效值。
 
@@ -71,6 +73,10 @@ sudo python3 -I -B /ABS/PACKAGE/soo-migrate-auto.py --status /var/lib/soo-migrat
 
 stdout 为单行 JSON，公共字段 `schema_version,run_directory,transaction,plan_sha256,controller,state,reason,rollback_command`；尚未建立的值为 null。已冻结 plan 且核心状态允许回滚（applied/applying/rolling_back/rollback_failed）时给 `rollback_command`；无失败原因的 prepared 给 `apply_command`，prepared 不给 rollback，rolled_back 两者均为 null。完整结果另含 `terminal`、`acceptance:"listener_and_panel_sync_only"`。`terminal=true` 要求 controller 已写完成回执且查询时 MainPID=0、控制组及子控制组无进程；`rollback_failed` 或未确认 controller 停止仍为 false，不能当回收完成。状态查询包含 `controller_active_state/controller_sub_state/controller_result/controller_exit_status`。
 
+自动入口在完成整批转换后将 `deferred_features` 写入控制器 `state.json`，stdout 与 `--status` 同步返回。每项为 `{field,action}`，按字段名排序并去重，不附原值。未完成转换时空数组不能证明所有旧功能都能保留。回滚后仍可查询原转换差异。
+
+失败时保留固定 `reason`。控制器的失败回执和状态查询增补 `diagnostic`，其中 `stage` 标明失败操作，`source_unit/file_role/field/check` 按可用信息给出。源文件和有效配置检查分别为 `convert_original` 与 `convert_effective`，未确认的接口名用 `unknown` 表示，避免回显输入正文。提交前失败可直接读取命令输出，此时未必已有控制器目录。
+
 常见固定 reason：
 
 | 情况 | reason |
@@ -78,7 +84,8 @@ stdout 为单行 JSON，公共字段 `schema_version,run_directory,transaction,p
 | 无运行中旧 soga（含已迁移后重复调用） | `no_running_soga` |
 | 自动入口已有未完成 run | `unfinished_run_requires_attention` |
 | 核心已有正在准备/切换/回滚或回滚不完整事务 | `unfinished_transaction_requires_attention` |
-| 旧 BT 禁止开启 | `forbidden_bit_torrent_unsupported` |
+| BT 开关不合法 | `forbidden_bit_torrent_unsupported` |
+| 在线 IP 门槛不符合非负十进制格式 | `submit_alive_ip_min_traffic_unsupported` |
 | SSR 未明确禁用设备限制 | `ssr_cid_limit_explicit_false_required` |
 | VMess 未明确 AEAD | `vmess_auth_mode_explicit_aead_required` |
 | 包内文件与 manifest 摘要不同 | `package_file_sha256_mismatch` |

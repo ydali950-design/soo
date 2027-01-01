@@ -27,6 +27,10 @@ FIXED_ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C', 'LC_ALL': 'C'
 TERMINAL = frozenset(('prepared', 'applied', 'rolled_back', 'failed', 'prepare_failed'))
 UNFINISHED = frozenset(('preparing', 'applying', 'rolling_back', 'rollback_failed'))
 REQUIRED_FILES = frozenset(('soo', 'soo-migrate.py', 'soo-migrate-auto.py'))
+DEFERRED_ACTIONS = {
+    'forbidden_bit_torrent': 'disable_bt_filter',
+    'submit_alive_ip_min_traffic': 'disable_online_ip_threshold',
+}
 # Exact supported flat keys from src/config/flat.rs; the product check remains
 # authoritative for values, ranges, combinations and supported panel features.
 CONFIG_KEYS = frozenset('''type api server_type node_id webapi_url webapi_key
@@ -45,12 +49,14 @@ soo_redis_max_connections_per_user'''.split())
 
 
 class AutoError(Exception):
-    pass
+    def __init__(self, reason, **diagnostic):
+        super().__init__(reason)
+        self.diagnostic = diagnostic
 
 
-def require(value, reason):
+def require(value, reason, **diagnostic):
     if not value:
-        raise AutoError(reason)
+        raise AutoError(reason, **diagnostic)
 
 
 def digest(data):
@@ -63,10 +69,11 @@ def trusted_path(value):
     require(str(path) == value and '..' not in path.parts and '.' not in path.parts, 'path_invalid')
     for parent in [*reversed(path.parents), path]:
         info = parent.lstat()
-        require(not stat.S_ISLNK(info.st_mode) and info.st_uid == 0
-                and not info.st_mode & 0o022, 'path_untrusted')
+        require(not stat.S_ISLNK(info.st_mode), 'path_untrusted', check='symlink')
+        require(info.st_uid == 0, 'path_untrusted', check='not_root_owned')
+        require(not info.st_mode & 0o022, 'path_untrusted', check='group_or_other_writable')
         if parent != path:
-            require(stat.S_ISDIR(info.st_mode), 'path_untrusted')
+            require(stat.S_ISDIR(info.st_mode), 'path_untrusted', check='parent_not_directory')
     return path
 
 
@@ -74,8 +81,11 @@ def read_file(path, limit=MAX_FILE):
     path = trusted_path(str(path))
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK), 'rb') as handle:
         before = os.fstat(handle.fileno())
-        require(stat.S_ISREG(before.st_mode) and before.st_uid == 0 and before.st_nlink == 1
-                and not before.st_mode & 0o022 and before.st_size <= limit, 'file_untrusted')
+        require(stat.S_ISREG(before.st_mode), 'file_untrusted', check='not_regular')
+        require(before.st_uid == 0, 'file_untrusted', check='not_root_owned')
+        require(before.st_nlink == 1, 'file_untrusted', check='link_count')
+        require(not before.st_mode & 0o022, 'file_untrusted', check='group_or_other_writable')
+        require(before.st_size <= limit, 'file_untrusted', check='too_large')
         data = handle.read(limit + 1)
         after = os.fstat(handle.fileno())
     require((before.st_dev, before.st_ino, before.st_mtime_ns, before.st_size)
@@ -233,7 +243,10 @@ def public_result(core, state, controller=None):
         complete = complete and controller['MainPID'] == '0' and not core.cgroup_pids(controller['ControlGroup'])
     value.update(schema_version=1, terminal=current['state'] in TERMINAL and complete,
                  rollback_command=None, apply_command=None,
+                 deferred_features=current.get('deferred_features', []),
                  acceptance='listener_and_panel_sync_only')
+    if current.get('diagnostic'):
+        value['diagnostic'] = current['diagnostic']
     if value['transaction'] and value['plan_sha256']:
         command = [current['python'], '-I', '-B', current['run_directory'] + '/package/soo-migrate.py']
         tail = ['--transaction', value['transaction'], '--plan-sha256', value['plan_sha256']]
@@ -279,14 +292,24 @@ def listen_address(source):
     return str(address)
 
 
-def strip_legacy_fields(fields, changes, protocol):
+def strip_legacy_fields(fields, changes, protocol, known_fields=()):
     def remove(name, permitted, reason):
         if name in fields:
-            require(fields[name] in permitted, reason)
+            require(fields[name] in permitted, reason, field=name)
             del fields[name]
             changes.append({'field': name, 'action': 'remove_explicit_inactive_field'})
-    remove('forbidden_bit_torrent', {'false'}, 'forbidden_bit_torrent_unsupported')
-    remove('submit_alive_ip_min_traffic', {'0'}, 'submit_alive_ip_min_traffic_unsupported')
+    for name, action in DEFERRED_ACTIONS.items():
+        if name not in fields:
+            continue
+        value = fields.pop(name)
+        if name == 'forbidden_bit_torrent':
+            require(value in ('true', 'false'), 'forbidden_bit_torrent_unsupported', field=name)
+            enabled = value == 'true'
+        else:
+            require(value.isascii() and value.isdecimal(),
+                    'submit_alive_ip_min_traffic_unsupported', field=name)
+            enabled = bool(value.strip('0'))
+        changes.append({'field': name, 'action': action if enabled else 'remove_explicit_inactive_field'})
     for name in ('user_conn_limit', 'user_tcp_limit', 'user_speed_limit', 'node_speed_limit',
                  'submit_traffic_min_traffic'):
         remove(name, {'0'}, 'nonzero_legacy_limit_unsupported')
@@ -294,21 +317,26 @@ def strip_legacy_fields(fields, changes, protocol):
         remove(name, {'false'}, 'enabled_legacy_feature_unsupported')
     remove('log_level', {'info'}, 'legacy_log_level_unsupported')
     if 'vless' in fields:
-        require(protocol == 'v2ray', 'vless_field_not_applicable')
+        require(protocol == 'v2ray', 'vless_field_not_applicable', field='vless')
         remove('vless', {'false'}, 'vless_not_supported')
     for name, permitted in (('random_interval_range', {'0'}), ('log_file_dir', {'', 'false'}),
                             ('domain_sniff', {''})):
-        require(name in fields, name + '_explicit_disable_required')
+        require(name in fields, name + '_explicit_disable_required', field=name)
         remove(name, permitted, name + '_unsupported')
     if protocol == 'ssr':
-        require(fields.get('ssr_cid_limit') == 'false', 'ssr_cid_limit_explicit_false_required')
+        require(fields.get('ssr_cid_limit') == 'false', 'ssr_cid_limit_explicit_false_required',
+                field='ssr_cid_limit')
     if protocol == 'v2ray':
-        require(fields.get('vmess_auth_mode') == 'aead', 'vmess_auth_mode_explicit_aead_required')
+        require(fields.get('vmess_auth_mode') == 'aead', 'vmess_auth_mode_explicit_aead_required',
+                field='vmess_auth_mode')
         del fields['vmess_auth_mode']
         changes.append({'field': 'vmess_auth_mode', 'action': 'remove_confirmed_aead_selection'})
+    if 'soga_key' in fields:
+        del fields['soga_key']
+        changes.append({'field': 'soga_key', 'action': 'remove_source_license'})
     # These documented empty template values enable no feature. Nonempty values
     # are deliberately rejected, including credentials for another panel API.
-    for name in ('soga_key', 'nodes', 'db_host', 'db_name', 'db_user', 'db_password',
+    for name in ('nodes', 'db_host', 'db_name', 'db_user', 'db_password',
                  'v2ray_fallback_addr', 'v2ray_fallback_port', 'trojan_remote_addr',
                  'trojan_remote_port', 'cert_domain', 'dns_provider'):
         remove(name, {''}, 'nonempty_template_field_unsupported')
@@ -317,9 +345,12 @@ def strip_legacy_fields(fields, changes, protocol):
             del fields[name]
             changes.append({'field': name, 'action': 'remove_empty_non_tls_path'})
         elif fields.get(name) and protocol != 'trojan':
-            raise AutoError('non_trojan_tls_files_unsupported')
-    require(fields.get('redis_tcp_limit_enable', 'false') == 'false', 'redis_tcp_limit_unsupported')
-    require(set(fields) <= CONFIG_KEYS, 'source_config_field_unsupported')
+            raise AutoError('non_trojan_tls_files_unsupported', field=name)
+    require(fields.get('redis_tcp_limit_enable', 'false') == 'false', 'redis_tcp_limit_unsupported',
+            field='redis_tcp_limit_enable')
+    for name in fields:
+        require(name in CONFIG_KEYS, 'source_config_field_unsupported',
+                field=name if name in known_fields else 'unknown')
 
 
 def convert_config(core, source):
@@ -331,10 +362,19 @@ def convert_config(core, source):
     fields = core.read_effective_source_config(source)
     # Direct node/key override is observed. Other environment values must not
     # erase unsupported features (including unsupported defaults) in the file.
-    strip_legacy_fields(dict(original), [], source['node']['protocol'])
+    original_changes = []
+    with core.failure_context(stage='convert_original', file_role='source_config'):
+        strip_legacy_fields(dict(original), original_changes, source['node']['protocol'], core.SOGA_CONFIG_KEYS)
     changes = [{'field': name, 'action': 'read_effective_environment_value'}
                for name in sorted(fields) if name not in original or fields[name] != original[name]]
-    strip_legacy_fields(fields, changes, source['node']['protocol'])
+    with core.failure_context(stage='convert_effective', file_role='source_config'):
+        strip_legacy_fields(fields, changes, source['node']['protocol'], core.SOGA_CONFIG_KEYS)
+    # An override cannot hide a feature enabled in the original file. Keep
+    # its warning even when the effective value has explicitly disabled it.
+    deferred = {item['field'] for item in original_changes if item['action'] in DEFERRED_ACTIONS.values()}
+    for change in changes:
+        if change['field'] in deferred and change['action'] == 'remove_explicit_inactive_field':
+            change['action'] = DEFERRED_ACTIONS[change['field']]
     require(bool(fields.get('webapi_key')) and 'soo_webapi_key_env' not in fields
             and 'soo_redis_url_env' not in fields, 'automatic_environment_credentials_unsupported')
     if 'ban_private_ip' not in fields:
@@ -350,9 +390,10 @@ def convert_config(core, source):
               'redis_ip_limit_db', 'redis_ip_limit_tls', 'redis_ip_limit_expiry'}
     ip_key = 'redis_ip_limit_enable' if new_ip & set(fields) else 'redis_enable'
     for key in (ip_key, 'redis_speed_limit_enable', 'redis_tcp_limit_enable'):
-        require(fields.get(key, 'false') in ('true', 'false'), 'redis_switch_invalid')
+        require(fields.get(key, 'false') in ('true', 'false'), 'redis_switch_invalid', field=key)
     max_connections = fields.get('soo_redis_max_connections_per_user', '0')
-    require(max_connections.isascii() and max_connections.isdecimal(), 'redis_connection_limit_invalid')
+    require(max_connections.isascii() and max_connections.isdecimal(), 'redis_connection_limit_invalid',
+            field='soo_redis_max_connections_per_user')
     enabled = fields.get(ip_key, 'false') == 'true' or fields.get('redis_speed_limit_enable', 'false') == 'true' or int(max_connections) > 0
     if enabled and 'soo_redis_namespace' not in fields:
         fields['soo_redis_namespace'] = 'soo-' + digest(fields['webapi_url'].rstrip('/').encode())[:60]
@@ -369,6 +410,12 @@ def failure_reason(error, core):
         if isinstance(reason, str) and re.fullmatch(r'[a-z0-9_]+', reason):
             return reason
     return 'local_state_or_io_error'
+
+
+def deferred_features(report):
+    selected = {change['field'] for item in report for change in item['changes']
+                if change['action'] == DEFERRED_ACTIONS.get(change['field'])}
+    return [{'field': key, 'action': DEFERRED_ACTIONS[key]} for key in sorted(selected)]
 
 
 def transaction_directories(core):
@@ -391,7 +438,8 @@ def controller_work(core, directory, request, state):
         namespaces, panels = {}, {}
         for source in sources:
             name = 'node-' + str(source['node']['node_id']) + '-' + source['node']['scope'][:16]
-            data, changes, redis_enabled = convert_config(core, source)
+            with core.failure_context(stage='convert_source', source_unit=source['unit']):
+                data, changes, redis_enabled = convert_config(core, source)
             fields = core.flat_config(data)
             if redis_enabled:
                 panel = core.panel_endpoint(fields['webapi_url'], 0)
@@ -404,6 +452,7 @@ def controller_work(core, directory, request, state):
             rows.append({'source_unit': source['unit'], 'instance': name, 'config': str(config), 'environment_file': None})
             report.append({'source_unit': source['unit'], 'instance': name, 'changes': changes,
                            'redis_isolated_from_soga': redis_enabled})
+        state['deferred_features'] = deferred_features(report)
         core.create_file(directory / 'conversion.json', core.encoded({'schema_version': 1, 'instances': report}))
         mapping = directory / 'mapping.json'
         core.create_file(mapping, core.encoded({'schema_version': 1, 'instances': rows}))
@@ -430,6 +479,7 @@ def controller_work(core, directory, request, state):
         return 0
     except BaseException as error:
         state['reason'] = failure_reason(error, core)
+        state['diagnostic'] = {'stage': state['state'], **getattr(error, 'diagnostic', {})}
         if previous is not None and not state.get('transaction'):
             created = transaction_directories(core) - previous
             if len(created) == 1:
@@ -451,6 +501,7 @@ def execute_controller(directory, request_sha):
             return controller_work(core, directory, request, state)
     except BaseException as error:
         state.update(state='failed', reason=failure_reason(error, core), controller_completed=True)
+        state['diagnostic'] = {'stage': 'controller', **getattr(error, 'diagnostic', {})}
         save(core, directory, state)
         return 1
 
@@ -547,7 +598,9 @@ def main(argv=None):
         if isinstance(error, AutoError) or (type(error).__module__ == 'soo_migrate_frozen' and type(error).__name__ == 'MigrationError'):
             if error.args and isinstance(error.args[0], str) and re.fullmatch(r'[a-z0-9_]+', error.args[0]):
                 reason = error.args[0]
-        print(json.dumps({'schema_version': 1, 'state': 'failed', 'reason': reason, 'run_directory': args.status,
+        diagnostic = {'stage': 'status' if args.status else 'submit', **getattr(error, 'diagnostic', {})}
+        print(json.dumps({'schema_version': 1, 'state': 'failed', 'reason': reason, 'diagnostic': diagnostic,
+                          'run_directory': args.status, 'deferred_features': [],
                           'transaction': None, 'plan_sha256': None, 'controller': None, 'rollback_command': None}))
         return 1
 
