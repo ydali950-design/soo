@@ -506,3 +506,4 @@
 - DNS缓存0边界实测完成：固定soga3.2.0，上游TTL1秒，595秒仍1次查询，605.216秒增至2次，三个全新客户端均回显成功，原4/6未变。集成0按默认10分钟处理；不把探针称为精确测得600秒。DNS答案归属和异步系统解析已集成，原始路径及hash保留私有证据。
 - Linux迁移helper首次：environment通过、352项转换通过、25项回滚通过；新network helper在模拟ExecStart与真实holder进程exe不一致处失败。未触及产品服务，原4/6不变。正在修正模拟快照声明并重跑，不能将此批称为全通过。
 - 修正后固定cbe13ff：Linux environment、352项转换、25项回滚、118项网络迁移helper全部通过，原4/6保持。真实systemd新增两个网络case已静审集成；root发现路由fixture缺少默认直连，另提交补齐后再执行。固定cbe13ff的Linux纯编译run53287431781进行中，产品源未因后续harness/文档变动。
+- cbe13ff纯编译已成功；最终Linux隔离默认291过1失败47忽略，唯一lib错误为encrypted_transports_verify_the_host_and_use_it_for_sni在dns.rs:1329收到ConnectionClosed，6.3正在基于实际日志定位，未标通过。26项Redis/TCP、3项Mihomo协议互通及黑洞回归已通过，恢复/端口/更新及公网DNS后续运行。root最新fmt及全目标Clippy通过。380ac62迁移包产品SHA9c7445cdec975320f2f3c410c3509e326068e7988dbc76cb17c37d90a871f971仅内部测试，未发布。
