@@ -132,6 +132,7 @@ pub struct NetworkResources {
 }
 impl NetworkResources {
     pub async fn load(config: &Config) -> Result<(Self, Arc<NetworkPolicy>), Error> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let client = reqwest::Client::builder()
             .no_proxy()
             .connect_timeout(Duration::from_secs(5))

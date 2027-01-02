@@ -338,9 +338,24 @@ fn valid_secret_source(value: &Option<String>, env: &str) -> bool {
 
 pub fn read_limited(path: &Path, limit: usize) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .map_err(|_| Error::ConfigRead)?
-        .take(limit as u64 + 1)
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Opening a FIFO must not strand a blocking worker during reload/shutdown.
+    // Check the opened handle, not only the path, to avoid a replacement race.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|_| Error::ConfigRead)?;
+    let metadata = file.metadata().map_err(|_| Error::ConfigRead)?;
+    if !metadata.is_file() {
+        return Err(Error::ConfigRead);
+    }
+    if metadata.len() > limit as u64 {
+        return Err(Error::Config);
+    }
+    file.take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| Error::ConfigRead)?;
     if bytes.len() > limit {

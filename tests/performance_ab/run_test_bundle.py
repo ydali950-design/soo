@@ -357,7 +357,8 @@ def main():
     for key in list(environment):
         if key.startswith("SOO_"):
             environment.pop(key)
-    resource_keys = ("SOO_TEST_MIHOMO", "SOO_TEST_REDIS_URL", "SOO_TEST_REDIS_TIMEOUT_MS")
+    resource_keys = ("SOO_TEST_MIHOMO", "SOO_TEST_REDIS_URL", "SOO_TEST_REDIS_TIMEOUT_MS",
+                     "SOO_TEST_DOH", "SOO_TEST_DOT", "SOO_TEST_DNS_NAME")
     if args.ignored:
         for key in resource_keys:
             if key in os.environ:

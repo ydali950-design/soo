@@ -18,8 +18,9 @@ crc32fast = "1"
 fs2 = "0.4"
 hex = "0.4"
 hmac = "0.12"
-hickory-resolver = { version = "0.26.4", default-features = false, features = ["tokio", "tls-aws-lc-rs", "https-aws-lc-rs", "webpki-roots"] }
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["tokio", "system-config", "tls-aws-lc-rs", "https-aws-lc-rs", "webpki-roots"] }
 ipnet = { version = "2", features = ["serde"] }
+libc = "0.2"
 md-5 = "0.10"
 rand = "0.9"
 prost = "0.14.6"

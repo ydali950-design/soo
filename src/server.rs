@@ -25,7 +25,7 @@ use tokio::{
     net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
     task::{JoinHandle, JoinSet},
-    time::{Instant, timeout},
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
@@ -339,14 +339,16 @@ async fn connection(
         match (channel, transport) {
             (Channel::Tcp(mut stream), Transport::Tcp) => {
                 let (outbound, dns) = select(&state, &destination, Transport::Tcp, &lease)?;
-                let mut upstream = timeout(
-                    Duration::from_secs(config.connect_timeout_secs),
+                let deadline = Instant::now() + Duration::from_secs(config.connect_timeout_secs);
+                let mut upstream = timeout_at(
+                    deadline,
                     connect_tcp(
                         &outbound,
                         &destination,
                         &lease,
                         config.block_private_addresses,
                         &dns,
+                        deadline,
                     ),
                 )
                 .await
@@ -531,6 +533,7 @@ async fn resolve(
     lease: &Lease,
     private: bool,
     dns: &crate::dns::DnsResolver,
+    deadline: Instant,
 ) -> Result<Vec<SocketAddr>, Error> {
     if out.target.port == 0 || lease.user.policy.forbidden_ports.contains(&out.target.port) {
         return Err(Error::Policy);
@@ -546,7 +549,7 @@ async fn resolve(
             if !protocol::valid_domain(name) {
                 return Err(Error::Protocol);
             }
-            dns.lookup(name)
+            dns.lookup_with_budget(name, deadline.saturating_duration_since(Instant::now()))
                 .await
                 .map_err(|_| Error::Destination)?
                 .into_iter()
@@ -591,8 +594,9 @@ async fn connect_tcp(
     lease: &Lease,
     private: bool,
     dns: &crate::dns::DnsResolver,
+    deadline: Instant,
 ) -> Result<TcpStream, Error> {
-    for remote in resolve(out, original, lease, private, dns).await? {
+    for remote in resolve(out, original, lease, private, dns, deadline).await? {
         let attempt = async {
             let socket = if remote.is_ipv4() {
                 TcpSocket::new_v4()?
@@ -861,14 +865,16 @@ async fn udp(
             activity.touch();
             reap_udp_targets(&mut sockets, target_idle).await;
             let (out, dns) = select(state, &frame.destination, Transport::Udp, lease)?;
-            let remotes = timeout(
-                Duration::from_secs(config.connect_timeout_secs),
+            let deadline = Instant::now() + Duration::from_secs(config.connect_timeout_secs);
+            let remotes = timeout_at(
+                deadline,
                 resolve(
                     &out,
                     &frame.destination,
                     lease,
                     config.block_private_addresses,
                     &dns,
+                    deadline,
                 ),
             )
             .await
