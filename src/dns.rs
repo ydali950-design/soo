@@ -3,7 +3,7 @@
 
 use crate::geo::{GeoData, GeoSite};
 use hickory_resolver::{
-    ConnectionProvider, PoolContext, Resolver,
+    ConnectionProvider, Hosts, PoolContext, Resolver,
     config::{
         ConnectionConfig, NameServerConfig, ProtocolConfig, ResolveHosts, ResolverConfig,
         ServerOrderingStrategy,
@@ -15,7 +15,7 @@ use hickory_resolver::{
         xfer::{DnsExchange, DnsHandle, DnsMultiplexer, DnsResponseStream, FirstAnswer},
     },
     proto::{
-        op::{DnsRequest, DnsRequestOptions, DnsResponse},
+        op::{DnsRequest, DnsRequestOptions, DnsResponse, Query},
         rr::{DNSClass, Name, RData, Record, RecordType},
     },
 };
@@ -34,7 +34,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::Mutex as AsyncMutex,
+    sync::{Mutex as AsyncMutex, OnceCell},
     time::{Instant as Deadline, timeout, timeout_at},
 };
 
@@ -106,6 +106,7 @@ pub struct DnsResolver {
     rules: Vec<RuleGroup>,
     cache_time: Duration,
     cache: Mutex<HashMap<String, CachedAnswer>>,
+    system: SystemResolver,
 }
 
 struct CachedAnswer {
@@ -201,6 +202,7 @@ impl DnsResolver {
             rules,
             cache_time,
             cache: Mutex::new(HashMap::new()),
+            system: SystemResolver::default(),
         })
     }
 
@@ -240,11 +242,11 @@ impl DnsResolver {
         {
             // A matching rule is authoritative; failure never changes its resolver policy.
             rule.group
-                .lookup(&name, self.cache_time, deadline, false)
+                .lookup(&name, self.cache_time, deadline, false, &self.system)
                 .await?
         } else {
             self.default
-                .lookup(&name, self.cache_time, deadline, true)
+                .lookup(&name, self.cache_time, deadline, true, &self.system)
                 .await?
         };
         if !self.cache_time.is_zero() {
@@ -300,6 +302,7 @@ impl Group {
         cache_time: Duration,
         deadline: Deadline,
         fallback: bool,
+        system: &SystemResolver,
     ) -> Result<Vec<IpAddr>, DnsError> {
         // Keep time for every configured backup, including the system resolver
         // for the default group. Fast failures leave their unused time available.
@@ -311,16 +314,14 @@ impl Group {
                 break;
             }
             if let Ok(addresses) = upstream
-                .lookup(name, self.strategy, cache_time, now + slice)
+                .lookup(name, self.strategy, cache_time, now + slice, system)
                 .await
             {
                 return Ok(addresses);
             }
         }
         if fallback && deadline > Deadline::now() {
-            return timeout_at(deadline, system_lookup(name, self.strategy))
-                .await
-                .map_err(|_| DnsError::ResolutionFailed)?;
+            return system.lookup(name, self.strategy, deadline).await;
         }
         Err(DnsError::ResolutionFailed)
     }
@@ -401,7 +402,12 @@ impl Upstream {
         })
     }
 
-    async fn prepare(&self, cache_time: Duration) -> Result<Resolver<DnsProvider>, DnsError> {
+    async fn prepare(
+        &self,
+        cache_time: Duration,
+        deadline: Deadline,
+        system: &SystemResolver,
+    ) -> Result<Resolver<DnsProvider>, DnsError> {
         let mut slot = self.resolver.lock().await;
         if let Some(cached) = slot.as_ref()
             && cached
@@ -413,7 +419,15 @@ impl Upstream {
         let literal = self.host.parse::<IpAddr>().ok();
         let addresses = match literal {
             Some(ip) => vec![ip],
-            None => system_lookup(&self.host, DnsStrategy::Ipv4First).await?,
+            None => {
+                // Leave time for the actual upstream request if one family
+                // of the bootstrap lookup does not reply.
+                let now = Deadline::now();
+                let bootstrap = now + deadline.saturating_duration_since(now) / 2;
+                system
+                    .lookup(&self.host, DnsStrategy::Ipv4First, bootstrap)
+                    .await?
+            }
         };
         let config = ResolverConfig::from_name_servers(
             addresses
@@ -447,37 +461,134 @@ impl Upstream {
         strategy: DnsStrategy,
         cache_time: Duration,
         deadline: Deadline,
+        system: &SystemResolver,
     ) -> Result<Vec<IpAddr>, DnsError> {
-        let resolver = timeout_at(deadline, self.prepare(cache_time))
+        let resolver = timeout_at(deadline, self.prepare(cache_time, deadline, system))
             .await
             .map_err(|_| DnsError::ResolutionFailed)??;
-        if Deadline::now() >= deadline {
+        let name = Name::from_ascii(format!("{name}.")).map_err(|_| DnsError::InvalidName)?;
+        lookup_families(&resolver, name, strategy, deadline).await
+    }
+}
+
+/// Snapshot hosts and resolver configuration lazily per generation on the
+/// blocking pool. Network lookups use async DNS, without invoking libc NSS.
+#[derive(Default)]
+struct SystemResolver {
+    snapshot: OnceCell<SystemSnapshot>,
+}
+
+struct SystemSnapshot {
+    hosts: Hosts,
+    resolver: Option<Resolver<DnsProvider>>,
+}
+
+impl SystemSnapshot {
+    fn load() -> Self {
+        // Never substitute public resolvers if the system has no nameservers.
+        // Keep hosts usable even without a valid resolv.conf.
+        let hosts = Hosts::from_system().unwrap_or_default();
+        let resolver = Resolver::builder(DnsProvider::default())
+            .ok()
+            .and_then(|mut builder| {
+                let options = builder.options_mut();
+                options.use_hosts_file = ResolveHosts::Never;
+                options.cache_size = 0;
+                options.preserve_intermediates = true;
+                builder.build().ok()
+            });
+        Self { hosts, resolver }
+    }
+}
+
+impl SystemResolver {
+    async fn lookup(
+        &self,
+        name: &str,
+        strategy: DnsStrategy,
+        deadline: Deadline,
+    ) -> Result<Vec<IpAddr>, DnsError> {
+        let now = Deadline::now();
+        if now >= deadline {
             return Err(DnsError::ResolutionFailed);
         }
-        let name = Name::from_ascii(format!("{name}.")).map_err(|_| DnsError::InvalidName)?;
-        // Time each family independently. Timing out the entire join loses an
-        // already completed lookup when its sibling never replies.
-        let family = async |ty| {
-            let answer = timeout_at(deadline, resolver.lookup(name.clone(), ty))
-                .await
-                .ok()?
-                .ok()?;
-            Some((ty, answer))
-        };
-        let (first, second) = match strategy {
-            DnsStrategy::Ipv4Only => (family(RecordType::A).await, None),
-            DnsStrategy::Ipv6Only => (family(RecordType::AAAA).await, None),
-            DnsStrategy::Ipv4First => tokio::join!(family(RecordType::A), family(RecordType::AAAA)),
-            DnsStrategy::Ipv6First => tokio::join!(family(RecordType::AAAA), family(RecordType::A)),
-        };
-        ordered_addresses(
-            first
-                .iter()
-                .chain(&second)
-                .flat_map(|(ty, answer)| matching_addresses(&name, *ty, answer.answers())),
-            strategy,
+        let deadline = deadline.min(now + QUERY_TIMEOUT);
+        let snapshot = timeout_at(
+            deadline,
+            self.snapshot
+                .get_or_try_init(|| tokio::task::spawn_blocking(SystemSnapshot::load)),
         )
+        .await
+        .map_err(|_| DnsError::ResolutionFailed)?
+        .map_err(|_| DnsError::ResolutionFailed)?;
+        let name = Name::from_ascii(name).map_err(|_| DnsError::InvalidName)?;
+        // An exact hosts entry is authoritative, even if it only has one
+        // address family. Do not leak the missing family to a DNS server.
+        let types = match strategy {
+            DnsStrategy::Ipv6First | DnsStrategy::Ipv6Only => [RecordType::AAAA, RecordType::A],
+            _ => [RecordType::A, RecordType::AAAA],
+        };
+        let entries = types.map(|ty| {
+            snapshot
+                .hosts
+                .lookup_static_host(&Query::query(name.clone(), ty))
+        });
+        if entries.iter().any(Option::is_some) {
+            return ordered_addresses(
+                entries
+                    .iter()
+                    .flatten()
+                    .flat_map(|answer| answer.answers())
+                    .filter_map(|record| record.data.ip_addr()),
+                strategy,
+            );
+        }
+        let resolver = snapshot
+            .resolver
+            .as_ref()
+            .ok_or(DnsError::ResolutionFailed)?;
+        lookup_families(resolver, name, strategy, deadline).await
     }
+}
+
+async fn lookup_families(
+    resolver: &Resolver<DnsProvider>,
+    name: Name,
+    strategy: DnsStrategy,
+    deadline: Deadline,
+) -> Result<Vec<IpAddr>, DnsError> {
+    if Deadline::now() >= deadline {
+        return Err(DnsError::ResolutionFailed);
+    }
+    // Time each family independently. Timing out the entire join loses an
+    // already completed lookup when its sibling never replies.
+    let family = async |ty| {
+        let answer = timeout_at(deadline, resolver.lookup(name.clone(), ty))
+            .await
+            .ok()?
+            .ok()?;
+        // Configured upstreams take an absolute name. For relative
+        // system lookups Hickory may apply a resolv.conf search suffix.
+        let owner = if name.is_fqdn() {
+            name.clone()
+        } else {
+            answer.message().queries.first()?.name().clone()
+        };
+        Some((ty, owner, answer))
+    };
+    let (first, second) = match strategy {
+        DnsStrategy::Ipv4Only => (family(RecordType::A).await, None),
+        DnsStrategy::Ipv6Only => (family(RecordType::AAAA).await, None),
+        DnsStrategy::Ipv4First => tokio::join!(family(RecordType::A), family(RecordType::AAAA)),
+        DnsStrategy::Ipv6First => tokio::join!(family(RecordType::AAAA), family(RecordType::A)),
+    };
+    ordered_addresses(
+        first
+            .iter()
+            .chain(&second)
+            .flat_map(|(ty, owner, answer)| matching_addresses(owner, *ty, answer.answers())),
+        strategy,
+    )
 }
 
 /// Hickory can return the entire ANSWER section once any record matches.
@@ -681,14 +792,6 @@ async fn doh_query(
     Ok(answer)
 }
 
-async fn system_lookup(name: &str, strategy: DnsStrategy) -> Result<Vec<IpAddr>, DnsError> {
-    let addresses = timeout(QUERY_TIMEOUT, tokio::net::lookup_host((name, 0)))
-        .await
-        .map_err(|_| DnsError::ResolutionFailed)?
-        .map_err(|_| DnsError::ResolutionFailed)?;
-    ordered_addresses(addresses.map(|address| address.ip()), strategy)
-}
-
 fn ordered_addresses(
     addresses: impl IntoIterator<Item = IpAddr>,
     strategy: DnsStrategy,
@@ -833,14 +936,160 @@ mod tests {
     use hickory_resolver::{
         TlsConfig,
         proto::{
-            op::{Message, Query},
+            op::Message,
             rr::rdata::{A, AAAA, CNAME},
         },
     };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
+        net::{TcpListener, UdpSocket},
     };
+
+    #[tokio::test]
+    async fn system_hosts_work_without_nameservers_and_keep_the_requested_family() {
+        let mut hosts = Hosts::default();
+        hosts
+            .read_hosts_conf(
+                &b"192.0.2.31 local.example.test v4.example.test\n2001:db8::1 local.example.test\n"
+                    [..],
+            )
+            .unwrap();
+        let system = SystemResolver {
+            snapshot: OnceCell::new_with(Some(SystemSnapshot {
+                hosts,
+                resolver: None,
+            })),
+        };
+        let deadline = Deadline::now() + QUERY_TIMEOUT;
+        assert_eq!(
+            system
+                .lookup("local.example.test", DnsStrategy::Ipv6First, deadline)
+                .await
+                .unwrap(),
+            vec![
+                "2001:db8::1".parse::<IpAddr>().unwrap(),
+                IpAddr::from([192, 0, 2, 31])
+            ]
+        );
+        for name in ["v4.example.test", "absent.example.test"] {
+            assert_eq!(
+                system.lookup(name, DnsStrategy::Ipv6Only, deadline).await,
+                Err(DnsError::ResolutionFailed)
+            );
+        }
+    }
+
+    fn inject_system_dns(resolver: &DnsResolver, socket: &UdpSocket) {
+        let addr = socket.local_addr().unwrap();
+        let mut udp = ConnectionConfig::udp();
+        udp.port = addr.port();
+        let config = ResolverConfig::from_parts(
+            None,
+            vec![Name::from_ascii("example.test.").unwrap()],
+            vec![NameServerConfig::new(addr.ip(), true, vec![udp])],
+        );
+        let mut builder = Resolver::builder_with_config(config, DnsProvider::default());
+        let opts = builder.options_mut();
+        opts.attempts = 1;
+        opts.ndots = 1;
+        opts.use_hosts_file = ResolveHosts::Never;
+        assert!(
+            resolver
+                .system
+                .snapshot
+                .set(SystemSnapshot {
+                    hosts: Hosts::default(),
+                    resolver: Some(builder.build().unwrap()),
+                })
+                .is_ok()
+        );
+    }
+
+    async fn answer_v4_only(socket: &UdpSocket, expected: &str, ip: A, dual: bool) {
+        let mut buffer = [0; 4096];
+        let mut types = vec![RecordType::A];
+        if dual {
+            types.push(RecordType::AAAA);
+        }
+        while !types.is_empty() {
+            let (len, peer) = socket.recv_from(&mut buffer).await.unwrap();
+            let request = Message::from_vec(&buffer[..len]).unwrap();
+            let question = &request.queries[0];
+            assert_eq!(question.name().to_string(), expected);
+            let ty = question.query_type();
+            types.remove(types.iter().position(|&t| t == ty).unwrap());
+            if ty == RecordType::AAAA {
+                continue;
+            }
+            let mut reply = Message::response(request.metadata.id, request.metadata.op_code);
+            reply.metadata.recursion_available = true;
+            reply.add_query(question.clone());
+            reply.add_answer(Record::from_rdata(question.name().clone(), 1, RData::A(ip)));
+            socket
+                .send_to(&reply.to_vec().unwrap(), peer)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn async_system_fallback_keeps_ipv4_after_search_and_silent_aaaa() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let system = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let config = DnsConfig {
+            default_dns: vec![silent.local_addr().unwrap().to_string()],
+            ..DnsConfig::default()
+        };
+        let resolver = DnsResolver::new(config, None, Arc::new(GeoData::default())).unwrap();
+        inject_system_dns(&resolver, &system);
+        let lookup = resolver.lookup_with_budget("host", Duration::from_secs(1));
+        let serve = answer_v4_only(&system, "host.example.test.", A::new(192, 0, 2, 45), true);
+        let (result, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(lookup, serve)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), vec![IpAddr::from([192, 0, 2, 45])]);
+        timeout(Duration::from_secs(1), silent.recv_from(&mut [0; 512]))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn system_bootstrap_leaves_time_for_the_actual_upstream_after_silent_aaaa() {
+        let system = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let yaml = format!(
+            "'resolver.example.test:{}': ['*']",
+            upstream.local_addr().unwrap().port()
+        );
+        let config = DnsConfig {
+            strategy: DnsStrategy::Ipv4Only,
+            ..DnsConfig::default()
+        };
+        let resolver = DnsResolver::new(config, Some(&yaml), Arc::new(GeoData::default())).unwrap();
+        inject_system_dns(&resolver, &system);
+        let lookup = resolver.lookup_with_budget("host.example.test", Duration::from_secs(1));
+        let bootstrap = answer_v4_only(
+            &system,
+            "resolver.example.test.",
+            A::new(127, 0, 0, 1),
+            true,
+        );
+        let serve = answer_v4_only(
+            &upstream,
+            "host.example.test.",
+            A::new(192, 0, 2, 46),
+            false,
+        );
+        let (result, (), ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(lookup, bootstrap, serve)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), vec![IpAddr::from([192, 0, 2, 46])]);
+    }
 
     #[test]
     fn delivery_rejects_wrong_class_family_and_ambiguous_aliases() {
