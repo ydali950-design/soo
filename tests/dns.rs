@@ -1,0 +1,604 @@
+use hickory_resolver::proto::{
+    op::{Message, ResponseCode},
+    rr::{RData, Record, RecordType, rdata::A, rdata::AAAA},
+};
+use soo::{
+    dns::{DnsConfig, DnsError, DnsResolver, DnsStrategy},
+    geo::GeoData,
+};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, UdpSocket},
+    task::JoinHandle,
+};
+
+struct DnsFixture {
+    address: SocketAddr,
+    queries: Arc<Mutex<Vec<(String, RecordType)>>>,
+    fail: Arc<AtomicBool>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for DnsFixture {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl DnsFixture {
+    async fn udp(last: u8) -> Self {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let fail = Arc::new(AtomicBool::new(false));
+        let (recorded, failure) = (queries.clone(), fail.clone());
+        let task = tokio::spawn(async move {
+            let mut buffer = [0; 4096];
+            loop {
+                let (size, peer) = socket.recv_from(&mut buffer).await.unwrap();
+                let answer = response(&buffer[..size], last, &recorded, &failure);
+                socket.send_to(&answer, peer).await.unwrap();
+            }
+        });
+        Self {
+            address,
+            queries,
+            fail,
+            task,
+        }
+    }
+
+    async fn tcp(last: u8) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let fail = Arc::new(AtomicBool::new(false));
+        let (recorded, failure) = (queries.clone(), fail.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (recorded, failure) = (recorded.clone(), failure.clone());
+                tokio::spawn(async move {
+                    while let Ok(size) = stream.read_u16().await {
+                        let mut request = vec![0; usize::from(size)];
+                        if stream.read_exact(&mut request).await.is_err() {
+                            break;
+                        }
+                        let answer = response(&request, last, &recorded, &failure);
+                        if stream.write_u16(answer.len() as u16).await.is_err()
+                            || stream.write_all(&answer).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            address,
+            queries,
+            fail,
+            task,
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.queries.lock().unwrap().len()
+    }
+}
+
+fn response(
+    bytes: &[u8],
+    last: u8,
+    queries: &Mutex<Vec<(String, RecordType)>>,
+    fail: &AtomicBool,
+) -> Vec<u8> {
+    let request = Message::from_vec(bytes).unwrap();
+    let mut answer = Message::response(request.metadata.id, request.metadata.op_code);
+    answer.metadata.recursion_desired = request.metadata.recursion_desired;
+    answer.metadata.recursion_available = true;
+    answer.edns = request.edns.clone();
+    if fail.load(Ordering::SeqCst) {
+        answer.metadata.response_code = ResponseCode::ServFail;
+    }
+    for query in request.queries {
+        queries
+            .lock()
+            .unwrap()
+            .push((query.name().to_string(), query.query_type()));
+        if !fail.load(Ordering::SeqCst) {
+            let data = match query.query_type() {
+                RecordType::A => Some(RData::A(A(Ipv4Addr::new(192, 0, 2, last)))),
+                RecordType::AAAA => Some(RData::AAAA(AAAA(Ipv6Addr::new(
+                    0x2001,
+                    0xdb8,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    u16::from(last),
+                )))),
+                _ => None,
+            };
+            if let Some(data) = data {
+                answer.add_answer(Record::from_rdata(query.name().clone(), 1, data));
+            }
+        }
+        answer.add_query(query);
+    }
+    answer.to_vec().unwrap()
+}
+
+fn config(addresses: Vec<String>) -> DnsConfig {
+    DnsConfig {
+        default_dns: addresses,
+        strategy: DnsStrategy::Ipv4Only,
+        cache_time_minutes: 0,
+    }
+}
+
+fn resolver(config: DnsConfig, yaml: Option<&str>) -> DnsResolver {
+    DnsResolver::new(config, yaml, Arc::new(GeoData::default())).unwrap()
+}
+
+fn rejected(config: DnsConfig, yaml: Option<&str>) -> DnsError {
+    match DnsResolver::new(config, yaml, Arc::new(GeoData::default())) {
+        Ok(_) => panic!("invalid DNS configuration accepted"),
+        Err(error) => error,
+    }
+}
+
+#[test]
+fn defaults_and_exact_configuration_keys() {
+    let parsed: DnsConfig = serde_json::from_str("{}").unwrap();
+    assert_eq!(parsed.strategy, DnsStrategy::Ipv4First);
+    assert_eq!(parsed.cache_time_minutes, 10);
+    assert!(parsed.default_dns.is_empty());
+    assert!(serde_json::from_str::<DnsConfig>(r#"{"strategy":"IPv4First"}"#).is_err());
+    assert!(serde_json::from_str::<DnsConfig>(r#"{"default_dns":"127.0.0.1"}"#).is_err());
+    assert!(serde_json::from_str::<DnsConfig>(r#"{"unknown":1}"#).is_err());
+    let overflow = DnsConfig {
+        cache_time_minutes: u64::MAX,
+        ..DnsConfig::default()
+    };
+    assert_eq!(rejected(overflow, None), DnsError::InvalidConfig);
+}
+
+#[test]
+fn address_formats_are_compiled_without_network_io() {
+    for address in [
+        "192.0.2.53",
+        "resolver.example.invalid",
+        "resolver.example.invalid:5353",
+        "[2001:db8::53]:5353",
+        "2001:db8::53",
+        "tcp://resolver.example.invalid:5353",
+        "tcp-tls://resolver.example.invalid:8853",
+        "https://resolver.example.invalid:4443/custom-query",
+    ] {
+        resolver(config(vec![address.to_owned()]), None);
+    }
+    for address in [
+        "",
+        "udp://192.0.2.53",
+        "tls://192.0.2.53",
+        "http://resolver.example.invalid/dns-query",
+        "tcp://192.0.2.53:0",
+        "tcp://192.0.2.53/path",
+        "tcp://192.0.2.53?query=value",
+        "https://user:secret@resolver.example.invalid/dns-query",
+        "https://resolver.example.invalid/dns-query#fragment",
+        "tcp://bad name",
+    ] {
+        let error = rejected(config(vec![address.to_owned()]), None);
+        assert_eq!(error, DnsError::InvalidAddress);
+        assert_eq!(error.to_string(), "dns_invalid_address");
+    }
+}
+
+#[test]
+fn yaml_rejects_ambiguity_and_unsupported_rules() {
+    for text in [
+        "[]",
+        "1: []",
+        "'192.0.2.53': []\n'192.0.2.53': []",
+        "'192.0.2.53': {rules: ['*'], unknown: true}",
+        "'192.0.2.53': {strategy: ipv4_first}",
+        "'192.0.2.53': {rules: '*'}",
+        "'192.0.2.53': !tag ['*']",
+    ] {
+        assert_eq!(
+            rejected(DnsConfig::default(), Some(text)),
+            DnsError::InvalidConfig
+        );
+    }
+    assert_eq!(
+        rejected(
+            DnsConfig::default(),
+            Some("'192.0.2.53': {rules: ['*'], strategy: auto}")
+        ),
+        DnsError::InvalidStrategy
+    );
+    for rule in [
+        "geoip:cn",
+        "node_id:1",
+        "port:443",
+        "regexp:[",
+        "domain:bad..name",
+    ] {
+        assert_eq!(
+            rejected(
+                DnsConfig::default(),
+                Some(&format!("'192.0.2.53': ['{rule}']"))
+            ),
+            DnsError::InvalidRule
+        );
+    }
+    assert_eq!(
+        rejected(
+            DnsConfig::default(),
+            Some("'192.0.2.53': ['geosite:missing']")
+        ),
+        DnsError::GeositeInvalid
+    );
+    resolver(DnsConfig::default(), Some("# empty input\n"));
+    resolver(DnsConfig::default(), Some("'192.0.2.53':\n"));
+}
+
+#[test]
+fn input_and_upstream_counts_are_bounded() {
+    assert_eq!(
+        rejected(DnsConfig::default(), Some(&" ".repeat(256 * 1024 + 1))),
+        DnsError::CapacityExceeded
+    );
+    assert_eq!(
+        rejected(config(vec!["192.0.2.53".into(); 33]), None),
+        DnsError::CapacityExceeded
+    );
+    let oversized = format!("'192.0.2.53': [{}]", vec!["'*'"; 4097].join(","));
+    assert_eq!(
+        rejected(DnsConfig::default(), Some(&oversized)),
+        DnsError::CapacityExceeded
+    );
+}
+
+#[tokio::test]
+async fn udp_family_strategies_preserve_order_and_only_filters() {
+    let fixture = DnsFixture::udp(21).await;
+    for (strategy, expected) in [
+        (DnsStrategy::Ipv4First, vec!["192.0.2.21", "2001:db8::15"]),
+        (DnsStrategy::Ipv6First, vec!["2001:db8::15", "192.0.2.21"]),
+        (DnsStrategy::Ipv4Only, vec!["192.0.2.21"]),
+        (DnsStrategy::Ipv6Only, vec!["2001:db8::15"]),
+    ] {
+        let resolver = resolver(
+            DnsConfig {
+                strategy,
+                ..config(vec![fixture.address.to_string()])
+            },
+            None,
+        );
+        let actual = resolver.lookup("HOST.Example.Invalid.").await.unwrap();
+        assert_eq!(
+            actual,
+            expected
+                .iter()
+                .map(|s| s.parse::<IpAddr>().unwrap())
+                .collect::<Vec<_>>()
+        );
+    }
+    let yaml = format!("'{}': {{rules: ['*']}}", fixture.address);
+    let modern = resolver(
+        DnsConfig {
+            strategy: DnsStrategy::Ipv6Only,
+            ..config(Vec::new())
+        },
+        Some(&yaml),
+    );
+    assert_eq!(
+        modern.lookup("host.example.invalid").await.unwrap(),
+        vec![
+            "192.0.2.21".parse::<IpAddr>().unwrap(),
+            "2001:db8::15".parse::<IpAddr>().unwrap()
+        ],
+        "modern rule mappings default to ipv4_first"
+    );
+    assert!(
+        fixture
+            .queries
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(name, _)| name == "host.example.invalid.")
+    );
+}
+
+#[tokio::test]
+async fn tcp_uses_custom_port_and_system_bootstrap_for_resolver_hostname() {
+    let fixture = DnsFixture::tcp(22).await;
+    let resolver = resolver(
+        config(vec![format!("tcp://localhost:{}", fixture.address.port())]),
+        None,
+    );
+    assert_eq!(
+        resolver.lookup("tcp.example.invalid").await.unwrap(),
+        vec!["192.0.2.22".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(fixture.count(), 1);
+}
+
+#[tokio::test]
+async fn truncated_udp_response_retries_tcp_at_the_same_custom_port() {
+    let fixture = DnsFixture::tcp(23).await;
+    let socket = UdpSocket::bind(fixture.address).await.unwrap();
+    let received = Arc::new(AtomicBool::new(false));
+    let observed = received.clone();
+    let udp = tokio::spawn(async move {
+        let mut buffer = [0; 4096];
+        let (size, peer) = socket.recv_from(&mut buffer).await.unwrap();
+        observed.store(true, Ordering::SeqCst);
+        let request = Message::from_vec(&buffer[..size]).unwrap();
+        let mut answer = Message::response(request.metadata.id, request.metadata.op_code);
+        answer.metadata.truncation = true;
+        answer.metadata.recursion_desired = request.metadata.recursion_desired;
+        answer.metadata.recursion_available = true;
+        answer.edns = request.edns;
+        answer.add_queries(request.queries);
+        socket
+            .send_to(&answer.to_vec().unwrap(), peer)
+            .await
+            .unwrap();
+    });
+    let resolver = resolver(config(vec![fixture.address.to_string()]), None);
+    assert_eq!(
+        resolver.lookup("truncated.example.invalid").await.unwrap(),
+        vec!["192.0.2.23".parse::<IpAddr>().unwrap()]
+    );
+    assert!(received.load(Ordering::SeqCst));
+    assert_eq!(fixture.count(), 1);
+    udp.await.unwrap();
+}
+
+#[tokio::test]
+async fn first_matching_group_wins_and_domain_suffix_has_label_boundary() {
+    let first = DnsFixture::udp(31).await;
+    let second = DnsFixture::udp(32).await;
+    let default = DnsFixture::udp(33).await;
+    let yaml = format!(
+        "'{}':\n  strategy: ipv6_only\n  rules: ['domain:example.invalid']\n'{}':\n  rules: ['full:host.example.invalid']\n",
+        first.address, second.address
+    );
+    let resolver = resolver(config(vec![default.address.to_string()]), Some(&yaml));
+    assert_eq!(
+        resolver.lookup("host.example.invalid").await.unwrap(),
+        vec!["2001:db8::1f".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(second.count(), 0);
+    assert_eq!(default.count(), 0);
+    assert_eq!(
+        resolver.lookup("not-example.invalid").await.unwrap(),
+        vec!["192.0.2.33".parse::<IpAddr>().unwrap()]
+    );
+}
+
+#[tokio::test]
+async fn legacy_rules_and_new_mapping_support_all_domain_rule_forms() {
+    let selected = DnsFixture::udp(41).await;
+    let default = DnsFixture::udp(42).await;
+    for (rule, name) in [
+        ("substring", "a.substring.invalid"),
+        ("full:exact.example.invalid", "exact.example.invalid"),
+        ("domain:domain.example.invalid", "a.domain.example.invalid"),
+        (
+            "regexp:^regexp\\.example\\.invalid$",
+            "regexp.example.invalid",
+        ),
+        ("*", "wildcard.example.invalid"),
+    ] {
+        let yaml = format!("'192.0.2.250':\n'{}': ['{rule}']\n", selected.address);
+        let resolver = resolver(config(vec![default.address.to_string()]), Some(&yaml));
+        assert_eq!(
+            resolver.lookup(name).await.unwrap(),
+            vec!["192.0.2.41".parse::<IpAddr>().unwrap()]
+        );
+    }
+    assert_eq!(default.count(), 0);
+}
+
+#[tokio::test]
+async fn sequential_backup_resolvers_and_matching_failure_do_not_change_policy() {
+    let bad = DnsFixture::udp(51).await;
+    bad.fail.store(true, Ordering::SeqCst);
+    let good = DnsFixture::udp(52).await;
+    let primary = resolver(
+        config(vec![good.address.to_string(), bad.address.to_string()]),
+        None,
+    );
+    primary.lookup("primary.example.invalid").await.unwrap();
+    assert_eq!(good.count(), 1);
+    assert_eq!(
+        bad.count(),
+        0,
+        "a successful first upstream ends the search"
+    );
+    let yaml = format!("'{},{}': ['*']", bad.address, good.address);
+    let backup = resolver(config(Vec::new()), Some(&yaml));
+    assert_eq!(
+        backup.lookup("backup.example.invalid").await.unwrap(),
+        vec!["192.0.2.52".parse::<IpAddr>().unwrap()]
+    );
+    assert!(bad.count() > 0);
+    assert_eq!(good.count(), 2);
+    let before = good.count();
+    let yaml = format!("'{}': ['*']", bad.address);
+    let matched = resolver(config(vec![good.address.to_string()]), Some(&yaml));
+    assert_eq!(
+        matched.lookup("blocked.example.invalid").await,
+        Err(DnsError::ResolutionFailed)
+    );
+    assert_eq!(good.count(), before);
+}
+
+#[tokio::test]
+async fn failing_default_resolver_falls_back_to_system() {
+    let bad = DnsFixture::udp(61).await;
+    bad.fail.store(true, Ordering::SeqCst);
+    let resolver = resolver(config(vec![bad.address.to_string()]), None);
+    let addresses = resolver.lookup("localhost").await.unwrap();
+    assert!(addresses.iter().all(IpAddr::is_loopback));
+    assert!(bad.count() > 0);
+}
+
+#[tokio::test]
+async fn fixed_minute_cache_zero_cache_and_reload_instances_are_distinct() {
+    let fixture = DnsFixture::udp(71).await;
+    let enabled = resolver(
+        DnsConfig {
+            cache_time_minutes: 1,
+            ..config(vec![fixture.address.to_string()])
+        },
+        None,
+    );
+    enabled.lookup("cached.example.invalid").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    enabled.lookup("CACHED.EXAMPLE.INVALID.").await.unwrap();
+    assert_eq!(
+        fixture.count(),
+        1,
+        "configured minute outlives upstream one-second TTL"
+    );
+    let uncached = resolver(config(vec![fixture.address.to_string()]), None);
+    uncached.lookup("cached.example.invalid").await.unwrap();
+    uncached.lookup("cached.example.invalid").await.unwrap();
+    assert_eq!(
+        fixture.count(),
+        3,
+        "no second response cache is retained by Hickory"
+    );
+    let reloaded = resolver(
+        DnsConfig {
+            cache_time_minutes: 1,
+            ..config(vec![fixture.address.to_string()])
+        },
+        None,
+    );
+    reloaded.lookup("cached.example.invalid").await.unwrap();
+    assert_eq!(
+        fixture.count(),
+        4,
+        "a new rules instance has no old answers"
+    );
+}
+
+#[tokio::test]
+async fn failure_is_not_cached_and_subsequent_success_is_retried() {
+    let fixture = DnsFixture::udp(72).await;
+    fixture.fail.store(true, Ordering::SeqCst);
+    let yaml = format!("'{}': ['*']", fixture.address);
+    let resolver = resolver(
+        DnsConfig {
+            cache_time_minutes: 1,
+            ..config(Vec::new())
+        },
+        Some(&yaml),
+    );
+    assert_eq!(
+        resolver.lookup("retry.example.invalid").await,
+        Err(DnsError::ResolutionFailed)
+    );
+    let failed_count = fixture.count();
+    fixture.fail.store(false, Ordering::SeqCst);
+    assert_eq!(
+        resolver.lookup("retry.example.invalid").await.unwrap(),
+        vec!["192.0.2.72".parse::<IpAddr>().unwrap()]
+    );
+    assert!(fixture.count() > failed_count);
+}
+
+#[tokio::test]
+async fn answer_cache_evicts_when_capacity_is_reached() {
+    let fixture = DnsFixture::udp(73).await;
+    let resolver = resolver(
+        DnsConfig {
+            cache_time_minutes: 10,
+            ..config(vec![fixture.address.to_string()])
+        },
+        None,
+    );
+    for index in 0..4097 {
+        resolver
+            .lookup(&format!("entry-{index}.example.invalid"))
+            .await
+            .unwrap();
+    }
+    let before = fixture.count();
+    resolver.lookup("entry-0.example.invalid").await.unwrap();
+    assert_eq!(fixture.count(), before + 1);
+    resolver.lookup("entry-4096.example.invalid").await.unwrap();
+    assert_eq!(fixture.count(), before + 1);
+}
+
+fn message_field(tag: u8, bytes: &[u8]) -> Vec<u8> {
+    assert!(bytes.len() < 128);
+    [vec![tag, bytes.len() as u8], bytes.to_vec()].concat()
+}
+
+#[tokio::test]
+async fn geosite_rule_is_resolved_at_configuration_time() {
+    let domain = [vec![8, 2], message_field(18, b"geo.example.invalid")].concat();
+    let site = [message_field(10, b"test"), message_field(18, &domain)].concat();
+    let data = message_field(10, &site);
+    let geo = Arc::new(GeoData::from_bytes(Some(&data), None).unwrap());
+    let fixture = DnsFixture::udp(81).await;
+    let yaml = format!("'{}': ['geosite:test']", fixture.address);
+    let resolver = DnsResolver::new(config(Vec::new()), Some(&yaml), geo).unwrap();
+    assert_eq!(
+        resolver.lookup("sub.geo.example.invalid").await.unwrap(),
+        vec!["192.0.2.81".parse::<IpAddr>().unwrap()]
+    );
+}
+
+#[tokio::test]
+async fn encrypted_resolvers_reject_untrusted_certificates() {
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der());
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![certificate.cert.der().clone()], key.into())
+    .unwrap();
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    for scheme in ["tcp-tls", "https"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let acceptor = acceptor.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            assert!(acceptor.accept(stream).await.is_err());
+        });
+        let path = if scheme == "https" { "/dns-query" } else { "" };
+        let yaml = format!("'{scheme}://localhost:{}{path}': ['*']", address.port());
+        let resolver = resolver(config(Vec::new()), Some(&yaml));
+        assert_eq!(
+            resolver.lookup("tls.example.invalid").await,
+            Err(DnsError::ResolutionFailed)
+        );
+        tokio::time::timeout(Duration::from_secs(6), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
