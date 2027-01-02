@@ -123,7 +123,8 @@ class Fixture:
         self.files = {
             "r": ("enable=true\n[[routes]]\nrules=['domain:route.example.test']\nhealth_check=false\n"
                   "[[routes.Outs]]\ntype='redirect'\nserver='127.0.0.1'\nport="
-                  + str(self.route_target.server_address[1]) + "\n").encode(),
+                  + str(self.route_target.server_address[1])
+                  + "\n[[routes]]\nrules=['*']\nhealth_check=false\n[[routes.Outs]]\ntype='direct'\n").encode(),
             "d": ("'" + self.group.address + "':\n  strategy: ipv4_only\n"
                   "  rules:\n    - domain:dns.example.test\n").encode(),
         }
