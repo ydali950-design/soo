@@ -83,8 +83,7 @@ struct RouteConfig {
     rules: Option<Vec<String>>,
     protocol: Option<String>,
     balance: Option<String>,
-    #[serde(default)]
-    health_check: bool,
+    health_check: Option<bool>,
     #[serde(default, rename = "Outs")]
     outs: Vec<OutboundConfig>,
 }
@@ -168,7 +167,7 @@ impl RouteTable {
     /// Parse and validate every configured route, including disabled tables.
     /// Unknown keys and unsupported features are errors; they are not ignored.
     pub fn parse(input: &str) -> Result<Self, RouteError> {
-        Self::compile(input, None)
+        Self::compile(input, None, false)
     }
 
     /// Bind node rules to this instance and resolve Geo categories during
@@ -181,10 +180,27 @@ impl RouteTable {
         if node_id == 0 || node_id > i64::MAX as u64 {
             return Err(RouteError::InvalidConfig);
         }
-        Self::compile(input, Some((node_id, &geo)))
+        Self::compile(input, Some((node_id, &geo)), false)
     }
 
-    fn compile(input: &str, context: Option<(u64, &GeoData)>) -> Result<Self, RouteError> {
+    /// Soga enables health checking when the route omits that field. Until
+    /// active probes are supported, migration must preserve an explicit opt-out.
+    pub fn parse_migration(
+        input: &str,
+        node_id: u64,
+        geo: Arc<GeoData>,
+    ) -> Result<Self, RouteError> {
+        if node_id == 0 || node_id > i64::MAX as u64 {
+            return Err(RouteError::InvalidConfig);
+        }
+        Self::compile(input, Some((node_id, &geo)), true)
+    }
+
+    fn compile(
+        input: &str,
+        context: Option<(u64, &GeoData)>,
+        migration: bool,
+    ) -> Result<Self, RouteError> {
         if input.len() > MAX_CONFIG_BYTES {
             return Err(RouteError::CapacityExceeded);
         }
@@ -200,7 +216,9 @@ impl RouteTable {
         let mut regex_count = 0;
         let mut routes = Vec::with_capacity(config.routes.len());
         for raw in config.routes {
-            if raw.health_check {
+            if raw.health_check == Some(true)
+                || (migration && config.enable && raw.health_check != Some(false))
+            {
                 return Err(RouteError::HealthCheckUnsupported);
             }
             let protocol = match raw.protocol.as_deref().unwrap_or("") {

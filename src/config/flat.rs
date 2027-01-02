@@ -17,6 +17,7 @@ const KEYS: &[&str] = &[
     "soo_listen_port",
     "soo_state_database",
     "soo_routes",
+    "soo_soga_route_compatibility",
     "routes_url",
     "soo_dns_rules",
     "dns_config_url",
@@ -342,6 +343,7 @@ pub(super) fn parse(text: &str) -> Result<Config, Error> {
             .get("routes_url")
             .filter(|v| !v.is_empty())
             .map(str::to_owned),
+        soga_route_compatibility: f.boolean("soo_soga_route_compatibility", false)?,
         dns_rules: f
             .get("soo_dns_rules")
             .filter(|v| !v.is_empty())

@@ -16,6 +16,9 @@ enum Command {
     Check {
         #[arg(short, long)]
         config: PathBuf,
+        /// Reject enabled soga routes unless health_check is explicitly false.
+        #[arg(long)]
+        migration_compat: bool,
     },
     /// Run the native Trojan TLS node.
     Run {
@@ -48,8 +51,12 @@ async fn main() -> ExitCode {
 }
 async fn execute(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Command::Check { config } => {
-            let config = Config::load(&config).map_err(|e| e.to_string())?;
+        Command::Check {
+            config,
+            migration_compat,
+        } => {
+            let mut config = Config::load(&config).map_err(|e| e.to_string())?;
+            config.soga_route_compatibility |= migration_compat;
             daemon::check(&config).await?;
             println!("configuration_valid");
             Ok(())

@@ -18,6 +18,8 @@ pub struct Config {
     pub state: StateConfig,
     pub routes: Option<PathBuf>,
     pub routes_url: Option<String>,
+    #[serde(default)]
+    pub soga_route_compatibility: bool,
     pub dns_rules: Option<PathBuf>,
     pub dns_config_url: Option<String>,
     #[serde(default)]
@@ -223,14 +225,26 @@ impl Config {
             }
         }
         if path.extension() == Some(std::ffi::OsStr::new("conf")) {
-            for (file, name) in [
-                (&mut config.routes, "routes.toml"),
-                (&mut config.dns_rules, "dns.yml"),
-                (&mut config.geo.geosite, "geosite.dat"),
-                (&mut config.geo.geoip, "geoip.dat"),
+            for (file, name, remote) in [
+                (
+                    &mut config.routes,
+                    "routes.toml",
+                    config.routes_url.is_some(),
+                ),
+                (
+                    &mut config.dns_rules,
+                    "dns.yml",
+                    config.dns_config_url.is_some(),
+                ),
+                (
+                    &mut config.geo.geosite,
+                    "geosite.dat",
+                    config.geo.update_enable,
+                ),
+                (&mut config.geo.geoip, "geoip.dat", config.geo.update_enable),
             ] {
                 let implicit = parent.join(name);
-                if file.is_none() {
+                if file.is_none() && !remote {
                     match std::fs::metadata(&implicit) {
                         Ok(metadata) if metadata.is_file() => {
                             // An unused soga template is not an enabled route.

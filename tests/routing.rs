@@ -30,6 +30,34 @@ fn single_route(rule: &str) -> String {
 }
 
 #[test]
+fn migration_routes_require_explicit_health_opt_out() {
+    let geo = Arc::new(GeoData::from_bytes(None, None).unwrap());
+    let raw = single_route("*");
+    assert!(RouteTable::parse(&raw).is_ok());
+    for input in [
+        &raw,
+        &raw.replace("rules=['*']", "rules=['*']\nhealth_check=true"),
+    ] {
+        assert!(matches!(
+            RouteTable::parse_migration(input, 1, geo.clone()),
+            Err(RouteError::HealthCheckUnsupported)
+        ));
+    }
+    assert!(
+        RouteTable::parse_migration(
+            &raw.replace("rules=['*']", "rules=['*']\nhealth_check=false"),
+            1,
+            geo.clone()
+        )
+        .is_ok()
+    );
+    assert!(RouteTable::parse_migration("enable=false", 1, geo.clone()).is_ok());
+    assert!(
+        RouteTable::parse_migration(&raw.replace("enable=true", "enable=false"), 1, geo).is_ok()
+    );
+}
+
+#[test]
 fn node_routes_observe_table_order_protocol_and_the_instance_id() {
     let any = "[[routes]]\nrules=['*']\n[[routes.Outs]]\ntype='direct'\n";
     let node = "[[routes]]\nrules=['node_id:1,42,91']\n[[routes.Outs]]\ntype='redirect'\nserver='192.0.2.20'\nport=444\n";

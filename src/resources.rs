@@ -104,8 +104,12 @@ impl Raw {
         );
         let routes = match self.routes.as_deref() {
             Some(raw) => {
-                RouteTable::parse_with_context(text(raw)?, config.panel.node_id, geo.clone())
-                    .map_err(|_| Error::Config)?
+                let parse = if config.soga_route_compatibility {
+                    RouteTable::parse_migration
+                } else {
+                    RouteTable::parse_with_context
+                };
+                parse(text(raw)?, config.panel.node_id, geo.clone()).map_err(|_| Error::Config)?
             }
             None => RouteTable::direct(),
         };

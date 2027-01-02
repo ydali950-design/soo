@@ -5,6 +5,53 @@ const BASE: &str = "type=sspanel-uim\napi=webapi\nserver_type=v2ray\nnode_id=1\n
 const AUTOMATIC: &str = "type=sspanel-uim\napi=webapi\nserver_type=v2ray\nnode_id=1\nwebapi_url=https://panel.example.invalid/\n";
 
 #[test]
+fn remote_resources_do_not_probe_shadowed_implicit_local_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("soo.conf");
+    for name in ["routes.toml", "dns.yml", "geosite.dat", "geoip.dat"] {
+        std::fs::create_dir(directory.path().join(name)).unwrap();
+    }
+    std::fs::write(&path, format!("{BASE}routes_url=https://rules.example.invalid/routes\ndns_config_url=https://rules.example.invalid/dns\ngeo_update_enable=true\n")).unwrap();
+    let config = Config::load(&path).unwrap();
+    assert!(config.routes.is_none());
+    assert!(config.dns_rules.is_none());
+    assert!(config.geo.geosite.is_none());
+    assert!(config.geo.geoip.is_none());
+    std::fs::write(&path, BASE).unwrap();
+    assert!(Config::load(&path).is_err());
+}
+
+#[test]
+fn migration_check_preserves_explicit_route_health_semantics() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("soo.conf");
+    let routes = directory.path().join("routes.toml");
+    let route = "enable=true\n[[routes]]\nrules=['*']\n[[routes.Outs]]\ntype='direct'\n";
+    std::fs::write(&path, BASE).unwrap();
+    std::fs::write(&routes, route).unwrap();
+    let run = |strict: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_soo"));
+        cmd.args(["check", "--config"]).arg(&path);
+        if strict {
+            cmd.arg("--migration-compat");
+        }
+        cmd.env_remove("SOO_PANEL_KEY").output().unwrap()
+    };
+    assert!(run(false).status.success());
+    assert!(!run(true).status.success());
+    std::fs::write(&path, format!("{BASE}soo_soga_route_compatibility=true\n")).unwrap();
+    assert!(!run(false).status.success());
+    std::fs::write(
+        &routes,
+        route.replace("rules=['*']", "rules=['*']\nhealth_check=false"),
+    )
+    .unwrap();
+    assert!(run(false).status.success());
+    assert!(run(true).status.success());
+    assert!(!directory.path().join("state").exists());
+}
+
+#[test]
 fn omitted_internal_settings_use_panel_port_and_stable_journal_identity() {
     let first_directory = tempfile::tempdir().unwrap();
     let second_directory = tempfile::tempdir().unwrap();
