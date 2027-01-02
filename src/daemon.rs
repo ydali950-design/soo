@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::watch,
+    sync::{Notify, watch},
     time::{Instant, MissedTickBehavior},
 };
 use tokio_util::sync::CancellationToken;
@@ -35,14 +35,9 @@ fn tls_revision(cert: &[u8], key: &[u8]) -> [u8; 32] {
 }
 struct Revisions {
     tls: [u8; 32],
-    network: NetworkResources,
 }
 impl Revisions {
-    fn load(
-        config: &Config,
-        state: &ServerState,
-        network: NetworkResources,
-    ) -> Result<Self, Error> {
+    fn load(config: &Config, state: &ServerState) -> Result<Self, Error> {
         let (cert, key) = if config.server.protocol == crate::model::InboundProtocol::Trojan {
             tls_bytes(config)?
         } else {
@@ -61,19 +56,7 @@ impl Revisions {
         if let Some(new_tls) = new_tls {
             *state.tls.write().unwrap() = Some(new_tls);
         }
-        Ok(Self { tls, network })
-    }
-    async fn refresh_network(
-        &mut self,
-        config: &Config,
-        state: &ServerState,
-        remote: bool,
-    ) -> Result<(), Error> {
-        if let Some(network) = self.network.refresh(config, remote).await? {
-            *state.network.write().unwrap() = network;
-            tracing::info!(event = "network_rules_reloaded");
-        }
-        Ok(())
+        Ok(Self { tls })
     }
     fn refresh_tls(&mut self, config: &Config, state: &ServerState) -> Result<(), Error> {
         if config.server.protocol != crate::model::InboundProtocol::Trojan {
@@ -253,7 +236,8 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<(), Stri
         distributed,
         tcp_distributed,
     });
-    let revisions = Revisions::load(&config, &state, resources).map_err(|e| e.to_string())?;
+    let revisions = Revisions::load(&config, &state).map_err(|e| e.to_string())?;
+    let network_refresh = Notify::new();
     let listeners = server::Listeners::bind(server_config.listen, server_config.protocol)
         .map_err(|_| "listener_bind_failed".to_string())?;
     let stop = CancellationToken::new();
@@ -286,7 +270,8 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<(), Stri
         tokio::select! { biased;
             _=shutdown.cancelled()=>(Ok(()),false),
             result=&mut server_task=>(result.map_err(|_|"listener_task_failed".to_string()).and_then(|v|v),true),
-            result=sync_loop(&config,&panel,&state,&last_sync,revisions,&listen_updates)=>(result,false),
+            result=sync_loop(&config,&panel,&state,&last_sync,revisions,&listen_updates,&network_refresh)=>(result,false),
+            _=network_reload_loop(&config,&state,resources,&network_refresh)=>(Err("network_rules_monitor_stopped".into()),false),
             result=report_loop(&config,&panel,&state,&mut journal,started)=>(result,false),
             _=&mut stale_task=>(Err("stale_monitor_stopped".into()),false),
             _=alive_loop(&config,&panel,&state)=>(Err("alive_monitor_stopped".into()),false),
@@ -383,23 +368,13 @@ async fn sync_loop(
     last_sync: &Mutex<Option<Instant>>,
     mut revisions: Revisions,
     listen_updates: &watch::Sender<u16>,
+    network_refresh: &Notify,
 ) -> Result<(), String> {
     let mut timer = tokio::time::interval(Duration::from_secs(config.panel.sync_secs));
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     timer.tick().await;
-    let mut remote_timer = tokio::time::interval(Duration::from_secs(60));
-    remote_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    remote_timer.tick().await;
     loop {
-        tokio::select! { biased;
-            _ = timer.tick() => {},
-            _ = remote_timer.tick() => {
-                if revisions.refresh_network(config, state, true).await.is_err() {
-                    tracing::warn!(event = "network_rules_reload_rejected");
-                }
-                continue;
-            }
-        }
+        timer.tick().await;
         let update = async {
             let node = panel
                 .node()
@@ -456,15 +431,36 @@ async fn sync_loop(
             }
             Err(reason) => tracing::warn!(event = "panel_sync_failed", reason),
         }
-        if revisions
-            .refresh_network(config, state, false)
-            .await
-            .is_err()
-        {
-            tracing::warn!(event = "network_rules_reload_rejected");
-        }
+        network_refresh.notify_one();
         if revisions.refresh_tls(config, state).is_err() {
             tracing::warn!(event = "tls_reload_rejected");
+        }
+    }
+}
+async fn network_reload_loop(
+    config: &Config,
+    state: &ServerState,
+    mut resources: NetworkResources,
+    local: &Notify,
+) {
+    let mut timer = tokio::time::interval(Duration::from_secs(60));
+    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    timer.tick().await;
+    loop {
+        let remote = tokio::select! { biased;
+            _ = timer.tick() => true,
+            _ = local.notified() => false,
+        };
+        match resources.refresh(config, remote).await {
+            Ok(Some(network)) => {
+                *state.network.write().unwrap() = network;
+                tracing::info!(event = "network_rules_reloaded");
+            }
+            Ok(None) => {}
+            Err(_) => tracing::warn!(
+                event = "route_reload_rejected",
+                component = "routing_dns_geo"
+            ),
         }
     }
 }

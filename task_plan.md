@@ -19,7 +19,24 @@
 
 ## Next Step
 
-在线IP上报门槛已完成，migration-20270102.2公开预发布与Linux匿名下载核验通过；完整记录见docs/ONLINE_IP_THRESHOLD_ACCEPTANCE.md。BT禁止仍延期，已迁移客户节点不自动重启或覆盖配置。
+集成TCP/DNS/路由基础兼容和迁移文件冻结，完成Linux隔离功能验收；等待DNS缓存零值的长时间对照。保持Redis失效不影响代理，生产节点不改动。
+
+## 当前：TCP跨节点限制、路由与DNS兼容
+
+基准f420abef5d666b9c67ccdfa1ec6243d486c5332a，主仓干净。用户已选择这三项继续实现，BT及SSR设备数不扩入本轮。
+
+- [x] 读取已授权文档、代码和配置，取得DNS/TCP原始正文；缺省与未明确行为继续Linux对照。
+- [x] 设计共享接口，6.3 Astra Ultra审计；按无共享写入边界建立独立工作树。
+- [ ] 实现仅TCP限制、路由/DNS配置与运行链路，兼容现有配置和Redis故障降级。
+- [ ] 集成迁移转换、样例及回归；静态检查和Linux纯编译。
+- [ ] Linux隔离实测正常/失败/恢复/计费链路，交叉审计固定代码及原始证据。
+- [ ] 更新验收说明与交付，明确支持范围和剩余差异，不自动替换客户节点。
+
+主任务独占公共配置、Cargo、计划、集成、CI与远端。初期三个子任务仅只读探索：TCP计数、路由/DNS资料、6.3设计审计。未分配实现范围前禁止并行写入。
+
+- run=20270102-175514：tcp_limits仅users/distributed及Redis测试，已集成45df633；route_geo仅Geo与routing模块及测试，已集成f1576ebe/4f662a0d；dns仅DNS模块和测试，已集成36e7427/1c24459；各独立分支/工作树。后续tcp_runtime仅新运行时测试、network_migration仅两迁移脚本/schema/迁移说明及测试，6.3主仓只读审计，root统一接线和Linux执行。
+- 基础接线e380810通过全目标Clippy；独立TCP Redis域按DB默认shared，关闭无远端TCP登记；路由/DNS/Geo同代替换，DNS之后重验用户和私网策略。审计指出远程更新饿死/阻塞panel，已移到独立网络更新future；HTTP仅200、禁降级、禁Referer，编译移到blocking线程。
+- Linux固定soga对照确认node_id首匹配与protocolAND、命中DNS组失败不回退default、缓存1分钟到65秒重新查询。0至少2秒仍缓存，正在605秒对照；首版测试客户端复用目录触发stale_post_up_marker，已改新目录并保留失败证据。组内上游当前soga并发与文档顺序存在差异，未以此声称精确一致。
 
 ## 当前：在线IP上报门槛
 

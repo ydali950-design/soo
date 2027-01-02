@@ -230,8 +230,25 @@ impl Config {
                 (&mut config.geo.geoip, "geoip.dat"),
             ] {
                 let implicit = parent.join(name);
-                if file.is_none() && implicit.is_file() {
-                    *file = Some(implicit);
+                if file.is_none() {
+                    match std::fs::metadata(&implicit) {
+                        Ok(metadata) if metadata.is_file() => {
+                            // An unused soga template is not an enabled route.
+                            // Explicit paths and remote empty responses remain invalid.
+                            if name == "routes.toml" {
+                                let raw = read_limited(&implicit, 256 * 1024)?;
+                                let text = std::str::from_utf8(&raw).map_err(|_| Error::Config)?;
+                                if text.lines().all(|line| {
+                                    line.trim().is_empty() || line.trim_start().starts_with('#')
+                                }) {
+                                    continue;
+                                }
+                            }
+                            *file = Some(implicit);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        _ => return Err(Error::ConfigRead),
+                    }
                 }
             }
         }

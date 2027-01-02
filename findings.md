@@ -170,3 +170,12 @@
 - 现场证据补全：两份root单链接普通unit为0777、无xattr；core读取FragmentPath时由mode&0022触发file_untrusted，非执行用户权限不足。共享ELF0755、源配置0644、父目录0755正常。最小修正仅移除0022并私有备份，真实末次核验源文件均通过信任检查；不放宽迁移文件保护。
 - 权限之外：实际After=network.target nss-lookup.target，Wants=network.target；core不接收前者中的解析顺序目标。两实例都仅-c，没有显式-b/-w/-r/-d；auto首先拒绝隐式辅助文件来源。独立运行原strip_legacy_fields均实报forbidden_bit_torrent_unsupported，原设置true不能直接删除。random_interval_range/log_file_dir/domain_sniff/vmess_auth_mode未显式声明，旧字段及默认值仍需适配，不声称只剩一个依赖问题。
 - 客户运行构建与既有Linux合成测试的soga摘要不同，不能将此前环境/默认语义测试直接推广。权限修正后无核心交易或迁移，旧失败收据仍是file_untrusted属历史结果；当前扫描阻断已变为source_dependencies_unsupported。原始机址、凭据、配置、运行证据和备份路径仅留私有目录。
+
+## TCP、路由与DNS兼容：起始事实
+
+- 授权网页正文已私有保存并核摘要。DNS新版mapping值为strategy/rules，旧版为数组；默认DNS失败回系统，规则命中失败不回退经Linux确认。网络规则依赖下载无凭据输出。
+- Redis TCP计数独立物理键域；按同Redis数据库共享，不能复用按面板URL派生namespace。计数绑定物理入站TCP，SSR原生UDP不占TCP但保留总额限制。
+- 路由目前仅direct/redirect，Geo与node_id补齐不代表代理出口、主动healthcheck或发出PROXY已实现。显式未实现功能继续拒绝，不得将默认health差异隐藏为完整兼容。
+
+- 保存的配置文档给出redis_tcp_limit_enable/addr/password/db/tls，user_tcp_limit统计用户入站TCP连接。DNS字段为default_dns、dns_cache_time（分钟）、dns_strategy、dns_config_url（每分钟更新）；路由远程字段routes_url（每分钟更新）。高级DNS规则格式尚需读取原文。
+- 当前soo仅支持同Redis协调器的IP/速度及总连接/关联限额；TCP独立开关拒绝。routing模块为src/routing.rs，现有默认解析使用tokio lookup_host。现有路由文件与DNS辅助迁移拒绝非空内容。

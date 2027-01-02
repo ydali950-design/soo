@@ -91,10 +91,10 @@ pub fn validate_settings(config: &Config) -> Result<(), Error> {
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Raw {
-    routes: Option<Vec<u8>>,
-    dns: Option<Vec<u8>>,
-    site: Option<Vec<u8>>,
-    ip: Option<Vec<u8>>,
+    routes: Option<Arc<[u8]>>,
+    dns: Option<Arc<[u8]>>,
+    site: Option<Arc<[u8]>>,
+    ip: Option<Arc<[u8]>>,
 }
 impl Raw {
     fn compile(&self, config: &Config) -> Result<Arc<NetworkPolicy>, Error> {
@@ -132,7 +132,17 @@ impl NetworkResources {
             .no_proxy()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
-            .redirect(reqwest::redirect::Policy::limited(3))
+            .referer(false)
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 3
+                    || (attempt.url().scheme() == "http"
+                        && attempt.previous().iter().any(|url| url.scheme() == "https"))
+                {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            }))
             .user_agent(concat!("soo/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|_| Error::Config)?;
@@ -141,8 +151,8 @@ impl NetworkResources {
             client,
             geo_updated: Instant::now(),
         };
-        resources.raw = resources.read(config, true, true).await?;
-        let policy = resources.raw.compile(config)?;
+        resources.raw = resources.read(config, true, true, true).await?;
+        let policy = compile(&resources.raw, config).await?;
         Ok((resources, policy))
     }
 
@@ -154,14 +164,16 @@ impl NetworkResources {
         let geo_due = remote
             && self.geo_updated.elapsed()
                 >= Duration::from_secs(config.geo.update_interval_hours * 3600);
-        let raw = self.read(config, remote, geo_due).await?;
+        let raw = self
+            .read(config, remote, geo_due, !remote || geo_due)
+            .await?;
         if raw == self.raw {
             if geo_due {
                 self.geo_updated = Instant::now();
             }
             return Ok(None);
         }
-        let policy = raw.compile(config)?;
+        let policy = compile(&raw, config).await?;
         self.raw = raw;
         if geo_due {
             self.geo_updated = Instant::now();
@@ -169,21 +181,29 @@ impl NetworkResources {
         Ok(Some(policy))
     }
 
-    async fn read(&self, config: &Config, remote: bool, geo_due: bool) -> Result<Raw, Error> {
+    async fn read(
+        &self,
+        config: &Config,
+        remote: bool,
+        geo_due: bool,
+        local: bool,
+    ) -> Result<Raw, Error> {
         let (routes, dns, site, ip) = tokio::try_join!(
             self.source(
                 config.routes.as_deref(),
                 config.routes_url.as_deref(),
                 remote,
                 &self.raw.routes,
-                RULE_BYTES
+                RULE_BYTES,
+                local
             ),
             self.source(
                 config.dns_rules.as_deref(),
                 config.dns_config_url.as_deref(),
                 remote,
                 &self.raw.dns,
-                RULE_BYTES
+                RULE_BYTES,
+                local
             ),
             self.source(
                 config.geo.geosite.as_deref(),
@@ -193,7 +213,8 @@ impl NetworkResources {
                     .then_some(config.geo.site_url.as_str()),
                 geo_due,
                 &self.raw.site,
-                crate::geo::MAX_DATA_BYTES
+                crate::geo::MAX_DATA_BYTES,
+                local
             ),
             self.source(
                 config.geo.geoip.as_deref(),
@@ -203,7 +224,8 @@ impl NetworkResources {
                     .then_some(config.geo.ip_url.as_str()),
                 geo_due,
                 &self.raw.ip,
-                crate::geo::MAX_DATA_BYTES
+                crate::geo::MAX_DATA_BYTES,
+                local
             ),
         )?;
         Ok(Raw {
@@ -219,9 +241,10 @@ impl NetworkResources {
         path: Option<&Path>,
         url: Option<&str>,
         fetch: bool,
-        previous: &Option<Vec<u8>>,
+        previous: &Option<Arc<[u8]>>,
         limit: usize,
-    ) -> Result<Option<Vec<u8>>, Error> {
+        local: bool,
+    ) -> Result<Option<Arc<[u8]>>, Error> {
         if let Some(url) = url {
             if !fetch {
                 return Ok(previous.clone());
@@ -232,7 +255,10 @@ impl NetworkResources {
                 .send()
                 .await
                 .map_err(|_| Error::ConfigRead)?;
-            if !response.status().is_success()
+            if response.status() != reqwest::StatusCode::OK
+                || response
+                    .headers()
+                    .contains_key(reqwest::header::CONTENT_RANGE)
                 || response.content_length().is_some_and(|n| n > limit as u64)
             {
                 return Err(Error::ConfigRead);
@@ -244,7 +270,10 @@ impl NetworkResources {
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            return Ok(Some(bytes));
+            return Ok(Some(bytes.into()));
+        }
+        if !local {
+            return Ok(previous.clone());
         }
         match path {
             Some(path) => {
@@ -252,9 +281,16 @@ impl NetworkResources {
                 tokio::task::spawn_blocking(move || crate::config::read_limited(&path, limit))
                     .await
                     .map_err(|_| Error::ConfigRead)?
-                    .map(Some)
+                    .map(|bytes| Some(bytes.into()))
             }
             None => Ok(None),
         }
     }
+}
+async fn compile(raw: &Raw, config: &Config) -> Result<Arc<NetworkPolicy>, Error> {
+    let raw = raw.clone();
+    let config = config.clone();
+    tokio::task::spawn_blocking(move || raw.compile(&config))
+        .await
+        .map_err(|_| Error::Config)?
 }
