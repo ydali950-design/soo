@@ -1,5 +1,12 @@
 # 核验事实
 
+## 中文使用手册核验
+
+- 新参数手册覆盖flat::KEYS精确72键；默认值、范围与单位经源码及6.3只读审查核对。PROXY force要求合法头部，不证明真实中转；正常transport失败保留仍有效授权，协议不匹配等明确撤权条件不等待stale期限。旧公开迁移成功回执为active/exited，cgroup路径非空不等于仍有存活进程。
+- GitHub API实读最新公开迁移预发布为migration-20270102.2，标签cf60468d745e872b3ddeff37da871036be7c737c；入口SHA0586cade49b80ae161637ec0a6f07efcf1a852057e4199ed4fa241ac941c5591。其程序来自b5daa4a，不含当前独立TCP/DNS/Geo新能力；已有基础soo_routes，不能写成旧包无任何路由。
+- 面板源码核对GET节点/用户、POST节点状态/traffic/aliveip，查询key/node_id；POST成功需ret数字1、data字符串ok。配置type=sspanel-uim与响应type=ss-panel-v3-mod_Uim不同。webapi_url只填HTTPS根地址，不跟随跳转或系统代理。
+- 手装服务强制EnvironmentFile、权限能力集为空；旧迁移包不含手装soo.service。batches需要停服且可能将遗留sending转quarantined，不是无副作用的纯读取。公开旧包与主线源码安装流程分别说明，不执行安装命令来验证文档。
+
 - 在线IP门槛隔离实测：固定soga3.2.0构建，submit_interval=2、submit_alive_ip_min_traffic=1，单用户单IP VMess AEAD真实TCP回显。上传/下载各499、500、501、511字节均未上报；各512、513字节上报，下一空闲周期不再上报。对应计费JSON精确等于真实载荷，证实1024字节含等值、按2秒窗；不外推所有版本或已关闭IP语义。7组进程仍存活，原4服务6文件保持，原始私有结果alive_threshold_probe2.result.json。
 
 - 在线IP门槛新任务：原文reference/soga-config.txt第308行确认字段submit_alive_ip_min_traffic、缺省0、单位KB、一个上报周期内按用户流量过滤；没有说明1000/1024。soo当前alive_loop固定30秒，从Registry.alive读取仍有连接的已准入IP，Meter.take供独立流量报告使用，不能将IP过滤应用到计费流量。

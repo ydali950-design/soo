@@ -1,5 +1,7 @@
 # TCP 配额、路由和 DNS
 
+[文档首页](README.md) · [配置参数](guide/CONFIGURATION.md) · [运行维护](guide/OPERATIONS.md)
+
 本文说明当前实现，不代表完整 soga 功能替代。配置键区分大小写；示例是现有有效 `.conf` 的追加内容，面板地址、密钥和节点配置沿用原配置。实际测试范围和结果见 [Linux 验收记录](NETWORK_ACCEPTANCE.md)。
 
 ## 仅 TCP 跨节点连接数

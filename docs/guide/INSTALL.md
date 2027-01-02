@@ -4,7 +4,7 @@
 
 本页在使用 systemd 的 Linux 主机上安装一个 `soo.service`，以独立用户运行一个面板节点。以下源码构建步骤面向 Debian/Ubuntu、Linux x86_64 GNU；其他架构不在当前交付范围内。已有 soga 节点请先阅读[迁移手册](MIGRATION.md)，不要用首次安装步骤覆盖原服务。
 
-soo 免费使用，安装和运行不需要 soga 授权码。连接面板仍需该面板的 API 密钥。
+soo 安装和运行不需要 soga 授权码。连接面板仍需该面板的 API 密钥。
 
 ## 1. 获取当前功能版本
 

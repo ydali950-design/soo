@@ -19,7 +19,18 @@
 
 ## Next Step
 
-本轮 TCP、路由和 DNS 实现及 Linux 验收已完成，验收记录见 docs/NETWORK_ACCEPTANCE.md。代码同步 GitHub；未发布新迁移包、未替换客户节点。
+整理面向管理员的中文使用文档，核对命令、配置默认值与已发布版本，集成审查后同步 GitHub。
+
+## 当前：GitHub 中文使用文档
+
+基准0780658e24a3edeb8ceaf3627f437aefdad95ad6，工作区干净。用户要求类似soga的使用文档；使用GitHub原生Markdown目录及主题页，不新增网站部署或产品功能。
+
+- [x] 读取四Skill、现有代码/配置/部署文档，查询公开Release；最新仍为migration-20270102.2预发布，TCP/路由/DNS新增能力在main源码，未发新迁移包。
+- [x] 编写文档首页、安装运维、参数/协议、面板对接和迁移排障导航；沿用准确字段与真实发布入口。
+- [x] 交叉审计命令、参数、版本范围和示例；9页140个本地链接、28段shell语法、16段配置及30张表静态检查通过，72/72平铺字段覆盖；GitHub渲染首页与参数页通过。未执行部署或功能测试。
+- [ ] 提交并推送GitHub，读取远端内容确认发布；清理本轮已集成干净worktree。
+
+run=20270102-194944，两个独立子任务无共享写入：docs_deployment仅docs/guide/INSTALL.md与OPERATIONS.md，docs_configuration仅docs/guide/CONFIGURATION.md与PROTOCOLS.md。两者同基准、分支codex/20270102-194944/<task>、worktree C:/Users/barne/.codex/worktrees/parallel/soo/20270102-194944/<task>；只能静态验证并提交，不push。root负责README、docs/README.md、PANEL.md、MIGRATION.md、导航/计划/集成与发布；6.3只读核对代码和最终文档。
 
 ## 当前：TCP跨节点限制、路由与DNS兼容
 

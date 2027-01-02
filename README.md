@@ -4,6 +4,20 @@ Rust 原生 SSPanel 节点服务端。代理数据由本进程处理，TLS 使�
 
 当前仅交付 Linux 程序包，CI 构建目标为 Linux x86_64 GNU。Windows 暂不构建或交付。
 
+## 中文使用文档
+
+**[打开 soo 使用文档](docs/README.md)**：按安装、面板对接、配置参数、协议、路由/DNS、迁移和排障分章阅读。
+
+| 快速入口 | 内容 |
+| --- | --- |
+| [安装与启动](docs/guide/INSTALL.md) | 源码构建、首次安装、systemd 启动 |
+| [配置参数](docs/guide/CONFIGURATION.md) | 参数表、默认值、单位、Redis 和在线 IP 门槛 |
+| [SSPanel 对接](docs/guide/PANEL.md) | 节点类型、自动端口和 API 放行 |
+| [从 soga 迁移](docs/guide/MIGRATION.md) | 已发布版本的单命令入口、预检和回滚 |
+| [运行维护与排障](docs/guide/OPERATIONS.md) | 日志、升级、备份与计费异常 |
+
+最新公开迁移包目前为 `migration-20270102.2` 预发布；主线新增 TCP 跨节点限制、路由/DNS 增强尚未打入新的公开迁移包。使用前查看[版本说明](docs/README.md)，不要将主线功能与旧包混用。
+
 ## 支持范围
 
 | 项目 | 首版行为 |
@@ -150,14 +164,13 @@ sudo -u soo /usr/local/bin/soo batches --config /etc/soo/soo.conf
 
 现有测试使用本地模拟面板、合成用户和临时 TLS 证书，不依赖生产凭据。自动化测试通过不等同于真实客户端、真实面板、不同发行版或生产负载已验收；部署前还需完成目标环境的端到端验收。
 
-已使用 Windows amd64 的 Mihomo Meta `v1.19.34` 完成独立客户端互通测试：隔离临时配置及回环 mixed port，不修改系统代理、不启用 TUN；固定临时测试证书指纹并保持 `skip-cert-verify: false`，验证真实 HTTP TCP 和 SOCKS5 UDP 请求。该测试默认标记为 `#[ignore]`，**默认 CI 不执行它**。自行准备 Mihomo 二进制后，将下方路径替换为其绝对路径，在仓库根目录运行：
+当前功能运行验收在授权 Linux 测试机完成，最近的独立客户端互通与 Redis/DNS 结果见[网络验收记录](docs/NETWORK_ACCEPTANCE.md)。外部客户端互通用例标记为 `#[ignore]`，需要显式选择；自行准备 Linux Mihomo 二进制后，在隔离测试环境的仓库根目录运行：
 
-```powershell
-$env:SOO_TEST_MIHOMO = 'C:\tools\mihomo.exe'
-cargo +1.96.0 test --locked --test mihomo -- --ignored
+```sh
+SOO_TEST_MIHOMO=/absolute/path/to/mihomo cargo +1.96.0 test --locked --test mihomo -- --ignored
 ```
 
-Linux 对应命令为 `SOO_TEST_MIHOMO=/absolute/path/to/mihomo cargo +1.96.0 test --locked --test mihomo -- --ignored`；这给出验证方法，不表示该平台的外部客户端互通已完成。
+将示例路径换成实际二进制绝对路径。测试使用临时配置与回环端口，不修改系统代理或启用 TUN。较早的 Windows 客户端测试保留在对应历史记录中，不作为 Windows 程序包交付承诺。本轮本机及 CI 仅做静态检查和编译，运行测试以指定 Linux 测试机记录为准。
 
 日志以固定错误类别、操作事件和必要的节点/批次标识为主，不输出完整面板 URL、密钥和响应正文。面板自身仍需对访问日志中的 `key` 查询参数脱敏；上游反向代理的日志不受 soo 控制。
 

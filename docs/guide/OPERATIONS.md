@@ -41,8 +41,7 @@ sudo journalctl -u soo -f -o cat
 主配置或 `soo.env` 修改后需要重启。可以先检查配置：
 
 ```sh
-sudo -u soo /usr/local/bin/soo check --config /etc/soo/soo.conf
-sudo systemctl restart soo
+sudo -u soo /usr/local/bin/soo check --config /etc/soo/soo.conf && sudo systemctl restart soo
 sudo journalctl -u soo -n 100 --no-pager -o cat
 ```
 
@@ -95,24 +94,23 @@ sudo systemctl start soo
 
 ```sh
 soo_backup="/var/backups/soo/$(date -u +%Y%m%dT%H%M%SZ)"
-sudo install -d -o root -g root -m 0700 "$soo_backup"
+sudo install -d -o root -g root -m 0700 "$soo_backup" && \
 sudo tar --acls --xattrs -C / -czf "$soo_backup/files.tar.gz" \
-  etc/soo var/lib/soo etc/systemd/system/soo.service usr/local/bin/soo
+  etc/soo var/lib/soo etc/systemd/system/soo.service usr/local/bin/soo && \
 sudo chmod 0600 "$soo_backup/files.tar.gz"
 ```
 
-备份含密钥和账本，仅保存在受限位置。不要在服务运行时复制或编辑账本；若同一状态目录还被其他 soo 实例使用，应先按各实例的停机计划处理，不能把上述单实例备份当成一致性快照。
+确认备份命令全部成功后再更新程序。备份含密钥和账本，仅保存在受限位置。不要在服务运行时复制或编辑账本；若同一状态目录还被其他 soo 实例使用，应先按各实例的停机计划处理，不能把上述单实例备份当成一致性快照。
 
 在新源码的仓库根目录执行以下命令。先安装临时程序并检查，检查成功后才替换和启动：
 
 ```sh
-sudo install -o root -g root -m 0755 target/release/soo /usr/local/bin/soo.new
+sudo install -o root -g root -m 0755 target/release/soo /usr/local/bin/soo.new && \
 sudo -u soo /usr/local/bin/soo.new check --config /etc/soo/soo.conf
 ```
 
 ```sh
-sudo mv /usr/local/bin/soo.new /usr/local/bin/soo
-sudo systemctl start soo
+sudo mv /usr/local/bin/soo.new /usr/local/bin/soo && sudo systemctl start soo
 sudo systemctl status soo --no-pager
 sudo journalctl -u soo -n 100 --no-pager -o cat
 ```
