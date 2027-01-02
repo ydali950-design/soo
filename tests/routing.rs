@@ -1,4 +1,5 @@
 use soo::{
+    geo::GeoData,
     model::{Endpoint, Host, IpStrategy, Transport},
     routing::{RouteError, RouteTable},
 };
@@ -26,6 +27,117 @@ fn choose(table: &RouteTable, endpoint: &Endpoint) -> Result<Endpoint, RouteErro
 
 fn single_route(rule: &str) -> String {
     format!("enable=true\n[[routes]]\nrules=['{rule}']\n[[routes.Outs]]\ntype='direct'\n")
+}
+
+#[test]
+fn node_routes_observe_table_order_protocol_and_the_instance_id() {
+    let any = "[[routes]]\nrules=['*']\n[[routes.Outs]]\ntype='direct'\n";
+    let node = "[[routes]]\nrules=['node_id:1,42,91']\n[[routes.Outs]]\ntype='redirect'\nserver='192.0.2.20'\nport=444\n";
+    let geo = Arc::new(GeoData::default());
+    let parse = |text: String, id| RouteTable::parse_with_context(&text, id, geo.clone()).unwrap();
+    let endpoint = domain("www.example.invalid", 443);
+    let redirected = ip("192.0.2.20", 444);
+    let source = "192.0.2.10".parse().unwrap();
+
+    let late = parse(format!("enable=true\n{any}{node}"), 42);
+    assert_eq!(choose(&late, &endpoint).unwrap(), endpoint);
+    let early = parse(format!("enable=true\n{node}{any}"), 42);
+    assert_eq!(choose(&early, &endpoint).unwrap(), redirected);
+    let other = parse(format!("enable=true\n{node}{any}"), 7);
+    assert_eq!(
+        other
+            .choose(&endpoint, Transport::Tcp, 42, source)
+            .unwrap()
+            .target,
+        endpoint
+    );
+
+    let udp = node.replace("[[routes]]", "[[routes]]\nprotocol='udp'");
+    let limited = parse(format!("enable=true\n{udp}{any}"), 42);
+    assert_eq!(choose(&limited, &endpoint).unwrap(), endpoint);
+    assert_eq!(
+        limited
+            .choose(&endpoint, Transport::Udp, 7, source)
+            .unwrap()
+            .target,
+        redirected
+    );
+}
+
+#[test]
+fn node_lists_are_alternatives_and_invalid_ids_never_hide_behind_a_match() {
+    let geo = Arc::new(GeoData::default());
+    let text = single_route("node_id:5").replace("'node_id:5'", "'node_id:5','port:53'");
+    let table = RouteTable::parse_with_context(&text, 42, geo.clone()).unwrap();
+    assert!(choose(&table, &ip("192.0.2.1", 53)).is_ok());
+    assert_eq!(
+        choose(&table, &ip("192.0.2.1", 443)),
+        Err(RouteError::NoMatch)
+    );
+    for item in [
+        "",
+        "0",
+        "-1",
+        "+1",
+        "1.1",
+        "42,",
+        "42, 5",
+        "1,,3",
+        "42,9223372036854775808",
+        "18446744073709551616",
+    ] {
+        let text = single_route(&format!("node_id:{item}"));
+        assert!(matches!(
+            RouteTable::parse_with_context(&text, 42, geo.clone()),
+            Err(RouteError::InvalidRule)
+        ));
+    }
+    for id in [0, u64::MAX] {
+        assert!(matches!(
+            RouteTable::parse_with_context(&text, id, geo.clone()),
+            Err(RouteError::InvalidConfig)
+        ));
+    }
+}
+
+#[test]
+fn geographic_rules_match_only_the_corresponding_destination_type() {
+    // V2Ray protobuf wire records for XY: Domain geo.invalid and 192.0.2.0/24.
+    let sites = b"\x0a\x15\x0a\x02XY\x12\x0f\x08\x02\x12\x0bgeo.invalid";
+    let ips = b"\x0a\x0e\x0a\x02XY\x12\x08\x0a\x04\xc0\x00\x02\x00\x10\x18";
+    let geo = Arc::new(GeoData::from_bytes(Some(sites), Some(ips)).unwrap());
+    let site =
+        RouteTable::parse_with_context(&single_route("geosite:xy"), 42, geo.clone()).unwrap();
+    let network = RouteTable::parse_with_context(&single_route("geoip:XY"), 42, geo).unwrap();
+    let name = domain("NEW.GEO.INVALID.", 443);
+    let address = ip("192.0.2.101", 443);
+    assert!(choose(&site, &name).is_ok());
+    assert!(choose(&network, &address).is_ok());
+    assert_eq!(
+        choose(&site, &domain("notgeo.invalid", 443)),
+        Err(RouteError::NoMatch)
+    );
+    assert_eq!(
+        choose(&network, &ip("192.0.3.0", 443)),
+        Err(RouteError::NoMatch)
+    );
+    assert_eq!(choose(&site, &address), Err(RouteError::NoMatch));
+    assert_eq!(choose(&network, &name), Err(RouteError::NoMatch));
+}
+
+#[test]
+fn missing_geo_records_prevent_configuration_including_disabled_tables() {
+    let geo = Arc::new(GeoData::default());
+    for rule in ["geosite:private", "geoip:private", "geoip:", "geosite:x y"] {
+        let text = single_route(rule);
+        for text in [text.clone(), text.replace("enable=true", "enable=false")] {
+            let err = RouteTable::parse_with_context(&text, 42, geo.clone())
+                .err()
+                .unwrap();
+            assert_eq!(err, RouteError::InvalidGeo);
+            assert_eq!(err.to_string(), "routing_geo_invalid");
+        }
+    }
 }
 
 fn error(config: &str) -> RouteError {

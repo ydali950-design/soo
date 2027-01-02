@@ -5,14 +5,20 @@
 //! DNS names are ASCII, case-insensitive, and may have one final root dot.
 //! Address rules inspect literal addresses; this module performs no DNS I/O.
 
-use crate::model::{Endpoint, Host, IpStrategy, Outbound, Transport};
+use crate::{
+    geo::{GeoData, GeoIp, GeoSite},
+    model::{Endpoint, Host, IpStrategy, Outbound, Transport},
+};
 use ipnet::IpNet;
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ops::RangeInclusive,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 const MAX_CONFIG_BYTES: usize = 256 * 1024;
@@ -33,6 +39,8 @@ pub enum RouteError {
     EmptyRoutes,
     #[error("routing_invalid_rule")]
     InvalidRule,
+    #[error("routing_geo_invalid")]
+    InvalidGeo,
     #[error("routing_unsupported_rule")]
     UnsupportedRule,
     #[error("routing_invalid_protocol")]
@@ -105,6 +113,9 @@ enum Rule {
     Domain(String),
     Regex(Regex),
     Ip(IpNet),
+    GeoSite(Arc<GeoSite>),
+    GeoIp(Arc<GeoIp>),
+    Node(bool),
     Ports(Vec<RangeInclusive<u16>>),
 }
 
@@ -157,6 +168,23 @@ impl RouteTable {
     /// Parse and validate every configured route, including disabled tables.
     /// Unknown keys and unsupported features are errors; they are not ignored.
     pub fn parse(input: &str) -> Result<Self, RouteError> {
+        Self::compile(input, None)
+    }
+
+    /// Bind node rules to this instance and resolve Geo categories during
+    /// configuration loading. No per-request user id is used as a node id.
+    pub fn parse_with_context(
+        input: &str,
+        node_id: u64,
+        geo: Arc<GeoData>,
+    ) -> Result<Self, RouteError> {
+        if node_id == 0 || node_id > i64::MAX as u64 {
+            return Err(RouteError::InvalidConfig);
+        }
+        Self::compile(input, Some((node_id, &geo)))
+    }
+
+    fn compile(input: &str, context: Option<(u64, &GeoData)>) -> Result<Self, RouteError> {
         if input.len() > MAX_CONFIG_BYTES {
             return Err(RouteError::CapacityExceeded);
         }
@@ -203,7 +231,7 @@ impl RouteTable {
                     }
                     let mut compiled = Vec::with_capacity(rules.len());
                     for rule in rules {
-                        compiled.push(Rule::parse(&rule, &mut regex_count)?);
+                        compiled.push(Rule::parse(&rule, &mut regex_count, context)?);
                     }
                     compiled
                 }
@@ -303,7 +331,11 @@ impl Protocol {
 }
 
 impl Rule {
-    fn parse(value: &str, regex_count: &mut usize) -> Result<Self, RouteError> {
+    fn parse(
+        value: &str,
+        regex_count: &mut usize,
+        context: Option<(u64, &GeoData)>,
+    ) -> Result<Self, RouteError> {
         if value.is_empty()
             || value.len() > MAX_RULE_BYTES
             || !value.is_ascii()
@@ -323,6 +355,34 @@ impl Rule {
         match kind {
             "full" => Ok(Self::Full(dns_name(payload)?)),
             "domain" => Ok(Self::Domain(dns_name(payload)?)),
+            "geosite" => {
+                let (_, geo) = context.ok_or(RouteError::UnsupportedRule)?;
+                Ok(Self::GeoSite(
+                    geo.geosite(payload).map_err(|_| RouteError::InvalidGeo)?,
+                ))
+            }
+            "geoip" => {
+                let (_, geo) = context.ok_or(RouteError::UnsupportedRule)?;
+                Ok(Self::GeoIp(
+                    geo.geoip(payload).map_err(|_| RouteError::InvalidGeo)?,
+                ))
+            }
+            "node_id" => {
+                let (node_id, _) = context.ok_or(RouteError::UnsupportedRule)?;
+                let mut matched = false;
+                // Validate the entire list even after finding the current node.
+                for item in payload.split(',') {
+                    if !item.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(RouteError::InvalidRule);
+                    }
+                    let id = item.parse::<u64>().map_err(|_| RouteError::InvalidRule)?;
+                    if id == 0 || id > i64::MAX as u64 {
+                        return Err(RouteError::InvalidRule);
+                    }
+                    matched |= id == node_id;
+                }
+                Ok(Self::Node(matched))
+            }
             "regexp" => {
                 if payload.is_empty() {
                     return Err(RouteError::InvalidRegex);
@@ -391,6 +451,9 @@ impl Rule {
             }
             (Self::Regex(regex), Host::Name(name)) => regex.is_match(name),
             (Self::Ip(net), Host::Ip(ip)) => net.contains(ip),
+            (Self::GeoSite(site), Host::Name(name)) => site.matches(name),
+            (Self::GeoIp(ranges), Host::Ip(ip)) => ranges.matches(*ip),
+            (Self::Node(matched), _) => *matched,
             (Self::Ports(ports), _) => ports.iter().any(|range| range.contains(&endpoint.port)),
             _ => false,
         }
