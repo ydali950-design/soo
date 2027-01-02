@@ -505,3 +505,4 @@
 - 审计发现DNS单族回复会受另一族超时牵连、TLS域名与DoH URL authority不同、资源读取FIFO可阻塞、系统getaddrinfo不可取消及答案owner未过滤。已逐项分派/修复，普通系统解析和答案owner仍由6.3独立提交，root统一接线及Linux验证。一次读取未存在的工作流文件失败，随后从实际文件列表取得linux-test-bundle.yml；未据此修改配置。
 - DNS缓存0边界实测完成：固定soga3.2.0，上游TTL1秒，595秒仍1次查询，605.216秒增至2次，三个全新客户端均回显成功，原4/6未变。集成0按默认10分钟处理；不把探针称为精确测得600秒。DNS答案归属和异步系统解析已集成，原始路径及hash保留私有证据。
 - Linux迁移helper首次：environment通过、352项转换通过、25项回滚通过；新network helper在模拟ExecStart与真实holder进程exe不一致处失败。未触及产品服务，原4/6不变。正在修正模拟快照声明并重跑，不能将此批称为全通过。
+- 修正后固定cbe13ff：Linux environment、352项转换、25项回滚、118项网络迁移helper全部通过，原4/6保持。真实systemd新增两个网络case已静审集成；root发现路由fixture缺少默认直连，另提交补齐后再执行。固定cbe13ff的Linux纯编译run53287431781进行中，产品源未因后续harness/文档变动。

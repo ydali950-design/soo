@@ -12,13 +12,14 @@ Rust 原生 SSPanel 节点服务端。代理数据由本进程处理，TLS 使�
 | 面板 | 核验的 SSPanel `/mod_mu` 契约，`type="ss-panel-v3-mod_Uim"`；Trojan `sort=14`，VMess `sort=11`，SSR `sort=0/10, mu_only=1` |
 | 用户授权 | 同步用户、撤销连接、来源 IP 数限制、指定来源 IP 断开、目的 IP/端口限制 |
 | 限速 | 每用户及节点总限速；上下行共享额度，单位 Mbps，`0` 表示不限速 |
-| 跨节点 | 可选 Redis 共享来源 IP 数、连接数和用户上下行总速率；故障自动降级为本机限制，已有连接继续、新连接按本机限制准入 |
+| 跨节点 | 可选 Redis 共享来源 IP 数、连接数、独立 TCP 配额和用户上下行总速率；故障自动降级为本机限制，已有连接继续、新连接按本机限制准入 |
 | PROXY protocol | TCP 入站 v1/v2、SSR UDP 入站 v2 DGRAM；可混合直连，来源白名单可选 |
 | 出站 | `direct`、`redirect`，IPv4/IPv6 绑定和地址族优先顺序 |
+| 路由/DNS | Geo、节点和目标规则；UDP/TCP/DoT/DoH DNS 分流、固定缓存及完整策略更新，见[网络配置](docs/NETWORK_CONFIG.md) |
 | 流量 | 计量转发成功的有效载荷字节，SQLite 账本记录待发送批次；不包含 TLS/协议封装开销 |
 | 运维 | 本地配置检查、JSON 日志、SIGTERM/Ctrl+C 停机、路由和证书定时重载 |
 
-**soo 不是完整的 soga 替代品。** 未实现 gRPC、XTLS、WebSocket、ACME 自动证书、geoip/geosite/node_id 路由、代理型出站、出站健康检查及出站 PROXY protocol。不要把其他软件的整份配置直接复制进来；字段大小写严格，未知字段会被拒绝。
+**soo 不是完整的 soga 替代品。** 未实现 gRPC、XTLS、WebSocket、ACME 自动证书、代理型出站、出站健康检查及出站 PROXY protocol。不要把其他软件的整份配置直接复制进来；字段大小写严格，未知字段会被拒绝。
 
 ## 获取与构建
 
@@ -117,11 +118,11 @@ soo check --config /etc/soo/config.toml
 [默认示例](examples/routes.toml) 显式放行 TCP/UDP 直连；[重定向示例](examples/routes-redirect.toml) 展示指定域名的双出口轮询。重定向只改变目标地址，不提供 SOCKS、HTTP CONNECT 或其他上游代理协议。
 
 - `enable=true` 后按配置顺序使用第一条命中路由；同一条 `rules` 是 OR，`protocol` 与规则是 AND。未匹配请求被拒绝，不隐式直连。需要兜底时显式配置 `rules=["*"]`。
-- 支持 `*`、域名子串、`full:`、`domain:`、`regexp:`、`ip:`（IP/CIDR）、`port:`（例如 `port:1-1024,12345`）。域名按 DNS 语义忽略大小写并规范末尾点；`ip:` 不会主动对域名做 DNS 查询。
+- 支持 `*`、域名子串、`full:`、`domain:`、`regexp:`、`ip:`（IP/CIDR）、`geosite:`、`geoip:`、`node_id:`、`port:`（例如 `port:1-1024,12345`）。域名按 DNS 语义忽略大小写并规范末尾点；`ip:` 和 `geoip:` 不会主动对域名做 DNS 查询。
 - `protocol` 支持 `tcp`、`udp`、`tcp,udp`。`balance` 支持 `random`、`round_robin`、`ip_hash`、`user_id_hash`；后两者采用本项目 FNV-1a 规则，不承诺与其他软件出口编号一致。
 - 出站表名必须是 `[[routes.Outs]]`。`direct` 保留目标；`redirect` 需要 `server` 和 `port`，其中 `port=0` 保留原端口。
 - `listen`、`listen_ipv4`、`listen_ipv6` 是**出站源地址**，不是入站监听端口。独立地址族字段覆盖同族 `listen`；值必须是服务器实际拥有的 IP。`listen_strategy` 为 `ipv4_first` 或 `ipv6_first`。
-- `health_check` 缺省为关闭，这是 soo 的首版行为；显式启用会报错。`send_tcp_proxy_protocol`、`send_udp_proxy_protocol` 只接受关闭。禁用整个路由表（`enable=false`）或省略主配置的 `routes` 时使用直连。
+- 原生soo的`health_check`缺省为关闭；迁移模式要求启用路由的每条显式为false，显式启用会报错。`send_tcp_proxy_protocol`、`send_udp_proxy_protocol`只接受关闭。禁用整个路由表（`enable=false`）或未配置任何路由来源时使用直连；`.conf`也会读取同目录已有路由文件。
 
 配置文件上限为 256 KiB；路由最多 256 条，规则总数最多 4096，单路由最多 512 条规则、64 个出口。复杂正则有额外编译限制，超限会拒绝加载。
 
