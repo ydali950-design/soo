@@ -22,11 +22,11 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
     process::{Child, Command},
     sync::{Notify, Semaphore},
     task::JoinHandle,
@@ -204,6 +204,12 @@ impl Process {
     }
 }
 
+#[derive(Clone)]
+struct AliveReport {
+    received: Instant,
+    body: Value,
+}
+
 struct PanelState {
     keys: Mutex<Vec<String>>,
     node_protocol: AtomicU8,
@@ -213,6 +219,10 @@ struct PanelState {
     unknown_traffic_response: AtomicBool,
     hold_traffic_response: AtomicBool,
     traffic: Mutex<Vec<Value>>,
+    alive: Mutex<Vec<AliveReport>>,
+    unknown_alive_response: AtomicBool,
+    hold_alive_response: AtomicBool,
+    alive_release: Semaphore,
     changed: Notify,
     release: Semaphore,
 }
@@ -226,6 +236,10 @@ impl Default for PanelState {
             unknown_traffic_response: AtomicBool::new(false),
             hold_traffic_response: AtomicBool::new(false),
             traffic: Mutex::new(Vec::new()),
+            alive: Mutex::new(Vec::new()),
+            unknown_alive_response: AtomicBool::new(false),
+            hold_alive_response: AtomicBool::new(false),
+            alive_release: Semaphore::new(0),
             changed: Notify::new(),
             release: Semaphore::new(0),
         }
@@ -253,6 +267,27 @@ impl PanelState {
     }
     fn traffic(&self) -> Vec<Value> {
         self.traffic.lock().unwrap().clone()
+    }
+    fn alive(&self) -> Vec<Value> {
+        self.alive
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|report| report.body.clone())
+            .collect()
+    }
+    async fn wait_alive(&self, count: usize) -> Instant {
+        timeout(Duration::from_secs(8), async {
+            loop {
+                let notified = self.changed.notified();
+                if let Some(report) = self.alive.lock().unwrap().get(count - 1) {
+                    return report.received;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("alive request did not arrive")
     }
     async fn wait_traffic(&self, count: usize) {
         timeout(Duration::from_secs(8), async {
@@ -282,7 +317,7 @@ impl Panel {
             .route("/mod_mu/nodes/42/info", get(node).post(ack))
             .route("/mod_mu/users", get(users))
             .route("/mod_mu/users/traffic", post(traffic))
-            .route("/mod_mu/users/aliveip", post(ack))
+            .route("/mod_mu/users/aliveip", post(alive))
             .with_state(state.clone());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self { url, state, task }
@@ -344,6 +379,21 @@ async fn traffic(State(state): State<Arc<PanelState>>, Json(body): Json<Value>) 
     }
     if billable && state.unknown_traffic_response.swap(false, Ordering::SeqCst) {
         Json(json!({"unexpected":"response-after-billing"}))
+    } else {
+        ack().await
+    }
+}
+async fn alive(State(state): State<Arc<PanelState>>, Json(body): Json<Value>) -> Json<Value> {
+    state.alive.lock().unwrap().push(AliveReport {
+        received: Instant::now(),
+        body,
+    });
+    state.changed.notify_waiters();
+    if state.hold_alive_response.load(Ordering::SeqCst) {
+        state.alive_release.acquire().await.unwrap().forget();
+    }
+    if state.unknown_alive_response.swap(false, Ordering::SeqCst) {
+        Json(json!({"unexpected":"alive-response"}))
     } else {
         ack().await
     }
@@ -507,6 +557,331 @@ async fn transfer(f: &Fixture) {
         .unwrap()
         .unwrap();
     assert_eq!(bytes, b"download");
+}
+
+mod alive_acceptance {
+    use super::*;
+
+    const PERIOD: Duration = Duration::from_secs(2);
+    const KIB: usize = 1024;
+
+    async fn fixture(threshold: u64, request_timeout: u64) -> Fixture {
+        let mut f = Fixture::new(PERIOD.as_secs(), None).await;
+        let text = std::fs::read_to_string(&f.config_path)
+            .unwrap()
+            .replace(
+                "report_secs=2",
+                &format!("report_secs=2\nsubmit_alive_ip_min_traffic={threshold}"),
+            )
+            .replace(
+                "request_timeout_secs=1",
+                &format!("request_timeout_secs={request_timeout}"),
+            )
+            .replace(
+                "stale_secs=4",
+                &format!("stale_secs={}", 2 * request_timeout + 2),
+            )
+            .replace("idle_timeout_secs=15", "idle_timeout_secs=60");
+        std::fs::write(&f.config_path, text).unwrap();
+        f.config = Config::load(&f.config_path).unwrap();
+        f
+    }
+
+    async fn tcp(f: &Fixture) -> (TlsStream<TcpStream>, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = f.connect(endpoint(listener.local_addr().unwrap())).await;
+        let (upstream, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        (client, upstream)
+    }
+
+    async fn udp(f: &Fixture) -> (TlsStream<TcpStream>, UdpSocket) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut stream = timeout(Duration::from_secs(3), async {
+            TlsConnector::from(f.client.clone())
+                .connect(
+                    "localhost".try_into().unwrap(),
+                    TcpStream::connect(f.config.server.listen).await.unwrap(),
+                )
+                .await
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        stream.write_all(credential().as_bytes()).await.unwrap();
+        stream.write_all(b"\r\n\x03").await.unwrap();
+        protocol::write_endpoint(&mut stream, &endpoint("0.0.0.0:0".parse().unwrap()))
+            .await
+            .unwrap();
+        stream.write_all(b"\r\n").await.unwrap();
+        stream.flush().await.unwrap();
+        (stream, socket)
+    }
+
+    fn payload(length: usize, sequence: u8) -> Vec<u8> {
+        (0..length)
+            .map(|index| (index as u8).wrapping_mul(31).wrapping_add(sequence))
+            .collect()
+    }
+
+    async fn tcp_payload(
+        client: &mut TlsStream<TcpStream>,
+        upstream: &mut TcpStream,
+        upload: usize,
+        download: usize,
+        sequence: u8,
+    ) {
+        timeout(Duration::from_secs(2), async {
+            let sent = payload(upload, sequence);
+            client.write_all(&sent).await.unwrap();
+            client.flush().await.unwrap();
+            let mut received = vec![0; upload];
+            upstream.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, sent);
+            let sent = payload(download, sequence.wrapping_add(1));
+            upstream.write_all(&sent).await.unwrap();
+            upstream.flush().await.unwrap();
+            let mut received = vec![0; download];
+            client.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, sent);
+        })
+        .await
+        .expect("TCP payload did not complete");
+    }
+
+    async fn udp_payload(
+        client: &mut TlsStream<TcpStream>,
+        socket: &UdpSocket,
+        upload: usize,
+        download: usize,
+        sequence: u8,
+    ) {
+        timeout(Duration::from_secs(2), async {
+            let target = endpoint(socket.local_addr().unwrap());
+            protocol::write_endpoint(client, &target).await.unwrap();
+            client.write_u16(upload.try_into().unwrap()).await.unwrap();
+            client.write_all(b"\r\n").await.unwrap();
+            let sent = payload(upload, sequence);
+            client.write_all(&sent).await.unwrap();
+            client.flush().await.unwrap();
+            let mut received = vec![0; upload + 1];
+            let (length, source) = socket.recv_from(&mut received).await.unwrap();
+            assert_eq!(length, upload);
+            assert_eq!(&received[..length], sent);
+            let sent = payload(download, sequence.wrapping_add(1));
+            assert_eq!(socket.send_to(&sent, source).await.unwrap(), download);
+            let frame = protocol::read_datagram(client).await.unwrap();
+            assert_eq!(frame.destination, target);
+            assert_eq!(frame.payload, sent);
+        })
+        .await
+        .expect("UDP payload did not complete");
+    }
+
+    fn assert_fresh_window(received: Instant) {
+        // A real alive request proves that the preceding producer window was
+        // consumed. Do not use an unrelated billing request as this barrier.
+        assert!(
+            received.elapsed() < PERIOD / 2,
+            "payload missed the first half of the observed alive window"
+        );
+    }
+
+    async fn assert_no_new_alive(state: &PanelState, count: usize) {
+        // Keep connections open across two complete producer periods. This also
+        // detects stale snapshots retried after a failed HTTP response.
+        tokio::time::sleep(PERIOD * 2 + Duration::from_millis(200)).await;
+        assert_eq!(state.alive().len(), count);
+    }
+
+    fn assert_alive(state: &PanelState, count: usize) {
+        let reports = state.alive();
+        assert_eq!(reports.len(), count);
+        for body in reports {
+            assert_eq!(body, json!({"data":[{"user_id":7,"ip":"127.0.0.1"}]}));
+        }
+    }
+
+    fn assert_billing(f: &Fixture, upload: u64, download: u64) {
+        let mut totals = (0, 0);
+        for body in f.panel.state.traffic() {
+            for row in body["data"].as_array().unwrap() {
+                assert_eq!(row["user_id"], 7);
+                totals.0 += row["u"].as_u64().unwrap();
+                totals.1 += row["d"].as_u64().unwrap();
+            }
+        }
+        assert_eq!(totals, (upload, download));
+        let journal = f.journal().unwrap();
+        assert!(journal.pending().unwrap().is_empty());
+        assert_eq!(journal.summary().unwrap().quarantined, 0);
+    }
+
+    async fn finish(
+        f: &Fixture,
+        process: Process,
+        upload: u64,
+        download: u64,
+        alive_reports: usize,
+    ) {
+        let before = f.panel.state.traffic().len();
+        // Call only after dropping every session. An empty heartbeat proves
+        // that the serialized billing loop has acknowledged the earlier batch,
+        // drained its meter and observed no admitted IPs. Stopping while an
+        // unrelated billable HTTP request is in flight would quarantine it.
+        timeout(Duration::from_secs(8), async {
+            loop {
+                let notified = f.panel.state.changed.notified();
+                if f.panel.state.traffic()[before..]
+                    .iter()
+                    .any(|body| body["data"].as_array().unwrap().is_empty())
+                {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("closed sessions did not reach an empty billing heartbeat");
+        process.stop().await;
+        assert_billing(f, upload, download);
+        assert_alive(&f.panel.state, alive_reports);
+    }
+
+    #[tokio::test]
+    async fn payload_threshold_combines_tcp_udp_and_resets_each_window() {
+        let f = fixture(1, 1).await;
+        let process = f.start().await;
+        let (mut client, mut upstream) = tcp(&f).await;
+        let (mut datagrams, socket) = udp(&f).await;
+
+        tcp_payload(&mut client, &mut upstream, KIB, 0, 1).await;
+        let window = f.panel.state.wait_alive(1).await;
+        assert_fresh_window(window);
+        tcp_payload(&mut client, &mut upstream, 255, 256, 2).await;
+        udp_payload(&mut datagrams, &socket, 256, 256, 3).await;
+        assert_fresh_window(window);
+        assert_no_new_alive(&f.panel.state, 1).await;
+
+        // The previous 1023 bytes must not combine with this later 1 byte.
+        tcp_payload(&mut client, &mut upstream, 1, 0, 4).await;
+        assert_no_new_alive(&f.panel.state, 1).await;
+
+        // Re-establish an observed window before testing equality. Both TCP
+        // and UDP remain open; their four payload directions total 1024.
+        tcp_payload(&mut client, &mut upstream, KIB, 0, 5).await;
+        let window = f.panel.state.wait_alive(2).await;
+        assert_fresh_window(window);
+        tcp_payload(&mut client, &mut upstream, 256, 256, 6).await;
+        udp_payload(&mut datagrams, &socket, 256, 256, 7).await;
+        assert_fresh_window(window);
+        let window = f.panel.state.wait_alive(3).await;
+        assert_fresh_window(window);
+        tcp_payload(&mut client, &mut upstream, 256, 256, 8).await;
+        udp_payload(&mut datagrams, &socket, 256, 257, 9).await;
+        assert_fresh_window(window);
+        f.panel.state.wait_alive(4).await;
+        assert_alive(&f.panel.state, 4);
+
+        drop((client, upstream, datagrams, socket));
+        finish(&f, process, 3584, 1537, 4).await;
+    }
+
+    #[tokio::test]
+    async fn failed_alive_response_does_not_replay_or_change_payload_billing() {
+        let f = fixture(1, 1).await;
+        f.panel
+            .state
+            .unknown_alive_response
+            .store(true, Ordering::SeqCst);
+        let process = f.start().await;
+        let (mut client, mut upstream) = tcp(&f).await;
+        let (mut datagrams, socket) = udp(&f).await;
+        tcp_payload(&mut client, &mut upstream, 2 * KIB, 0, 10).await;
+        f.panel.state.wait_alive(1).await;
+        process.events.wait("alive_report_failed", 1).await;
+        assert_no_new_alive(&f.panel.state, 1).await;
+
+        tcp_payload(&mut client, &mut upstream, 17, 19, 11).await;
+        udp_payload(&mut datagrams, &socket, 23, 29, 12).await;
+        assert_no_new_alive(&f.panel.state, 1).await;
+        tcp_payload(&mut client, &mut upstream, KIB, 0, 13).await;
+        f.panel.state.wait_alive(2).await;
+        assert_alive(&f.panel.state, 2);
+
+        drop((client, upstream, datagrams, socket));
+        finish(&f, process, 3112, 48, 2).await;
+    }
+
+    #[tokio::test]
+    async fn slow_alive_response_keeps_latest_window_instead_of_replaying_old_ips() {
+        let f = fixture(1, 10).await;
+        f.panel
+            .state
+            .hold_alive_response
+            .store(true, Ordering::SeqCst);
+        let process = f.start().await;
+        let (mut client, mut upstream) = tcp(&f).await;
+
+        tcp_payload(&mut client, &mut upstream, KIB, 0, 14).await;
+        let window = f.panel.state.wait_alive(1).await;
+        assert_fresh_window(window);
+        tcp_payload(&mut client, &mut upstream, KIB, 0, 15).await;
+        assert_fresh_window(window);
+        // B becomes eligible while request A is held; the next empty window C
+        // must replace B before the consumer is released.
+        tokio::time::sleep(PERIOD * 2 + Duration::from_millis(200)).await;
+        assert_eq!(f.panel.state.alive().len(), 1);
+        f.panel
+            .state
+            .hold_alive_response
+            .store(false, Ordering::SeqCst);
+        f.panel.state.alive_release.add_permits(1);
+        assert_no_new_alive(&f.panel.state, 1).await;
+
+        tcp_payload(&mut client, &mut upstream, KIB, 0, 16).await;
+        f.panel.state.wait_alive(2).await;
+        assert_alive(&f.panel.state, 2);
+        assert!(
+            !process
+                .events
+                .values
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event == "alive_report_failed"),
+            "the deliberately held request must finish successfully"
+        );
+        drop((client, upstream));
+        finish(&f, process, 3 * KIB as u64, 0, 2).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "real daemon compatibility check waits for the unchanged 30-second alive interval"]
+    async fn zero_threshold_keeps_unfiltered_thirty_second_interval() {
+        let f = fixture(0, 1).await;
+        let started = Instant::now();
+        let process = f.start().await;
+        let (mut client, mut upstream) = tcp(&f).await;
+        tcp_payload(&mut client, &mut upstream, 1, 0, 17).await;
+        let received = timeout(Duration::from_secs(36), async {
+            loop {
+                let notified = f.panel.state.changed.notified();
+                if let Some(report) = f.panel.state.alive.lock().unwrap().first() {
+                    return report.received;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("zero threshold did not preserve the 30-second alive report");
+        assert!(received.duration_since(started) >= Duration::from_secs(30));
+        assert_alive(&f.panel.state, 1);
+        drop((client, upstream));
+        finish(&f, process, 1, 0, 1).await;
+    }
 }
 
 #[tokio::test]
