@@ -35,6 +35,11 @@ impl Drop for DnsFixture {
 
 impl DnsFixture {
     async fn udp(last: u8) -> Self {
+        Self::selective_udp(last, &[]).await
+    }
+
+    async fn selective_udp(last: u8, silent: &[RecordType]) -> Self {
+        let silent = silent.to_vec();
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let address = socket.local_addr().unwrap();
         let queries = Arc::new(Mutex::new(Vec::new()));
@@ -45,6 +50,10 @@ impl DnsFixture {
             loop {
                 let (size, peer) = socket.recv_from(&mut buffer).await.unwrap();
                 let answer = response(&buffer[..size], last, &recorded, &failure);
+                let ty = Message::from_vec(&buffer[..size]).unwrap().queries[0].query_type();
+                if silent.contains(&ty) {
+                    continue;
+                }
                 socket.send_to(&answer, peer).await.unwrap();
             }
         });
@@ -183,7 +192,9 @@ fn address_formats_are_compiled_without_network_io() {
         "2001:db8::53",
         "tcp://resolver.example.test:5353",
         "tcp-tls://resolver.example.test:8853",
+        "tcp-tls://[2001:db8::53]:8853",
         "https://resolver.example.test:4443/custom-query",
+        "https://[2001:db8::53]:4443/custom-query?name=test",
     ] {
         resolver(config(vec![address.to_owned()]), None);
     }
@@ -320,6 +331,81 @@ async fn udp_family_strategies_preserve_order_and_only_filters() {
             .iter()
             .all(|(name, _)| name == "host.example.test.")
     );
+}
+
+#[tokio::test]
+async fn dual_stack_keeps_the_answer_when_the_other_family_is_silent() {
+    for (silent, strategy, expected) in [
+        (RecordType::AAAA, DnsStrategy::Ipv6First, "192.0.2.24"),
+        (RecordType::A, DnsStrategy::Ipv4First, "2001:db8::18"),
+    ] {
+        let fixture = DnsFixture::selective_udp(24, &[silent]).await;
+        let backup = DnsFixture::udp(25).await;
+        let yaml = format!("'{},{}': ['*']", fixture.address, backup.address);
+        let resolver = resolver(
+            DnsConfig {
+                strategy,
+                ..config(Vec::new())
+            },
+            Some(&yaml),
+        );
+        let addresses = tokio::time::timeout(
+            Duration::from_millis(900),
+            resolver.lookup_with_budget("one-family.example.test", Duration::from_secs(1)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(addresses, vec![expected.parse::<IpAddr>().unwrap()]);
+        let queries = fixture.queries.lock().unwrap();
+        for ty in [RecordType::A, RecordType::AAAA] {
+            assert!(queries.iter().any(|(_, question)| *question == ty));
+        }
+        assert_eq!(backup.count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn silent_upstreams_leave_time_for_backup_and_dial() {
+    let first = DnsFixture::selective_udp(26, &[RecordType::A]).await;
+    let second = DnsFixture::selective_udp(27, &[RecordType::A]).await;
+    let last = DnsFixture::udp(28).await;
+    let resolver = resolver(
+        config(
+            [&first, &second, &last]
+                .iter()
+                .map(|f| f.address.to_string())
+                .collect(),
+        ),
+        None,
+    );
+    let budget = Duration::from_secs(1);
+    let addresses = tokio::time::timeout(
+        Duration::from_millis(900),
+        resolver.lookup_with_budget("backup.example.test", budget),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(addresses, vec!["192.0.2.28".parse::<IpAddr>().unwrap()]);
+    assert!(first.count() > 0 && second.count() > 0 && last.count() > 0);
+}
+
+#[tokio::test]
+async fn matched_rule_exhaustion_does_not_use_default_or_take_the_dial_reserve() {
+    let silent = DnsFixture::selective_udp(29, &[RecordType::A]).await;
+    let default = DnsFixture::udp(30).await;
+    let yaml = format!("'{}': ['*']", silent.address);
+    let resolver = resolver(config(vec![default.address.to_string()]), Some(&yaml));
+    let result = tokio::time::timeout(
+        Duration::from_millis(950),
+        resolver.lookup_with_budget("exhausted.example.test", Duration::from_secs(1)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, Err(DnsError::ResolutionFailed));
+    assert!(silent.count() > 0);
+    assert_eq!(default.count(), 0);
 }
 
 #[tokio::test]

@@ -3,23 +3,40 @@
 
 use crate::geo::{GeoData, GeoSite};
 use hickory_resolver::{
-    TokioResolver,
+    ConnectionProvider, PoolContext, Resolver,
     config::{
-        ConnectionConfig, LookupIpStrategy, NameServerConfig, ResolveHosts, ResolverConfig,
+        ConnectionConfig, NameServerConfig, ProtocolConfig, ResolveHosts, ResolverConfig,
         ServerOrderingStrategy,
     },
-    net::runtime::TokioRuntimeProvider,
+    net::{
+        NetError,
+        runtime::{RuntimeProvider, Spawn, TokioRuntimeProvider},
+        tls::tls_client_connect_with_bind_addr,
+        xfer::{DnsExchange, DnsHandle, DnsMultiplexer, DnsResponseStream, FirstAnswer},
+    },
+    proto::{
+        op::{DnsRequest, DnsResponse},
+        rr::RecordType,
+    },
 };
 use regex::{Regex, RegexBuilder};
+use reqwest::{
+    Client, Url,
+    header::{ACCEPT, CONTENT_TYPE},
+};
 use serde::Deserialize;
 use serde_yaml_ng::Value;
 use std::{
     collections::HashMap,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::{sync::Mutex as AsyncMutex, time::timeout};
+use tokio::{
+    sync::Mutex as AsyncMutex,
+    time::{Instant as Deadline, timeout, timeout_at},
+};
 
 const MAX_CONFIG_BYTES: usize = 256 * 1024;
 const MAX_GROUPS: usize = 256;
@@ -122,7 +139,7 @@ struct Upstream {
 }
 
 struct CachedResolver {
-    resolver: TokioResolver,
+    resolver: Resolver<DnsProvider>,
     expires: Option<Instant>,
 }
 
@@ -190,6 +207,17 @@ impl DnsResolver {
     /// Return DNS-family-filtered addresses, retaining DNS preference order.
     /// The caller remains responsible for user policy and private-IP filtering.
     pub async fn lookup(&self, name: &str) -> Result<Vec<IpAddr>, DnsError> {
+        self.lookup_with_budget(name, Duration::from_secs(10)).await
+    }
+
+    /// The budget includes dialing. Reserve a quarter (at most three seconds)
+    /// for the caller to connect or send after a usable answer arrives.
+    pub async fn lookup_with_budget(
+        &self,
+        name: &str,
+        total: Duration,
+    ) -> Result<Vec<IpAddr>, DnsError> {
+        let started = Deadline::now();
         if let Ok(ip) = name.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
@@ -203,18 +231,21 @@ impl DnsResolver {
             }
             cache.remove(&name);
         }
+        let budget = total - (total / 4).min(Duration::from_secs(3));
+        let deadline = started + budget.min(QUERY_TIMEOUT * (MAX_GROUP_UPSTREAMS as u32 + 1));
         let addresses = if let Some(rule) = self
             .rules
             .iter()
             .find(|rule| rule.rules.iter().any(|r| r.matches(&name)))
         {
             // A matching rule is authoritative; failure never changes its resolver policy.
-            rule.group.lookup(&name, self.cache_time).await?
+            rule.group
+                .lookup(&name, self.cache_time, deadline, false)
+                .await?
         } else {
-            match self.default.lookup(&name, self.cache_time).await {
-                Ok(addresses) => addresses,
-                Err(_) => system_lookup(&name, self.default.strategy).await?,
-            }
+            self.default
+                .lookup(&name, self.cache_time, deadline, true)
+                .await?
         };
         if !self.cache_time.is_zero() {
             let now = Instant::now();
@@ -263,16 +294,33 @@ impl Group {
         })
     }
 
-    async fn lookup(&self, name: &str, cache_time: Duration) -> Result<Vec<IpAddr>, DnsError> {
-        for upstream in &self.upstreams {
-            if let Ok(Ok(addresses)) = timeout(
-                QUERY_TIMEOUT,
-                upstream.lookup(name, self.strategy, cache_time),
-            )
-            .await
+    async fn lookup(
+        &self,
+        name: &str,
+        cache_time: Duration,
+        deadline: Deadline,
+        fallback: bool,
+    ) -> Result<Vec<IpAddr>, DnsError> {
+        // Keep time for every configured backup, including the system resolver
+        // for the default group. Fast failures leave their unused time available.
+        for (index, upstream) in self.upstreams.iter().enumerate() {
+            let now = Deadline::now();
+            let count = self.upstreams.len() - index + usize::from(fallback);
+            let slice = (deadline.saturating_duration_since(now) / count as u32).min(QUERY_TIMEOUT);
+            if slice.is_zero() {
+                break;
+            }
+            if let Ok(addresses) = upstream
+                .lookup(name, self.strategy, cache_time, now + slice)
+                .await
             {
                 return Ok(addresses);
             }
+        }
+        if fallback && deadline > Deadline::now() {
+            return timeout_at(deadline, system_lookup(name, self.strategy))
+                .await
+                .map_err(|_| DnsError::ResolutionFailed)?;
         }
         Err(DnsError::ResolutionFailed)
     }
@@ -353,64 +401,230 @@ impl Upstream {
         })
     }
 
+    async fn prepare(&self, cache_time: Duration) -> Result<Resolver<DnsProvider>, DnsError> {
+        let mut slot = self.resolver.lock().await;
+        if let Some(cached) = slot.as_ref()
+            && cached
+                .expires
+                .is_none_or(|expires| expires > Instant::now())
+        {
+            return Ok(cached.resolver.clone());
+        }
+        let literal = self.host.parse::<IpAddr>().ok();
+        let addresses = match literal {
+            Some(ip) => vec![ip],
+            None => system_lookup(&self.host, DnsStrategy::Ipv4First).await?,
+        };
+        let config = ResolverConfig::from_name_servers(
+            addresses
+                .into_iter()
+                .map(|ip| NameServerConfig::new(ip, true, self.connections.clone()))
+                .collect(),
+        );
+        let mut builder = Resolver::builder_with_config(config, DnsProvider::default());
+        let options = builder.options_mut();
+        options.cache_size = 0;
+        options.timeout = QUERY_TIMEOUT;
+        options.attempts = 1;
+        options.num_concurrent_reqs = 1;
+        options.server_ordering_strategy = ServerOrderingStrategy::UserProvidedOrder;
+        options.use_hosts_file = ResolveHosts::Never;
+        let resolver = builder.build().map_err(|_| DnsError::ResolutionFailed)?;
+        *slot = Some(CachedResolver {
+            resolver: resolver.clone(),
+            expires: literal.is_none().then(|| {
+                let now = Instant::now();
+                now.checked_add(cache_time).unwrap_or(now)
+            }),
+        });
+        Ok(resolver)
+    }
+
     async fn lookup(
         &self,
         name: &str,
         strategy: DnsStrategy,
         cache_time: Duration,
+        deadline: Deadline,
     ) -> Result<Vec<IpAddr>, DnsError> {
-        let resolver = {
-            let mut slot = self.resolver.lock().await;
-            if let Some(cached) = slot.as_ref()
-                && cached
-                    .expires
-                    .is_none_or(|expires| expires > Instant::now())
-            {
-                cached.resolver.clone()
-            } else {
-                let literal = self.host.parse::<IpAddr>().ok();
-                let addresses = match literal {
-                    Some(ip) => vec![ip],
-                    None => system_lookup(&self.host, DnsStrategy::Ipv4First).await?,
-                };
-                let config = ResolverConfig::from_name_servers(
-                    addresses
-                        .into_iter()
-                        .map(|ip| NameServerConfig::new(ip, true, self.connections.clone()))
-                        .collect(),
-                );
-                let mut builder =
-                    TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
-                let options = builder.options_mut();
-                options.cache_size = 0;
-                options.timeout = QUERY_TIMEOUT;
-                options.attempts = 1;
-                options.num_concurrent_reqs = 1;
-                options.server_ordering_strategy = ServerOrderingStrategy::UserProvidedOrder;
-                options.use_hosts_file = ResolveHosts::Never;
-                options.ip_strategy = match strategy {
-                    DnsStrategy::Ipv4First => LookupIpStrategy::Ipv4AndIpv6,
-                    DnsStrategy::Ipv6First => LookupIpStrategy::Ipv6AndIpv4,
-                    DnsStrategy::Ipv4Only => LookupIpStrategy::Ipv4Only,
-                    DnsStrategy::Ipv6Only => LookupIpStrategy::Ipv6Only,
-                };
-                let resolver = builder.build().map_err(|_| DnsError::ResolutionFailed)?;
-                *slot = Some(CachedResolver {
-                    resolver: resolver.clone(),
-                    expires: literal.is_none().then(|| {
-                        let now = Instant::now();
-                        now.checked_add(cache_time).unwrap_or(now)
-                    }),
-                });
-                resolver
-            }
-        };
-        let answer = resolver
-            .lookup_ip(format!("{name}."))
+        let resolver = timeout_at(deadline, self.prepare(cache_time))
             .await
-            .map_err(|_| DnsError::ResolutionFailed)?;
-        ordered_addresses(answer.iter(), strategy)
+            .map_err(|_| DnsError::ResolutionFailed)??;
+        if Deadline::now() >= deadline {
+            return Err(DnsError::ResolutionFailed);
+        }
+        let name = format!("{name}.");
+        // Time each family independently. Timing out the entire join loses an
+        // already completed lookup when its sibling never replies.
+        let family = async |ty| {
+            timeout_at(deadline, resolver.lookup(name.as_str(), ty))
+                .await
+                .ok()?
+                .ok()
+        };
+        let (first, second) = match strategy {
+            DnsStrategy::Ipv4Only => (family(RecordType::A).await, None),
+            DnsStrategy::Ipv6Only => (family(RecordType::AAAA).await, None),
+            DnsStrategy::Ipv4First => tokio::join!(family(RecordType::A), family(RecordType::AAAA)),
+            DnsStrategy::Ipv6First => tokio::join!(family(RecordType::AAAA), family(RecordType::A)),
+        };
+        ordered_addresses(
+            first
+                .iter()
+                .chain(&second)
+                .flat_map(|answer| answer.answers())
+                .filter_map(|record| record.data.ip_addr()),
+            strategy,
+        )
     }
+}
+
+/// Keep Hickory's DNS lookups, name-server selection and response processing.
+/// Override only the encrypted transports: its stock DoT exchange disables SNI
+/// and its DoH connector uses the same string for TLS name and HTTP authority.
+#[derive(Clone, Default)]
+struct DnsProvider(TokioRuntimeProvider);
+
+#[derive(Clone)]
+enum Connection {
+    Exchange(DnsExchange<TokioRuntimeProvider>),
+    Https(Client, Url),
+}
+
+impl ConnectionProvider for DnsProvider {
+    type Conn = Connection;
+    type FutureConn = Pin<Box<dyn Future<Output = Result<Connection, NetError>> + Send>>;
+    type RuntimeProvider = TokioRuntimeProvider;
+
+    fn runtime_provider(&self) -> &Self::RuntimeProvider {
+        &self.0
+    }
+
+    fn new_connection(
+        &self,
+        ip: IpAddr,
+        config: &ConnectionConfig,
+        cx: &PoolContext,
+    ) -> Result<Self::FutureConn, NetError> {
+        let address = SocketAddr::new(ip, config.port);
+        match &config.protocol {
+            ProtocolConfig::Tls { server_name } => {
+                let name = rustls::pki_types::ServerName::try_from(server_name.to_string())
+                    .map_err(|_| NetError::Message("dns_invalid_tls_name"))?;
+                let mut tls = cx.tls.clone();
+                tls.enable_sni = true;
+                let (connect, sender) = tls_client_connect_with_bind_addr(
+                    address,
+                    config.bind_addr,
+                    name,
+                    Arc::new(tls),
+                    self.0.clone(),
+                );
+                let mut handle = self.0.create_handle();
+                let duration = cx.options.timeout;
+                let max_requests = cx.options.max_active_requests;
+                Ok(Box::pin(async move {
+                    let stream = timeout(duration, connect)
+                        .await
+                        .map_err(|_| NetError::Timeout)??;
+                    let mux = DnsMultiplexer::new(stream, sender)
+                        .with_timeout(duration)
+                        .with_max_active_requests(max_requests);
+                    let (exchange, background) = DnsExchange::from_stream(mux);
+                    handle.spawn_bg(background);
+                    Ok(Connection::Exchange(exchange))
+                }))
+            }
+            ProtocolConfig::Https { server_name, path } => {
+                let authority = match server_name.parse::<IpAddr>() {
+                    Ok(IpAddr::V6(ip)) => format!("[{ip}]"),
+                    _ => server_name.to_string(),
+                };
+                let url = Url::parse(&format!("https://{authority}:{}{path}", config.port))
+                    .map_err(|_| NetError::Message("dns_invalid_doh_url"))?;
+                // Pin this connection to the address selected during bootstrap.
+                // The URL retains the original TLS identity, port and query.
+                let mut tls = cx.tls.clone();
+                tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+                let client = Client::builder()
+                    .use_preconfigured_tls(tls)
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .resolve(server_name, address)
+                    .timeout(cx.options.timeout)
+                    .build()
+                    .map_err(|_| NetError::Message("dns_doh_client_failed"))?;
+                Ok(Box::pin(async move { Ok(Connection::Https(client, url)) }))
+            }
+            _ => {
+                let connect = self.0.new_connection(ip, config, cx)?;
+                Ok(Box::pin(
+                    async move { connect.await.map(Connection::Exchange) },
+                ))
+            }
+        }
+    }
+}
+
+impl DnsHandle for Connection {
+    type Runtime = TokioRuntimeProvider;
+    type Response = DnsResponseStream;
+
+    fn send(&self, request: DnsRequest) -> Self::Response {
+        match self {
+            Self::Exchange(exchange) => Box::pin(exchange.send(request).first_answer()).into(),
+            Self::Https(client, url) => {
+                Box::pin(doh_query(client.clone(), url.clone(), request)).into()
+            }
+        }
+    }
+}
+
+async fn doh_query(
+    client: Client,
+    url: Url,
+    mut request: DnsRequest,
+) -> Result<DnsResponse, NetError> {
+    const MIME: &str = "application/dns-message";
+    const INVALID: NetError = NetError::Message("dns_doh_invalid_response");
+    request.metadata.id = 0;
+    let mut response = client
+        .post(url)
+        .header(ACCEPT, MIME)
+        .header(CONTENT_TYPE, MIME)
+        .body(request.to_vec()?)
+        .send()
+        .await
+        .map_err(|_| NetError::Message("dns_doh_request_failed"))?;
+    let content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next());
+    if response.status() != reqwest::StatusCode::OK
+        || !content_type.is_some_and(|ty| ty.trim().eq_ignore_ascii_case(MIME))
+        || response
+            .content_length()
+            .is_some_and(|size| size > u64::from(u16::MAX))
+    {
+        return Err(INVALID);
+    }
+    let mut payload = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| INVALID)? {
+        if chunk.len() > usize::from(u16::MAX) - payload.len() {
+            return Err(INVALID);
+        }
+        payload.extend_from_slice(&chunk);
+    }
+    let answer = DnsResponse::from_buffer(payload)?;
+    if answer.metadata.id != request.metadata.id
+        || answer.metadata.op_code != request.metadata.op_code
+        || answer.metadata.truncation
+        || answer.queries != request.queries
+    {
+        return Err(INVALID);
+    }
+    Ok(answer)
 }
 
 async fn system_lookup(name: &str, strategy: DnsStrategy) -> Result<Vec<IpAddr>, DnsError> {
@@ -557,4 +771,187 @@ fn dns_name(value: &str) -> Result<String, DnsError> {
         .strip_suffix('.')
         .unwrap_or(value)
         .to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_resolver::{
+        TlsConfig,
+        proto::{
+            op::{Message, Query},
+            rr::{Name, RData, Record, rdata::A},
+        },
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    #[tokio::test]
+    async fn upstream_initialization_lock_consumes_the_same_lookup_budget() {
+        let resolver = DnsResolver::new(
+            DnsConfig::default(),
+            Some("'localhost': ['*']"),
+            Arc::new(GeoData::default()),
+        )
+        .unwrap();
+        let _guard = resolver.rules[0].group.upstreams[0].resolver.lock().await;
+        let result = timeout(
+            Duration::from_millis(950),
+            resolver.lookup_with_budget("blocked.example.test", Duration::from_secs(1)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, Err(DnsError::ResolutionFailed));
+    }
+
+    #[tokio::test]
+    async fn doh_ipv6_authority_is_bracketed_and_retains_port_path_and_query() {
+        let uri = "https://[2001:db8::53]:4443/custom-query?test=1";
+        let upstream = Upstream::parse(uri).unwrap();
+        let cx = PoolContext::new(Default::default(), TlsConfig::new().unwrap());
+        let connection = DnsProvider::default()
+            .new_connection(
+                upstream.host.parse().unwrap(),
+                &upstream.connections[0],
+                &cx,
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        let Connection::Https(client, url) = connection else {
+            panic!("expected HTTPS")
+        };
+        let request = client.post(url).build().unwrap();
+        assert_eq!(request.url().as_str(), uri);
+    }
+
+    #[tokio::test]
+    async fn encrypted_transports_verify_the_host_and_use_it_for_sni() {
+        const HOST: &str = "resolver.example.test";
+        let cert =
+            rcgen::generate_simple_self_signed(vec![HOST.to_owned(), "::1".to_owned()]).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key.into())
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let mut cx = PoolContext::new(Default::default(), TlsConfig::new().unwrap());
+        cx.tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        for (scheme, bind, wrong_question) in [
+            ("tcp-tls", "127.0.0.1:0", false),
+            ("https", "127.0.0.1:0", false),
+            ("https", "[::1]:0", false),
+            ("https", "127.0.0.1:0", true),
+        ] {
+            let https = scheme == "https";
+            let listener = TcpListener::bind(bind).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let authority = if addr.is_ipv6() {
+                addr.to_string()
+            } else {
+                format!("{HOST}:{}", addr.port())
+            };
+            let path = if https { "/custom-path?test=1" } else { "" };
+            let uri = format!("{scheme}://{authority}{path}");
+            let upstream = Upstream::parse(&uri).unwrap();
+            let serve = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = acceptor.accept(stream).await.unwrap();
+                // DNS hosts send SNI. A literal IP uses its certificate IP SAN
+                // without sending an invalid bracketed host or port as SNI.
+                assert_eq!(
+                    stream.get_ref().1.server_name(),
+                    addr.is_ipv4().then_some(HOST)
+                );
+                let size = if https {
+                    let mut headers = Vec::new();
+                    while !headers.ends_with(b"\r\n\r\n") {
+                        assert!(headers.len() < 8192);
+                        headers.push(stream.read_u8().await.unwrap());
+                    }
+                    let headers = String::from_utf8(headers).unwrap().to_ascii_lowercase();
+                    assert!(headers.starts_with("post /custom-path?test=1 http/1.1\r\n"));
+                    assert!(headers.contains(&format!("\r\nhost: {authority}\r\n")));
+                    assert!(headers.contains("\r\ncontent-type: application/dns-message\r\n"));
+                    headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length: "))
+                        .unwrap()
+                        .parse::<u16>()
+                        .unwrap()
+                } else {
+                    stream.read_u16().await.unwrap()
+                };
+                let mut body = vec![0; usize::from(size)];
+                stream.read_exact(&mut body).await.unwrap();
+                let request = Message::from_vec(&body).unwrap();
+                let mut reply = Message::response(request.metadata.id, request.metadata.op_code);
+                let owner = request.queries[0].name().clone();
+                reply.add_query(if wrong_question {
+                    Query::query(owner.clone(), RecordType::AAAA)
+                } else {
+                    request.queries[0].clone()
+                });
+                reply.add_answer(Record::from_rdata(
+                    owner,
+                    1,
+                    RData::A(A::new(192, 0, 2, 53)),
+                ));
+                let bytes = reply.to_vec().unwrap();
+                if https {
+                    assert_eq!(request.metadata.id, 0);
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n",
+                        bytes.len()
+                    );
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                } else {
+                    stream.write_u16(bytes.len() as u16).await.unwrap();
+                }
+                stream.write_all(&bytes).await.unwrap();
+                stream.flush().await.unwrap();
+            };
+            let query = async {
+                let connection = DnsProvider::default()
+                    .new_connection(addr.ip(), &upstream.connections[0], &cx)
+                    .unwrap()
+                    .await
+                    .unwrap();
+                let query = Query::query(
+                    Name::from_ascii("host.example.test.").unwrap(),
+                    RecordType::A,
+                );
+                let result = connection
+                    .lookup(query, Default::default())
+                    .first_answer()
+                    .await;
+                if wrong_question {
+                    assert!(matches!(
+                        result,
+                        Err(NetError::Message("dns_doh_invalid_response"))
+                    ));
+                } else {
+                    assert_eq!(
+                        result.unwrap().answers[0].data.ip_addr(),
+                        Some(IpAddr::from([192, 0, 2, 53]))
+                    );
+                }
+            };
+            timeout(QUERY_TIMEOUT, async { tokio::join!(serve, query) })
+                .await
+                .unwrap();
+        }
+    }
 }
