@@ -35,27 +35,27 @@ python3 -B "$REPO/tests/deploy/migrate_auto_acceptance.py" \
 | 组 | 必须观察到的结果 |
 | --- | --- |
 | `bad_package` | 仅把私有副本中 `SHA256SUMS` 的 soo 摘要改成全零。入口返回 `package_checksums_mismatch`，未提交控制单元，原 ELF 不变。 |
-| `deferred_file_features` | 两源文件均设置 `forbidden_bit_torrent=true`、`submit_alive_ip_min_traffic=30`，源 unit 有 `After=network.target nss-lookup.target`。先 `--prepare-only`，确认旧服务、配置和账本未改；转换记录明确两项延期，公开 `deferred_features` 排序去重。随后显式 apply、rollback，验证普通 TCP 回显及目标 `After=network-online.target nss-lookup.target`。此组替代旧 `incompatible_bt`，旧验收记录不改写。 |
+| `deferred_file_features` | 两源文件均设置 `forbidden_bit_torrent=true`、`submit_alive_ip_min_traffic=30`，源 unit 有 `After=network.target nss-lookup.target`。先 `--prepare-only`，确认旧服务、配置和账本未改；转换记录只披露 BT 延期，公开 `deferred_features` 排序去重，目标配置原样保留门槛 `30`。随后显式 apply、rollback，验证普通 TCP 回显及目标 `After=network-online.target nss-lookup.target`。此组替代旧 `incompatible_bt`，旧验收记录不改写。 |
 | `incompatible_ssr` | SSR 源省略 `ssr_cid_limit`，返回 `ssr_cid_limit_explicit_false_required`，两源均保留原 PID、调用标识、监听和启用状态。 |
 | `cold_failure` | VMess 新服务已就绪，SSR 旧服务已停且新进程开始获取节点信息时返回一次 HTTP 503。自动入口退出 1，状态为 `rolled_back`，按 SSR、VMess 顺序恢复。原节点重试返回 `ledger_already_exists`，原交易摘要和服务身份不变。 |
 | `success` | 无预制 mapping 完成整批迁移，两新实例启用。重复提交返回 `no_running_soga`，新实例身份不变。执行冻结核心的回滚命令并查询真实交易状态。 |
 | `prepare_only` | 省略 VMess 的 `ban_private_ip` 并核实保留原默认 false。仅预检产生 `prepared`，尚未切换，重复自动提交返回 `unfinished_run_requires_attention`。按已核验的冻结命令执行 apply、rollback，再分别核对状态。 |
 | `environment_override` | 两个旧配置文件都设为节点 43 和错误合成密钥，源单元通过多行 `Environment=` 提供节点 42 及正确合成密钥。满足下文的环境对照，完成整批切换和显式回滚。 |
-| `environment_bt` | 两个旧文件均关闭 BT 禁止且在线 IP 门槛为 0，仅 SSR 环境分别设为 true 和 30。完整切换成功后显式回滚；生成配置不含两字段，转换和状态输出明确延期，原文件和恢复环境保持。 |
+| `environment_bt` | 两个旧文件均关闭 BT 禁止且在线 IP 门槛为 0，仅 SSR 环境分别设为 true 和 30。完整切换成功后显式回滚；生成配置不含 BT 字段，转换和状态输出只披露 BT 延期；SSR 目标门槛为 `30`，VMess 目标门槛为 `0`，原文件和恢复环境保持。 |
 | `environment_declaration_drift` | SSR 已按节点 42 启动，仅将该测试单元的环境声明改为 43 并执行 daemon-reload。确认 `NeedDaemonReload=no`、声明为 43、原进程中仍为 42，要求 `source_environment_declaration_mismatch`，两个源均未被重启。 |
 | `environment_declaration_removed` | SSR 文件中为节点 43 和错误合成密钥，原进程使用环境中的节点 42 和正确值。仅删除节点环境声明，保留密钥与测试机器元数据，再执行 daemon-reload。确认新声明与原进程不一致，要求 `source_environment_declaration_mismatch`，拒绝前后均能正常回显。 |
-| `normal_defaults_success` | 双 VMess 的源 argv 只含 `-c`，读取上述真实默认辅助文件，保留 NSS 排序。源 BT=true、门槛30、可选 PROXY=true、Redis=false；省略 VMess 认证模式、域名嗅探和随机间隔，日志显式 false，使用已确认的空数据库/非TLS模板及默认DNS缓存字段。自动迁移成功，核完整目标配置、两项延期和五项运行差异、真实回显，再显式回滚。 |
+| `normal_defaults_success` | 双 VMess 的源 argv 只含 `-c`，读取上述真实默认辅助文件，保留 NSS 排序。源 BT=true、门槛30、可选 PROXY=true、Redis=false；省略 VMess 认证模式、域名嗅探和随机间隔，日志显式 false，使用已确认的空数据库/非TLS模板及默认DNS缓存字段。自动迁移成功，核完整目标配置保留门槛、BT 延期和五项运行差异、真实回显，再显式回滚。 |
 | `normal_defaults_failure` | 与上一组相同的独立双 VMess 配置；仅在 A 已就绪、B 旧服务已停且新进程发起节点请求时返回一次 503。通过 B 实例身份触发，不按协议名判断。核自动回滚顺序 B→A、原配置与默认辅助文件不变、账本保留及原业务恢复；重复提交须拒绝已存在的账本。 |
 
 各组使用新实例、端口和目录。预检拒绝组在拒绝前后验证原业务，冷失败组在切换前和恢复后验证原业务，成功切换组在切换前、切换后和恢复后分别验证两实例。每次探测用独立 Mihomo 通过同一 SOCKS TCP 会话校验 32 和 65,536 字节两次完整回显及序号。根据实际记录统计次数。SSR 同时验证 TCP、UDP 监听属于预期进程，业务验证仅覆盖 TCP。最后两组的 PROXY 检查是保留可选配置并验证不带头的直连，不宣称已验证 PROXY 头载荷。无公网、UDP 载荷、跨机 Redis、生产扣量或无缝保留原连接的结论。
 
-`runtime_changes` 与两项延期分开核验：`random_interval_range/use_fixed_intervals`、`log_file_dir/use_systemd_journal`、`dns_cache_time/use_system_resolver_cache`、`vmess_auth_mode/require_aead_clients`、`domain_sniff/omit_inactive_sniffing`。逐实例转换记录、私有运行状态和公开结果必须一致，公开数组按字段排序去重，`--status` 不得丢项。SSR 实例没有 VMess 认证项，整批含 VMess 时聚合为五项。它们披露运行差异，不证明旧随机调度、自定义日志、DNS缓存策略、MD5认证或实际嗅探功能被实现。新默认服务组显式 `log_file_dir=false`，避免 soga 在测试时写默认日志目录；缺省日志转换仅由下述模块测试覆盖。
+`runtime_changes` 与 BT 延期分开核验：`random_interval_range/use_fixed_intervals`、`log_file_dir/use_systemd_journal`、`dns_cache_time/use_system_resolver_cache`、`vmess_auth_mode/require_aead_clients`、`domain_sniff/omit_inactive_sniffing`。逐实例转换记录、私有运行状态和公开结果必须一致，公开数组按字段排序去重，`--status` 不得丢项。SSR 实例没有 VMess 认证项，整批含 VMess 时聚合为五项。它们披露运行差异，不证明旧随机调度、自定义日志、DNS缓存策略、MD5认证或实际嗅探功能被实现。新默认服务组显式 `log_file_dir=false`，避免 soga 在测试时写默认日志目录；缺省日志转换仅由下述模块测试覆盖。
 
 ## 环境对照
 
 环境组只在各自原单元中设置合成值，未修改主机全局环境。以测试机 systemd 252 为基准，VMess 仅设置 `MEMORY_PRESSURE_WATCH`，SSR 同时设置 `MEMORY_PRESSURE_WATCH` 和 `MEMORY_PRESSURE_WRITE`，两者都附加测试自定义元数据。若主机另外给 VMess 自动注入 WRITE，该组会因测试条件不同而拒绝。文件中的 `soo_allow_http_loopback=true` 必须保持，源环境中同名 false 不能改动目标专属设置。目标配置和单元均不得复制这些机器元数据。
 
-读取测试 PID 的真实环境并比对合成值，额外证据仅记录指定字段名和摘要。检查交易中的进程、声明和有效配置摘要；`environment_override` 只从环境更新 `node_id` 和 `webapi_key`，`environment_bt` 只从 SSR 环境读取上述两项延期字段。回滚时独立检查恢复进程的环境值和有效配置摘要，完整环境中的进程标识允许改变。拒绝组同一进程的原始环境摘要应保持不变。合成密钥不得出现在计划、运行或交易状态及转换记录正文中。原始配置和备份仍按私有资料保护。
+读取测试 PID 的真实环境并比对合成值，额外证据仅记录指定字段名和摘要。检查交易中的进程、声明和有效配置摘要；`environment_override` 只从环境更新 `node_id` 和 `webapi_key`，`environment_bt` 只从 SSR 环境读取 `forbidden_bit_torrent` 和 `submit_alive_ip_min_traffic`。回滚时独立检查恢复进程的环境值和有效配置摘要，完整环境中的进程标识允许改变。拒绝组同一进程的原始环境摘要应保持不变。合成密钥不得出现在计划、运行或交易状态及转换记录正文中。原始配置和备份仍按私有资料保护。
 
 另在 Linux 测试机以 root 单独运行以下边界检查，使用受信任的绝对路径。
 
@@ -72,7 +72,7 @@ python3 -I -B "$REPO/tests/deploy/test_migration_deferred.py" \
   --core "$PACKAGE/soo-migrate.py" --auto "$PACKAGE/soo-migrate-auto.py"
 ```
 
-BT 只接受 `true/false`；门槛只接受非空 ASCII 十进制，全部为 0 视为未启用，不通过整数转换附加范围。测试包括 6,000 位十进制和全零串、两协议的原文件开启/有效环境关闭及反向、环境独有字段、双层非法值拒绝、Redis TCP 限制不能由环境关闭而放行。实际调用 `convert_config` 时读取私有合成文件和短生命周期 Python 子进程的真实 `/proc` 环境，再核原文件字节和记录不变。该子进程仅用于环境取值，不运行 soga/soo，不访问面板、Redis 或网络。
+BT 只接受 `true/false`；在线 IP 门槛只接受非空 ASCII 十进制，最大为 `18014398509481983`（`u64::MAX / 1024`）。单位为 KB，`1 KB = 1024` 字节，缺省或全零串关闭门槛。测试要求合法值原样保留，包括前导零、最大值、6,000 个零及其后追加 `1`；最大值加一、`u64::MAX`、超出 `u64`、6,000 个 `9`、空值、符号、小数和非 ASCII 数字均拒绝。直接字段检查另拒绝边缘空白与换行。两协议分别覆盖原文件、有效环境覆盖和仅环境字段的保留，以及两层非法值拒绝，合法环境值不能隐藏原文件错误。BT 的原文件开启/有效环境关闭及反向仍须披露延期；Redis TCP 限制仍不能由环境关闭而放行。实际调用 `convert_config` 时读取私有合成文件和短生命周期 Python 子进程的真实 `/proc` 环境，再核原文件字节和记录不变。该子进程仅用于环境取值，不运行 soga/soo，不访问面板、Redis 或网络。
 
 模块检查还验证跨实例 `deferred_features` 与 `runtime_changes` 各自排序去重且只含固定 `field/action`。针对两协议直接转换缺省值与允许值，再核完整目标字段、Redis IP 限制及可选 PROXY 不变。显式 MD5、自定义 DNS/缓存/日志/嗅探、嗅探重定向、流量检测、访问日志、启用隧道仍须拒绝，原文件不支持的能力不能被有效环境值关闭后放行，反向启用也必须拒绝。完整空非TLS模板可转换，缺失 `cert_mode` 不当作空值；合成 soga 许可证只移除，不能替换面板密钥。多字段错误必须保留去重后的全部固定诊断，不包含秘密值。
 
@@ -82,7 +82,7 @@ NSS 检查通过原 `unit_file_compatible` 和 `unit_bytes` 确认源 `After=net
 
 同一模块另向 `verify_help_defaults` 传合成帮助字节，验证唯一声明及紧邻默认路径，缺项、重复、错路径、非字符串标志、不相邻描述、NUL和重复默认值均不能确认默认路径。显式辅助参数不要求帮助声明。这是解析检查，不在本机执行 soga `-h`，实际二进制帮助取证由迁移核心及 Linux 黑盒运行完成。
 
-两延期动作固定为 `disable_bt_filter` 和 `disable_online_ip_threshold`，未启用值仍记录 `remove_explicit_inactive_field`。这些检查证明迁移明确披露功能缺项、普通转发与回滚保持；不证明产品已实现 BT 拦截或在线 IP 上报门槛。历史版本对 BT 开启的拒绝记录保留原结论。
+延期动作只包含 BT 的 `disable_bt_filter`，BT 未启用值仍记录 `remove_explicit_inactive_field`。门槛字段不得出现删除或延期动作；环境覆盖时仅记录 `read_effective_environment_value`。迁移检查验证配置保留、功能差异披露、普通转发与回滚；门槛按窗口判断及不影响流量计费由产品运行测试单独验收。历史版本的两项延期与 BT 拒绝记录保留其版本结论。
 
 ## 证据与清理
 

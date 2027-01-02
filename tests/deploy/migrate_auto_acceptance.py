@@ -24,8 +24,7 @@ NORMAL_CASES = ("normal_defaults_success", "normal_defaults_failure")
 FAILURE_CASES = ("cold_failure", "normal_defaults_failure")
 CASES = ("bad_package", "deferred_file_features", "incompatible_ssr", "cold_failure", "success", "prepare_only",
          "environment_override", "environment_bt", *DECLARATION_CASES, *NORMAL_CASES)
-DEFERRED_ACTIONS = {"forbidden_bit_torrent": "disable_bt_filter",
-                    "submit_alive_ip_min_traffic": "disable_online_ip_threshold"}
+DEFERRED_ACTIONS = {"forbidden_bit_torrent": "disable_bt_filter"}
 RUNTIME_ACTIONS = {"random_interval_range": "use_fixed_intervals", "log_file_dir": "use_systemd_journal",
                    "dns_cache_time": "use_system_resolver_cache", "vmess_auth_mode": "require_aead_clients",
                    "domain_sniff": "omit_inactive_sniffing"}
@@ -50,12 +49,12 @@ def normal_settings(old, expected):
         old.pop(key, None)
     for key in ("ssr_cid_limit", "redis_ip_limit_enable"):
         expected.pop(key)
-    preserved = dict(check_interval="60", submit_interval="60", proxy_protocol="true",
+    preserved = dict(check_interval="60", submit_interval="60", submit_alive_ip_min_traffic="30", proxy_protocol="true",
                      redis_enable="false", redis_addr="127.0.0.1:6379",
                      redis_db="0", redis_password="", conn_limit_expiry="60")
     old.update(preserved)
     expected.update(preserved)
-    old.update(forbidden_bit_torrent="true", submit_alive_ip_min_traffic="30", log_file_dir="false",
+    old.update(forbidden_bit_torrent="true", log_file_dir="false",
                default_dns="", dns_cache_time="10", dns_strategy="ipv4_first", db_port="", db_host="",
                db_name="", db_user="", db_password="", cert_mode="", cert_file="", key_file="",
                cert_domain="", cert_key_length="ec-256", dns_provider="", force_close_ssl="false",
@@ -384,13 +383,18 @@ def transaction(h, case, result):
         for field in DEFERRED_ACTIONS:
             h.require(changes[field] == expected_actions.get(field, "remove_explicit_inactive_field"),
                       "deferred_conversion_action")
+        threshold_action = ("read_effective_environment_value"
+                            if case.name == "environment_bt" and peer.protocol == "ssr" else None)
+        h.require(changes.get("submit_alive_ip_min_traffic") == threshold_action,
+                  "online_ip_threshold_conversion_action")
         if case.name == "environment_override":
             imported = {key for key, action in changes.items() if action == "read_effective_environment_value"}
             h.require(imported == {"node_id", "webapi_key"}, "unexpected_environment_conversion")
         if case.name == "environment_bt":
             imported = {row["field"] for row in converted["changes"]
                         if row["action"] == "read_effective_environment_value"}
-            h.require(imported == (set(DEFERRED_ACTIONS) if peer.protocol == "ssr" else set()),
+            h.require(imported == ({"forbidden_bit_torrent", "submit_alive_ip_min_traffic"}
+                                  if peer.protocol == "ssr" else set()),
                       "unexpected_deferred_environment_conversion")
         for key in ("auto_update", "geo_update_enable"):
             h.require(changes[key] == "remove_explicit_inactive_field", "update_setting")
@@ -429,6 +433,10 @@ def transaction(h, case, result):
                               for flag, path in h.DEFAULT_AUXILIARY.items()), "default_auxiliary_plan")
             h.require(re.fullmatch("[0-9a-f]{64}", item["source_help_sha256"]), "missing_source_help_confirmation")
         h.require(not set(DEFERRED_ACTIONS).intersection(values), "deferred_field_in_target")
+        threshold = ("30" if case.name in ("deferred_file_features", *NORMAL_CASES)
+                     or (case.name == "environment_bt" and peer.protocol == "ssr") else "0")
+        h.require(values.get("submit_alive_ip_min_traffic") == threshold,
+                  "online_ip_threshold_not_preserved")
         nss = case.name in ("deferred_file_features", *NORMAL_CASES)
         h.require(item["source"]["after_nss_lookup"] is nss, "nss_source_marker")
         unit_lines = (tx / "inputs" / peer.name / "soo.service").read_text().splitlines()

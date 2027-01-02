@@ -45,7 +45,8 @@ sudo python3 -I -B /ABS/PACKAGE/soo-migrate-auto.py --status /var/lib/soo-migrat
 - `random_interval_range` 可缺省或为 `0/10`。记录 `use_fixed_intervals`，保留显式 `check_interval/submit_interval`，不继续添加随机抖动。`log_file_dir` 可缺省、为空、`false` 或 `/etc/soga/`，记录 `use_systemd_journal`。日志位置和保留策略改由 systemd journal 管理，自定义日志目录拒绝。
 - `default_dns` 只允许空值或缺省，`dns_strategy` 只允许 `ipv4_first` 或缺省，`dns_cache_time` 只允许 `10` 或缺省。记录 `use_system_resolver_cache`，查询使用系统解析器，不保证原进程十分钟缓存。缓存刷新时点与 DNS 请求量会受系统配置影响。
 - `domain_sniff` 可缺省、为空或为 `tls,http,quic`，记录 `omit_inactive_sniffing`。这要求 `sniff_redirect/detect_packet/access_log_enable` 均为 `false` 或缺省，四项附加文件没有生效规则。未迁移域名嗅探能力。面板下发策略仍须通过 soo 检查，切换期间未能就绪将按核心流程回滚。
-- **迁移后暂不提供 BT 过滤和在线 IP 流量门槛。** `forbidden_bit_torrent` 仅接受 `true/false`，启用时记录 `disable_bt_filter`。`submit_alive_ip_min_traffic` 只接受非空 ASCII 十进制数字，非零时记录 `disable_online_ip_threshold`。原文件或有效配置任一处开启，就在该实例的 `changes` 和全批 `deferred_features` 中提示。仅在两层都未开启时按 `remove_explicit_inactive_field` 移除显式禁用值。两个字段都不写入 soo 配置。在线 IP 报送门槛与流量计费分开处理。回滚仍使用原 soga 配置。
+- **迁移后暂不提供 BT 过滤。** `forbidden_bit_torrent` 仅接受 `true/false`；原文件或有效配置任一处开启，就在该实例的 `changes` 和全批 `deferred_features` 中记录 `disable_bt_filter`。仅在两层都未开启时按 `remove_explicit_inactive_field` 移除显式禁用值。该字段不写入 soo 配置，回滚仍使用原 soga 配置。
+- `submit_alive_ip_min_traffic` 按原文件与有效配置两层独立校验，只接受非空 ASCII 十进制数字，范围为 `0..=18014398509481983`（`u64::MAX / 1024`），允许前导零。合法有效值原样写入 soo 配置；缺省为 `0`，`0` 关闭门槛，不列入 `deferred_features`。环境中的合法值不能隐藏原文件的非法值或超限值。单位为 KB，`1 KB = 1024` 字节；按当前上报窗口内用户的上传与下载之和判断，达到门槛才上报在线 IP，下一空窗口不沿用上个窗口流量。门槛不改变流量计费。
 - 可以剔除的明确禁用项：`submit_traffic_min_traffic=0`，`user_conn_limit/user_tcp_limit/user_speed_limit/node_speed_limit=0`，`sniff_redirect/detect_packet/auto_update/geo_update_enable/access_log_enable=false`，`log_level=info`。仅 VMess 可剔除 `vless=false`。任何其他值拒绝，逐字段记录操作，不输出值。
 - `soga_key` 是原软件授权码，记录 `remove_source_license` 后移除，不传给 soo。面板密钥 `webapi_key` 保留。原配置及其备份仍按敏感文件保护。
 - 可剔除的已确认空模板项：`nodes/db_host/db_name/db_user/db_password/v2ray_fallback_addr/v2ray_fallback_port/trojan_remote_addr/trojan_remote_port/cert_domain/dns_provider`。仅空值可剔除。非 Trojan 的空 `cert_file/key_file` 可剔除，非空则拒绝，不能将原 TLS 配置静默忽略。Trojan 文件继续按核心验证。
@@ -89,7 +90,7 @@ stdout 为单行 JSON，公共字段 `schema_version,run_directory,transaction,p
 | 自动入口已有未完成 run | `unfinished_run_requires_attention` |
 | 核心已有正在准备/切换/回滚或回滚不完整事务 | `unfinished_transaction_requires_attention` |
 | BT 开关不合法 | `forbidden_bit_torrent_unsupported` |
-| 在线 IP 门槛不符合非负十进制格式 | `submit_alive_ip_min_traffic_unsupported` |
+| 在线 IP 门槛不是非空 ASCII 十进制或超过 `u64::MAX / 1024` | `submit_alive_ip_min_traffic_unsupported` |
 | SSR 未明确禁用设备限制 | `ssr_cid_limit_explicit_false_required` |
 | VMess 显式设置不支持的认证模式 | `vmess_auth_mode_explicit_aead_required` |
 | 包内文件与 manifest 摘要不同 | `package_file_sha256_mismatch` |

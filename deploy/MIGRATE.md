@@ -20,12 +20,13 @@
 - `random_interval_range`缺省或`0/10`转为soo固定同步周期；日志缺省、空、`false`或`/etc/soga/`转入systemd journal。原同步/上报周期数值保留，原日志目录、轮转和外部采集不自动搬迁。自定义日志目录及其他随机区间仍拒绝。
 - DNS仅接受系统解析、IPv4优先及原默认缓存设置，转为soo系统解析器的缓存策略，不保留soga应用内10分钟缓存；解析刷新和查询量可能不同。自定义DNS、非默认策略及有效辅助规则仍拒绝。域名嗅探仅在没有活动辅助规则且未启用重定向/包审计的组合下省略，并记录差异；不能据此宣称已实现域名嗅探。
 - VMess接受原`vmess_auth_mode=aead/auto`或缺省，目标只支持AEAD，面板必须下发裸TCP和`alterId=0`；旧式MD5客户端不兼容，显式`md5`拒绝。SSR仍要求明确`ssr_cid_limit=false`及受支持的加密/协议/混淆组合。Trojan按核心支持的TLS证书组合检查，本轮自动迁移黑箱验收不覆盖Trojan。
-- 用户已允许本轮暂不提供BT禁止和在线IP上报门槛。合法`forbidden_bit_torrent=true`及非零`submit_alive_ip_min_traffic`从生成配置中移除，公开结果的`deferred_features`明确列出；在线IP不再按原门槛过滤，但流量计费不因此豁免。无效值仍拒绝，原文件中的启用状态不能被环境覆盖隐藏。其他未知或未支持行为仍拒绝。原配置不含`ban_private_ip`时补`false`，监听地址保留源进程实际范围。
+- BT禁止继续延期。合法`forbidden_bit_torrent=true`从生成配置中移除，公开结果的`deferred_features`明确列出；原文件中的启用状态不能被环境覆盖隐藏，无效值仍拒绝。
+- 在线IP上报门槛`submit_alive_ip_min_traffic`保留有效配置中的合法原值；原文件和环境覆盖两层都必须是非空ASCII十进制，允许前导零，最大为`18014398509481983`（`u64::MAX / 1024`）。单位为KB，`1 KB = 1024`字节，缺省或`0`关闭门槛；非零时按当前上报窗口内用户上传与下载之和判断，达到门槛才上报在线IP，下一空窗口不沿用上个窗口流量。门槛不改变流量计费。超限和非法值在停旧服务前拒绝，合法环境值不能隐藏原文件错误。其他未知或未支持行为仍拒绝。原配置不含`ban_private_ip`时补`false`，监听地址保留源进程实际范围。
 - 继续沿用原面板、密钥、节点和受支持的限制。Redis启用且缺少`soo_redis_namespace`时，按面板地址确定命名空间；同一站点必须使用一致地址。soo与soga的Redis数据不兼容，其他主机仍运行soga时不能声称跨两种软件共享限额；脚本无法核验其他主机或不同域名是否为同一面板。
 
 原始文件不改写。生成配置和完整冻结包存放于`/var/lib/soo-migrate-auto/<run-id>/`，权限仅root可读。控制器由systemd托管，SSH断开不会终止它；终端观察器等待实际终态。默认执行只有`state=applied`且控制单元成功退出才返回成功；仅预检的成功状态为`prepared`，状态查询退出0只代表查询完成。失败时返回具体固定错误原因；发生切换后的失败由原迁移核心逆序回滚，无法确认恢复的状态阻止后续新批次。
 
-结果包含实际`run_directory`、`controller`、`transaction`、`plan_sha256`以及适用状态的`apply_command`或`rollback_command`。`deferred_features`记录两项功能延期，`runtime_changes`记录固定周期、journal日志、系统DNS缓存、AEAD客户端要求及无效嗅探省略；仅输出字段与固定动作，不输出配置值。失败的`diagnostic`定位阶段、源服务、文件角色及检查项，可确定的配置冲突会集中列出。回滚必须执行结果内的冻结脚本，不能换新版。如果SSH在结果输出前断开，在`/var/lib/soo-migrate-auto/`读取对应目录的`request.json`、`state.json`，确认控制器和模式后，使用该目录冻结包的入口查询：
+结果包含实际`run_directory`、`controller`、`transaction`、`plan_sha256`以及适用状态的`apply_command`或`rollback_command`。`deferred_features`记录BT功能延期，`runtime_changes`记录固定周期、journal日志、系统DNS缓存、AEAD客户端要求及无效嗅探省略；仅输出字段与固定动作，不输出配置值。失败的`diagnostic`定位阶段、源服务、文件角色及检查项，可确定的配置冲突会集中列出。回滚必须执行结果内的冻结脚本，不能换新版。如果SSH在结果输出前断开，在`/var/lib/soo-migrate-auto/`读取对应目录的`request.json`、`state.json`，确认控制器和模式后，使用该目录冻结包的入口查询：
 
 ```sh
 python3 -I -B /var/lib/soo-migrate-auto/<run-id>/package/soo-migrate-auto.py \

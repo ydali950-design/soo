@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux-only checks of deferred migration features and preserved NSS ordering."""
+"""Linux-only checks of migration thresholds, deferred features and NSS ordering."""
 
 import argparse
 from contextlib import contextmanager
@@ -18,8 +18,12 @@ import tempfile
 
 ACTIONS = {
     "forbidden_bit_torrent": "disable_bt_filter",
-    "submit_alive_ip_min_traffic": "disable_online_ip_threshold",
 }
+ALIVE_IP_VALID_VALUES = ("0", "0000", "0001", "2147483648", "18014398509481983",
+                       "00018014398509481983", "0" * 6000, "0" * 6000 + "1")
+ALIVE_IP_INVALID_VALUES = ("", "-1", "+1", "1.0", "1e3", "\u0661", "\uff11",
+                         "18014398509481984", "00018014398509481984",
+                         "18446744073709551615", "18446744073709551616", "9" * 6000)
 RUNTIME_ACTIONS = {
     "random_interval_range": "use_fixed_intervals",
     "log_file_dir": "use_systemd_journal",
@@ -89,11 +93,7 @@ def strip_checks(auto, checks):
     for protocol in ("v2ray", "ssr"):
         original = fields(protocol)
         for field, values in (
-                ("forbidden_bit_torrent", (("false", INACTIVE), ("true", ACTIONS["forbidden_bit_torrent"]))),
-                ("submit_alive_ip_min_traffic", (("0", INACTIVE), ("0000", INACTIVE),
-                 ("0001", ACTIONS["submit_alive_ip_min_traffic"]),
-                 ("2147483648", ACTIONS["submit_alive_ip_min_traffic"]),
-                 ("9" * 6000, ACTIONS["submit_alive_ip_min_traffic"]), ("0" * 6000, INACTIVE)))):
+                ("forbidden_bit_torrent", (("false", INACTIVE), ("true", ACTIONS["forbidden_bit_torrent"]))),):
             for index, (value, expected) in enumerate(values):
                 current = dict(original, **{field: value})
                 changes = []
@@ -104,9 +104,18 @@ def strip_checks(auto, checks):
                     require(current[key] == original[key], "unrelated_setting_changed")
                 require(SECRET not in json.dumps(changes), "sensitive_conversion")
                 checks.append(f"strip_{protocol}_{field}_{index}")
+        for index, value in enumerate(ALIVE_IP_VALID_VALUES):
+            current = dict(original, submit_alive_ip_min_traffic=value)
+            changes = []
+            auto.strip_legacy_fields(current, changes, protocol)
+            require(current["submit_alive_ip_min_traffic"] == value
+                    and not any(row["field"] == "submit_alive_ip_min_traffic" for row in changes),
+                    "online_ip_threshold_not_preserved")
+            require(auto.deferred_features([{"changes": changes}]) == [], "online_ip_threshold_deferred")
+            checks.append(f"strip_{protocol}_submit_alive_ip_min_traffic_{index}")
         for field, values in (
                 ("forbidden_bit_torrent", ("", "TRUE", "False", "1", "0", " true", "false ")),
-                ("submit_alive_ip_min_traffic", ("", "-1", "+1", "1.0", "1e3", " 1", "1 ", "\u0661", "\uff11", "1\n"))):
+                ("submit_alive_ip_min_traffic", (*ALIVE_IP_INVALID_VALUES, " 1", "1 ", "1\n"))):
             for index, value in enumerate(values):
                 error = rejects(auto, field + "_unsupported", auto.strip_legacy_fields,
                                 dict(original, **{field: value}), [], protocol)
@@ -234,6 +243,12 @@ def conversion_checks(core, auto, directory, checks):
                 data, changes, redis_enabled = auto.convert_config(core, source)
                 converted = core.flat_config(data)
                 require(not set(ACTIONS).intersection(converted), "deferred_field_in_target")
+                expected_threshold = environment.get("submit_alive_ip_min_traffic",
+                                                     initial.get("submit_alive_ip_min_traffic"))
+                require(converted.get("submit_alive_ip_min_traffic") == expected_threshold,
+                        "effective_online_ip_threshold_not_preserved")
+                require(all(row["action"] == "read_effective_environment_value" for row in changes
+                            if row["field"] == "submit_alive_ip_min_traffic"), "online_ip_threshold_removed")
                 require(redis_enabled is True and converted["redis_ip_limit_enable"] == "true"
                         and converted["soo_redis_namespace"] == "migration-test-only"
                         and converted["proxy_protocol"] == "true" and converted["force_proxy_protocol"] == "false",
@@ -245,8 +260,7 @@ def conversion_checks(core, auto, directory, checks):
                         and SECRET not in json.dumps(changes), "sensitive_changes")
                 all_reports.extend(report)
             checks.append(f"convert_{protocol}_{name}")
-        for field, invalid, valid in (("forbidden_bit_torrent", "TRUE", "false"),
-                                      ("submit_alive_ip_min_traffic", "-1", "0")):
+        for field, invalid, valid in (("forbidden_bit_torrent", "TRUE", "false"),):
             for original_bad in (True, False):
                 initial = {field: invalid if original_bad else valid}
                 environment = {field: valid if original_bad else invalid}
@@ -267,6 +281,34 @@ def conversion_checks(core, auto, directory, checks):
     require(SECRET not in json.dumps(result), "sensitive_public_result")
     require(auto.public_result(core, dict(state="failed"))["deferred_features"] == [], "missing_empty_public_list")
     checks.append("public_deferred_sorted_unique_no_values")
+
+
+def alive_ip_conversion_checks(core, auto, directory, checks):
+    field = "submit_alive_ip_min_traffic"
+    for protocol in ("v2ray", "ssr"):
+        for index, value in enumerate(ALIVE_IP_VALID_VALUES):
+            for layer, initial, environment in (
+                    ("original", {field: value}, {}),
+                    ("effective", {field: "30"}, {field: value}),
+                    ("environment_only", {}, {field: value})):
+                with source_fixture(core, directory, dict(fields(protocol), **initial), environment) as source:
+                    data, changes, _ = auto.convert_config(core, source)
+                    require(core.flat_config(data)[field] == value, "online_ip_threshold_value_changed")
+                    actions = [row["action"] for row in changes if row["field"] == field]
+                    require(actions == ([] if layer == "original" else ["read_effective_environment_value"]),
+                            "online_ip_threshold_conversion_action")
+                    require(auto.deferred_features([{"changes": changes}]) == [], "online_ip_threshold_deferred")
+                checks.append(f"threshold_{protocol}_{layer}_{index}")
+        for index, value in enumerate(ALIVE_IP_INVALID_VALUES):
+            for original_bad in (True, False):
+                initial = {field: value if original_bad else "0"}
+                environment = {field: "0" if original_bad else value}
+                with source_fixture(core, directory, dict(fields(protocol), **initial), environment) as source:
+                    error = rejects(auto, "submit_alive_ip_min_traffic_unsupported", auto.convert_config, core, source)
+                    require(error.diagnostic["field"] == field
+                            and error.diagnostic["stage"] == ("convert_original" if original_bad else "convert_effective")
+                            and error.diagnostic["file_role"] == "source_config", "wrong_threshold_rejection_layer")
+                checks.append(f"threshold_reject_{protocol}_{'original' if original_bad else 'effective'}_{index}")
 
 
 def runtime_conversion_checks(core, auto, directory, checks):
@@ -516,6 +558,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="soo-deferred-test-", dir="/run") as name:
         directory = Path(name)
         conversion_checks(core, auto, directory, checks)
+        alive_ip_conversion_checks(core, auto, directory, checks)
         runtime_conversion_checks(core, auto, directory, checks)
         auxiliary = directory / "auxiliary"
         auxiliary.mkdir()

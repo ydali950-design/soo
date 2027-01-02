@@ -23,13 +23,13 @@ AUTO_LOCK = Path('/run/soo-migrate-auto.lock')
 SAFE_PATH = re.compile(r'/[A-Za-z0-9_./@:+-]+\Z')
 HEX = re.compile(r'[0-9a-f]{64}\Z')
 MAX_FILE = 256 * 1024 * 1024
+MAX_ALIVE_IP_TRAFFIC_KB = str(((1 << 64) - 1) // 1024)
 FIXED_ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C', 'LC_ALL': 'C'}
 TERMINAL = frozenset(('prepared', 'applied', 'rolled_back', 'failed', 'prepare_failed'))
 UNFINISHED = frozenset(('preparing', 'applying', 'rolling_back', 'rollback_failed'))
 REQUIRED_FILES = frozenset(('soo', 'soo-migrate.py', 'soo-migrate-auto.py'))
 DEFERRED_ACTIONS = {
     'forbidden_bit_torrent': 'disable_bt_filter',
-    'submit_alive_ip_min_traffic': 'disable_online_ip_threshold',
 }
 RUNTIME_ACTIONS = {
     'random_interval_range': 'use_fixed_intervals',
@@ -42,7 +42,7 @@ RUNTIME_ACTIONS = {
 # authoritative for values, ranges, combinations and supported panel features.
 CONFIG_KEYS = frozenset('''type api server_type node_id webapi_url webapi_key
 soo_webapi_key_env listen soo_listen_port soo_state_database soo_routes cert_file
-key_file check_interval submit_interval soo_request_timeout_secs soo_stale_secs
+key_file check_interval submit_interval submit_alive_ip_min_traffic soo_request_timeout_secs soo_stale_secs
 proxy_protocol udp_proxy_protocol force_proxy_protocol soo_proxy_trusted_cidrs
 tcp_timeout udp_timeout ban_private_ip ssr_cid_limit soo_max_connections
 soo_handshake_timeout_secs soo_connect_timeout_secs soo_max_udp_targets
@@ -333,13 +333,17 @@ def strip_legacy_fields(fields, changes, protocol, known_fields=()):
         if name not in fields:
             continue
         value = fields.pop(name)
-        if name == 'forbidden_bit_torrent':
-            check(value in ('true', 'false'), 'forbidden_bit_torrent_unsupported', name)
-            enabled = value == 'true'
-        else:
-            check(value.isascii() and value.isdecimal(), 'submit_alive_ip_min_traffic_unsupported', name)
-            enabled = bool(value.strip('0'))
+        check(value in ('true', 'false'), 'forbidden_bit_torrent_unsupported', name)
+        enabled = value == 'true'
         changes.append({'field': name, 'action': action if enabled else 'remove_explicit_inactive_field'})
+    if 'submit_alive_ip_min_traffic' in fields:
+        value = fields['submit_alive_ip_min_traffic']
+        # Compare decimal text to avoid Python's integer digit limit while
+        # accepting leading zeros exactly as the product's u64 parser does.
+        significant = value.lstrip('0') or '0'
+        check(value.isascii() and value.isdecimal()
+              and (len(significant), significant) <= (len(MAX_ALIVE_IP_TRAFFIC_KB), MAX_ALIVE_IP_TRAFFIC_KB),
+              'submit_alive_ip_min_traffic_unsupported', 'submit_alive_ip_min_traffic')
     for name in ('user_conn_limit', 'user_tcp_limit', 'user_speed_limit', 'node_speed_limit',
                  'submit_traffic_min_traffic'):
         remove(name, {'0'}, 'nonzero_legacy_limit_unsupported')
