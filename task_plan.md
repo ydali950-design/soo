@@ -33,6 +33,10 @@
 
 - run=20270102-162356，alive_migration分支codex/20270102-162356/alive_migration、工作树C:/Users/barne/.codex/worktrees/parallel/soo/20270102-162356/alive_migration：仅auto迁移脚本/schema、deploy/MIGRATE.md和对应迁移测试；alive_acceptance同run下工作树与分支，仅tests/acceptance.rs及support_acceptance_alive.rs。二者无共享写入，root独占远端，6.3只读交叉审计。
 
+- Linux运行门槛验收通过：同包233项默认分环境通过、独立30秒用例通过，VMess/SSR正式ELF每向1535字节计费、各两次在线报告、空账本。首次宿主IPv6禁用导致一项失败，独立双栈命名空间103项库测试通过；保留失败证据。
+- 迁移包2823fee前三场景通过，cold_failure触发target_restarted_during_readiness后回滚第二实例报target_executable_mismatch；第一实例已恢复，测试清理完成，原4服务6文件未变。未发布此包，先修复有界身份取样与回滚竞态，再验收。
+- 补修run=20270102-170648，基线2823feee43e84f8b40aa43968d7f43632ddf96dd。alive_rollback工作树C:/Users/barne/.codex/worktrees/parallel/soo/20270102-170648/alive_rollback，分支codex/20270102-170648/alive_rollback，仅deploy/soo-migrate.py；alive_rollback_tests同run下独立工作树与分支，仅新tests/deploy/test_migration_rollback.py。主任务维护接口与集成，测试实现可独立编写但运行须等待核心集成。子任务仅静态验证，root独占Linux功能验收和发布；6.3只读审计。
+
 ## 当前：完成现场一键迁移
 
 - [x] 读取实际36键脱敏值：两个VMess、BT=true、在线IP门槛30、默认DNS为空、ipv4_first、缓存10分钟、PROXY可选与Redis IP开启；许可证非空但不复制到soo。实际程序已私有复制并核完整SHA，未上传Git。
