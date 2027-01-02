@@ -195,6 +195,7 @@ def tcp_probe(case, peer, label):
     socks = base.port()
     config = directory / "client.json"
     base.dump(config, client_config(base, peer.protocol, peer.port, socks))
+    probe_offset = len(case.record["probes"])
     evidence = {"probe": label, "protocol": peer.protocol, "echoes": []}
     case.record["probes"].append(evidence)
     with (directory / "mihomo.log").open("xb") as log:
@@ -206,10 +207,13 @@ def tcp_probe(case, peer, label):
                     evidence["echoes"].append(session.exchange(b"P", size))
                 evidence["target"] = aux.target_count(case.target, 1)
                 require(session.identity in case.target.identities and child.poll() is None, "probe_identity")
+            if case.network is not None:
+                case.network.probe(peer, label, socks, child)
         finally:
             base.stop(child)
             child.stdin.close()
-            evidence["returncode"] = child.returncode
+            for probe in case.record["probes"][probe_offset:]:
+                probe["returncode"] = child.returncode
     require(child.returncode == 0, "mihomo_exit")
     aux.target_count(case.target, 0)
 
@@ -231,8 +235,9 @@ class Peer:
         self.panel = None
         self.files = {}
         self.ledger = None
+        self.prepared = None
 
-    def setup(self, environment=None, *, after_nss_lookup=False, default_auxiliary=False):
+    def setup(self, environment=None, *, after_nss_lookup=False, default_auxiliary=False, network_fixture=None):
         for p in (UNITS / self.old, UNITS / self.new, self.installed.parent):
             require(not os.path.lexists(p), "fixture_name_collision")
 
@@ -254,6 +259,10 @@ class Peer:
             udp.bind((HOST, self.port))
         self.panel.proxy_port = self.port
         old, new = settings(self.case.base, self.protocol, self.panel)
+        if network_fixture is not None:
+            require(not default_auxiliary, "network_requires_private_auxiliary")
+            old.update(network_fixture.settings)
+            new.update(network_fixture.settings)
         for path, cfg in ((self.source, old), (self.config, new)):
             path.write_text("".join(f"{k}={v}\n" for k, v in cfg.items()))
         scope = hashlib.sha256((new["webapi_url"] + "\n42").encode()).hexdigest()
@@ -270,7 +279,8 @@ class Peer:
                 path = DEFAULT_AUXILIARY[flag]
             else:
                 path = self.directory / filename
-                path.touch(exist_ok=False)
+                with path.open("xb") as handle:
+                    handle.write(network_fixture.files.get(flag, b"") if network_fixture is not None else b"")
                 argv.extend(["-" + flag, str(path)])
             self.files["aux-" + flag] = path
         # These are fixture-owned simple assignments, never an arbitrary unit fragment.
@@ -320,12 +330,67 @@ class Peer:
         if migrated:
             require(digest(binary) == self.case.binary_sha and digest(self.config) == digest(self.installed),
                     "target_files_changed")
+            self.check_resources(installed=True)
             sync_events(current["InvocationID"], pid)
         other = self.old if migrated else self.new
         if (UNITS / other).exists():
             require(stopped(state(other)), "peer_still_active")
         require(state(unit) == current, "service_changed_during_probe")
         return dict(current, tcp_port=self.port, udp_port=self.port if self.protocol == "ssr" else None)
+
+    def bind_prepared(self, tx, plan):
+        items = [item for item in plan["instances"] if item["instance"] == self.name]
+        require(len(items) == 1 and plan["transaction_id"] == tx.name, "prepared_instance_identity")
+        item = items[0]
+        require(item["source"]["unit"] == self.old and item["target_unit"] == self.new
+                and item["target_config"] == str(self.installed)
+                and item["target_directory"] == str(self.installed.parent)
+                and item["source"]["config"]["sha256"] == self.original["soga.conf"],
+                "prepared_source_or_target_identity")
+        frozen = tx / "inputs" / self.name / "soo.conf"
+        require(digest(frozen) == item["target_config_sha256"], "prepared_config_digest")
+        expected = {"soo_routes": "routes.toml", "soo_dns_rules": "dns.yml",
+                    "soo_geosite": "geosite.dat", "soo_geoip": "geoip.dat"}
+        copied = item["copied_files"]
+        require(len({row["field"] for row in copied}) == len(copied)
+                and all(expected.get(row["field"]) == row["filename"] for row in copied),
+                "prepared_resource_names")
+        original = Path(item["input_config"]["path"])
+        require(digest(original) == item["input_config"]["sha256"], "prepared_input_digest")
+
+        def fields(path):
+            values = {}
+            for line in path.read_text().splitlines():
+                if line.strip() and not line.lstrip().startswith("#"):
+                    key, value = line.split("=", 1)
+                    require(key.strip() not in values, "prepared_duplicate_field")
+                    values[key.strip()] = value.strip()
+            return values
+
+        preserved = fields(original)
+        preserved["soo_soga_route_compatibility"] = "true"
+        preserved.update({row["field"]: row["filename"] for row in copied})
+        require(fields(frozen) == preserved, "prepared_configuration_not_preserved")
+        identity = {"config": str(frozen), "sha256": item["target_config_sha256"],
+                    "files": copied, "gid": plan["account"]["gid"]}
+        require(self.prepared is None or self.prepared == identity, "prepared_identity_changed")
+        self.prepared, self.config = identity, frozen
+        self.check_resources()
+
+    def check_resources(self, *, installed=False):
+        require(self.prepared is not None and digest(self.config) == self.prepared["sha256"],
+                "frozen_configuration_changed")
+        paths = [(self.config.parent, 0o600, 0)]
+        if installed:
+            paths.append((self.installed.parent, 0o640, self.prepared["gid"]))
+        for row in self.prepared["files"]:
+            for directory, mode, gid in paths:
+                path = directory / row["filename"]
+                info = path.lstat()
+                require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == 0
+                        and info.st_gid == gid and stat.S_IMODE(info.st_mode) == mode
+                        and info.st_size == row["file"]["bytes"] and digest(path) == row["file"]["sha256"],
+                        "network_resource_changed")
 
     def backup_check(self):
         backup = self.case.tx / "backups" / self.name
@@ -378,6 +443,7 @@ class Scenario:
     def __init__(self, args, base, aux, name, record):
         self.args, self.base, self.aux = args, base, aux
         self.target = None
+        self.network = None
         self.directory = args.directory / name
         self.directory.mkdir()
         self.nonce = secrets.token_hex(6)
@@ -486,6 +552,9 @@ class Scenario:
                 and tx.stat().st_mode & 0o777 == 0o700, "transaction_identity")
         self.tx, self.plan = tx, obj["plan_sha256"]
         require(obj["instances"] == 2 and digest(tx / "plan.json") == self.plan, "plan_identity")
+        plan = json.loads((tx / "plan.json").read_bytes())
+        for peer in self.peers:
+            peer.bind_prepared(tx, plan)
         self.record.update(transaction=str(tx), plan_sha256=self.plan,
                            backups={p.name: p.backup_check() for p in self.peers})
         require(all(not p.installed.exists() and not (UNITS / p.new).exists() and not p.ledger.exists()
@@ -670,6 +739,7 @@ class Scenario:
             require(peer.installed.is_file() and digest(peer.installed) == digest(peer.config)
                     and digest(UNITS / peer.new) == digest(self.tx / "inputs" / peer.name / "soo.service"),
                     "retained_target_changed")
+            peer.check_resources(installed=True)
         self.record["ledger_after_rollback"] = self.ledgers()
         require(self.record["ledger_after_rollback"] == self.record["ledger_before_rollback"], "ledger_replaced")
         self.record["release_after"] = self.release_identity()
@@ -693,6 +763,8 @@ class Scenario:
         if self.target is not None:
             attempt("target", self.target.close)
             self.record["target_errors"] = len(self.target.errors)
+        if self.network is not None:
+            attempt("network", self.network.close)
         for child in self.base.CHILDREN:
             if child.poll() is None:
                 attempt("client", lambda: self.base.stop(child))

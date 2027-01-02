@@ -21,9 +21,10 @@ METADATA = ("MEMORY_PRESSURE_WATCH", "MEMORY_PRESSURE_WRITE", "MIGRATION_TEST_MA
 DECLARATION_CASES = ("environment_declaration_drift", "environment_declaration_removed")
 PREPARE_CASES = ("prepare_only", "deferred_file_features")
 NORMAL_CASES = ("normal_defaults_success", "normal_defaults_failure")
-FAILURE_CASES = ("cold_failure", "normal_defaults_failure")
+NETWORK_CASES = ("network_files_success", "network_files_cold_failure")
+FAILURE_CASES = ("cold_failure", "normal_defaults_failure", "network_files_cold_failure")
 CASES = ("bad_package", "deferred_file_features", "incompatible_ssr", "cold_failure", "success", "prepare_only",
-         "environment_override", "environment_bt", *DECLARATION_CASES, *NORMAL_CASES)
+         "environment_override", "environment_bt", *DECLARATION_CASES, *NORMAL_CASES, *NETWORK_CASES)
 DEFERRED_ACTIONS = {"forbidden_bit_torrent": "disable_bt_filter"}
 RUNTIME_ACTIONS = {"random_interval_range": "use_fixed_intervals", "log_file_dir": "use_systemd_journal",
                    "vmess_auth_mode": "require_aead_clients",
@@ -81,6 +82,7 @@ def trusted(path, *, directory=False):
 
 def inputs(h, args):
     files = {k: getattr(args, k) for k in ("harness", "soga", "mihomo", "runner", "auxiliary", "script", "soo")}
+    files["network_fixture"] = args.network_fixture
     files.update(auto=args.package / AUTO, manifest=args.package / "manifest.json",
                  checksums=args.package / "SHA256SUMS")
     for path in files.values():
@@ -263,6 +265,8 @@ def setup(h, case):
 
     h.source_guard([])
     case.target = case.aux.Target()
+    if case.name in NETWORK_CASES:
+        case.network = case.network_module.Fixture(h, case)
     h.settings = settings
     try:
         for peer in case.peers:
@@ -270,7 +274,7 @@ def setup(h, case):
             peer.config = peer.directory / "unused-template.conf"
             peer.setup(fixture_environment(case, peer),
                        after_nss_lookup=case.name in ("deferred_file_features", *NORMAL_CASES),
-                       default_auxiliary=case.name in NORMAL_CASES)
+                       default_auxiliary=case.name in NORMAL_CASES, network_fixture=case.network)
             url = f"http://{h.HOST}:{peer.panel.server_port}"
             scope = hashlib.sha256((url + "\n42").encode()).hexdigest()
             peer.name = "node-42-" + scope[:16]
@@ -398,8 +402,8 @@ def transaction(h, case, result):
             h.require(imported == ({"forbidden_bit_torrent", "submit_alive_ip_min_traffic"}
                                   if peer.protocol == "ssr" else set()),
                       "unexpected_deferred_environment_conversion")
-        for key in ("auto_update", "geo_update_enable"):
-            h.require(changes[key] == "remove_explicit_inactive_field", "update_setting")
+        h.require(changes["auto_update"] == "remove_explicit_inactive_field"
+                  and "geo_update_enable" not in changes, "update_setting")
         runtime = [{"field": row["field"], "action": row["action"]} for row in converted["changes"]
                    if row["field"] in RUNTIME_ACTIONS and row["action"] == RUNTIME_ACTIONS[row["field"]]]
         h.require(sorted(runtime, key=lambda row: row["field"]) == expected_runtime(peer),
@@ -410,7 +414,7 @@ def transaction(h, case, result):
     case.record["backups"] = {p.name: p.backup_check() for p in case.peers}
     for peer, item in zip(case.peers, plan["instances"]):
         generated = run / "configs" / (peer.name + ".conf")
-        peer.config = tx / "inputs" / peer.name / "soo.conf"
+        peer.bind_prepared(tx, plan)
         h.require(item["input_config"]["path"] == str(generated)
                   and item["input_config"]["sha256"] == h.digest(generated)
                   and item["target_config_sha256"] == h.digest(peer.config),
@@ -424,6 +428,10 @@ def transaction(h, case, result):
                 h.require(key.strip() not in values, "duplicate_generated_key")
                 values[key.strip()] = value.strip()
         h.require("soga_key" not in values, "source_license_in_target")
+        h.require(values.get("geo_update_enable") == "false", "geo_update_setting_not_preserved")
+        h.require(values.get("soo_soga_route_compatibility") == "true", "route_compatibility_not_preserved")
+        if case.network is not None:
+            case.network.check_preserved(peer, item, values, generated)
         _, expected = h.settings(case.base, peer.protocol, peer.panel)
         if case.name in NORMAL_CASES:
             _, expected = normal_settings({}, expected)
@@ -654,6 +662,7 @@ def final_checks(h, case, before, state):
         h.require(h.digest(peer.installed) == h.digest(peer.config)
                   and h.digest(h.UNITS / peer.new) == h.digest(case.tx / "inputs" / peer.name / "soo.service"),
                   "retained_install_changed")
+        peer.check_resources(installed=True)
     case.record["ledger_after_rollback"] = case.ledgers()
     h.require(case.record["ledger_before_rollback"] == case.record["ledger_after_rollback"], "ledger_replaced")
     case.record["release_after"] = case.release_identity()
@@ -783,11 +792,12 @@ def release_controller(h, unit, record):
               "controller_not_released")
 
 
-def trial_type(h, source_license):
+def trial_type(h, source_license, network_module):
     class Trial(h.Scenario):
         def __init__(self, *args):
             super().__init__(*args)
             self.source_license = source_license
+            self.network_module = network_module
             if self.name in NORMAL_CASES:
                 self.peers[1].protocol = "vmess"
 
@@ -820,6 +830,8 @@ def trial_type(h, source_license):
                 resources = [p.close_panel for p in self.peers]
                 if self.target:
                     resources.append(self.target.close)
+                if self.network is not None:
+                    resources.append(self.network.close)
                 for resource in resources:
                     try:
                         resource()
@@ -837,7 +849,7 @@ def trial_type(h, source_license):
 
         def fault(self, handler):
             # At this instant the CLI is still waiting for the controller. The prepared
-            # config used by the first target must come from this new run, not the unit.
+            # config must be the frozen input, including rewritten resource paths.
             if self.inject and (h.UNITS / self.peers[1].new).exists():
                 first = self.peers[0]
                 paths = [r / "configs" / (first.name + ".conf") for r in RUNS.iterdir()
@@ -847,7 +859,21 @@ def trial_type(h, source_license):
                     self.record["injection_error"] = "generated_config_not_unique"
                     self.inject = False
                     return False
-                first.config = matches[0]
+                try:
+                    run = matches[0].parent.parent
+                    receipt = license_safe_json(h, self, run / "state.json")
+                    h.require(receipt["run_directory"] == str(run) and receipt["state"] == "applying",
+                              "fault_run_identity")
+                    _, tx, plan = bind_transaction(h, self, receipt)
+                    h.require(plan["instances"][0]["input_config"]["path"] == str(matches[0])
+                              and plan["instances"][0]["input_config"]["sha256"] == h.digest(matches[0]),
+                              "fault_input_identity")
+                    for peer in self.peers:
+                        peer.bind_prepared(tx, plan)
+                except Exception as exc:
+                    self.record["injection_error"] = h.reason(exc)
+                    self.inject = False
+                    return False
             return super().fault(handler)
 
     return Trial
@@ -858,7 +884,7 @@ def main():
     for key in ("package", "harness", "soga", "mihomo", "runner", "auxiliary", "directory"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--cases", nargs="+", choices=CASES, action="append",
-                        help="Run only these cases in the given order; default: all 12 cases.")
+                        help="Run only these cases in the given order; default: all 14 cases.")
     parser.add_argument("--source-license-config", type=Path,
                         help="Trusted existing test-host config supplying only soga_key to synthetic sources.")
     args = parser.parse_args()
@@ -875,6 +901,7 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_: h.STOP.set())
     args.script, args.soo = args.package / "soo-migrate.py", args.package / "soo"
+    args.network_fixture = Path(__file__).resolve().with_name("support_network_migration.py")
     trusted(args.directory.parent, directory=True)
     h.require(args.directory.name not in ("", ".", "..") and args.package not in args.directory.parents
               and re.fullmatch(r"[a-zA-Z0-9_.+-]+", args.directory.name), "bad_destination")
@@ -882,10 +909,11 @@ def main():
     source_license = read_source_license(h, args, hashes)
     args.directory.mkdir()
     base, aux = h.load(args.runner), h.load(args.auxiliary)
+    network_module = h.load(args.network_fixture)
     result = dict(schema_version=1, state="running", valid=False, started_ns=time.monotonic_ns(),
                   input_sha256=hashes, runner_sha256=h.digest(Path(__file__)), selected_cases=args.cases, cases=[])
     status = args.directory / "status.json"
-    trial = trial_type(h, source_license)
+    trial = trial_type(h, source_license, network_module)
     try:
         for name in args.cases:
             h.require(not h.STOP.is_set(), "interrupted")
