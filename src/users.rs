@@ -666,4 +666,35 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn closed_or_revoked_sessions_are_excluded_without_carrying_window_credit() {
+        let registry = Registry::default();
+        let policy = user();
+        let m = Meter::with_alive_threshold(1024);
+        registry
+            .apply(UserSnapshot::Active(vec![policy.clone()]), 0.0)
+            .unwrap();
+        let lease = registry
+            .acquire(&policy.credential, "192.0.2.1".parse().unwrap())
+            .unwrap();
+        m.add(policy.id, true, 1024).unwrap();
+        drop(lease);
+        assert!(m.take_alive(registry.alive()).is_empty());
+        let _lease = registry
+            .acquire(&policy.credential, "192.0.2.2".parse().unwrap())
+            .unwrap();
+        assert!(m.take_alive(registry.alive()).is_empty());
+        m.add(policy.id, false, 1024).unwrap();
+        registry.revoke_all();
+        assert!(m.take_alive(registry.alive()).is_empty());
+        assert_eq!(
+            m.take(&[]),
+            [Traffic {
+                user_id: policy.id,
+                u: 1024,
+                d: 1024
+            }]
+        );
+    }
 }

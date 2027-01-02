@@ -64,7 +64,7 @@ def main():
         'As root: python3 -I -B soo-migrate-auto.py --package "$(pwd -P)"\n'
         'Keep the package and reported run/transaction directories for rollback.\n'
         'Requires Linux x86_64 glibc, Python 3.9+, systemd and cgroup v2.\n'
-        'BT blocking and the online-IP traffic threshold are deferred and disclosed.\n'
+        'The online-IP traffic threshold is preserved; BT blocking remains deferred and disclosed.\n'
         'Review runtime_changes for the documented differences in runtime behavior.\n'
         'Other unsupported source behavior is rejected before stopping source services.\n'
         'The product is the existing verified Thin LTO build described in manifest.json.\n',
