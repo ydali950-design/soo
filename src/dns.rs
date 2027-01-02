@@ -48,6 +48,7 @@ const MAX_RULE_BYTES: usize = 2048;
 const MAX_CACHE_ENTRIES: usize = 4096;
 const MAX_ADDRESSES: usize = 128;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_CACHE_MINUTES: u64 = 10;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 pub enum DnsStrategy {
@@ -66,6 +67,7 @@ pub enum DnsStrategy {
 #[serde(default, deny_unknown_fields)]
 pub struct DnsConfig {
     pub strategy: DnsStrategy,
+    /// Zero and an omitted value both select the ten-minute default.
     pub cache_time_minutes: u64,
     pub default_dns: Vec<String>,
 }
@@ -74,7 +76,7 @@ impl Default for DnsConfig {
     fn default() -> Self {
         Self {
             strategy: DnsStrategy::Ipv4First,
-            cache_time_minutes: 10,
+            cache_time_minutes: DEFAULT_CACHE_MINUTES,
             default_dns: Vec::new(),
         }
     }
@@ -147,12 +149,12 @@ struct CachedResolver {
 impl DnsResolver {
     /// Compile only: no file access, DNS queries, downloads, or background tasks.
     pub fn new(config: DnsConfig, yaml: Option<&str>, geo: Arc<GeoData>) -> Result<Self, DnsError> {
-        let cache_time = Duration::from_secs(
-            config
-                .cache_time_minutes
-                .checked_mul(60)
-                .ok_or(DnsError::InvalidConfig)?,
-        );
+        let minutes = match config.cache_time_minutes {
+            0 => DEFAULT_CACHE_MINUTES,
+            value => value,
+        };
+        let cache_time =
+            Duration::from_secs(minutes.checked_mul(60).ok_or(DnsError::InvalidConfig)?);
         if Instant::now().checked_add(cache_time).is_none() {
             return Err(DnsError::InvalidConfig);
         }
@@ -224,14 +226,8 @@ impl DnsResolver {
             return Ok(vec![ip]);
         }
         let name = dns_name(name).map_err(|_| DnsError::InvalidName)?;
-        if !self.cache_time.is_zero() {
-            let mut cache = self.cache.lock().unwrap();
-            if let Some(answer) = cache.get(&name)
-                && answer.expires > Instant::now()
-            {
-                return Ok(answer.addresses.clone());
-            }
-            cache.remove(&name);
+        if let Some(addresses) = self.cached_addresses(&name, Instant::now()) {
+            return Ok(addresses);
         }
         let budget = total - (total / 4).min(Duration::from_secs(3));
         let deadline = started + budget.min(QUERY_TIMEOUT * (MAX_GROUP_UPSTREAMS as u32 + 1));
@@ -249,8 +245,8 @@ impl DnsResolver {
                 .lookup(&name, self.cache_time, deadline, true, &self.system)
                 .await?
         };
-        if !self.cache_time.is_zero() {
-            let now = Instant::now();
+        let now = Instant::now();
+        if let Some(expires) = now.checked_add(self.cache_time) {
             let mut cache = self.cache.lock().unwrap();
             if cache.len() >= MAX_CACHE_ENTRIES {
                 cache.retain(|_, value| value.expires > now);
@@ -263,17 +259,25 @@ impl DnsResolver {
                     cache.remove(&oldest);
                 }
             }
-            if let Some(expires) = now.checked_add(self.cache_time) {
-                cache.insert(
-                    name,
-                    CachedAnswer {
-                        addresses: addresses.clone(),
-                        expires,
-                    },
-                );
-            }
+            cache.insert(
+                name,
+                CachedAnswer {
+                    addresses: addresses.clone(),
+                    expires,
+                },
+            );
         }
         Ok(addresses)
+    }
+
+    fn cached_addresses(&self, name: &str, now: Instant) -> Option<Vec<IpAddr>> {
+        let mut cache = self.cache.lock().unwrap();
+        let answer = cache.get(name)?;
+        if now < answer.expires {
+            return Some(answer.addresses.clone());
+        }
+        cache.remove(name);
+        None
     }
 }
 
@@ -944,6 +948,38 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, UdpSocket},
     };
+
+    #[test]
+    fn zero_and_default_cache_expire_at_ten_minutes_without_sliding_on_hits() {
+        let name = "boundary.example.test";
+        for config in [
+            DnsConfig::default(),
+            DnsConfig {
+                cache_time_minutes: 0,
+                ..DnsConfig::default()
+            },
+        ] {
+            let resolver = DnsResolver::new(config, None, Arc::new(GeoData::default())).unwrap();
+            let start = Instant::now();
+            let addresses = vec![IpAddr::from([192, 0, 2, 47])];
+            resolver.cache.lock().unwrap().insert(
+                name.to_owned(),
+                CachedAnswer {
+                    expires: start + resolver.cache_time,
+                    addresses: addresses.clone(),
+                },
+            );
+            assert_eq!(
+                resolver.cached_addresses(name, start + Duration::from_millis(599_999)),
+                Some(addresses)
+            );
+            assert_eq!(
+                resolver.cached_addresses(name, start + Duration::from_secs(600)),
+                None
+            );
+            assert!(resolver.cache.lock().unwrap().is_empty());
+        }
+    }
 
     #[tokio::test]
     async fn system_hosts_work_without_nameservers_and_keep_the_requested_family() {

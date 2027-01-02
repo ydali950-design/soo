@@ -602,7 +602,7 @@ async fn empty_default_resolver_uses_system() {
 }
 
 #[tokio::test]
-async fn fixed_minute_cache_zero_cache_and_reload_instances_are_distinct() {
+async fn zero_uses_the_default_cache_and_a_reload_discards_prior_answers() {
     let fixture = DnsFixture::udp(71).await;
     let enabled = resolver(
         DnsConfig {
@@ -619,13 +619,14 @@ async fn fixed_minute_cache_zero_cache_and_reload_instances_are_distinct() {
         1,
         "configured minute outlives upstream one-second TTL"
     );
-    let uncached = resolver(config(vec![fixture.address.to_string()]), None);
-    uncached.lookup("cached.example.test").await.unwrap();
-    uncached.lookup("cached.example.test").await.unwrap();
+    let zero = resolver(config(vec![fixture.address.to_string()]), None);
+    zero.lookup("cached.example.test").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    zero.lookup("cached.example.test").await.unwrap();
     assert_eq!(
         fixture.count(),
-        3,
-        "no second response cache is retained by Hickory"
+        2,
+        "zero selects the default cache and survives the one-second upstream TTL"
     );
     let reloaded = resolver(
         DnsConfig {
@@ -637,7 +638,7 @@ async fn fixed_minute_cache_zero_cache_and_reload_instances_are_distinct() {
     reloaded.lookup("cached.example.test").await.unwrap();
     assert_eq!(
         fixture.count(),
-        4,
+        3,
         "a new rules instance has no old answers"
     );
 }
