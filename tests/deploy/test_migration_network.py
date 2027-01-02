@@ -122,10 +122,15 @@ def file_checks(core, auto, helpers, directory, checks):
         core.create_file(binary, b"synthetic-not-executed-binary\n", 0o700)
         core.create_file(unit, b"synthetic-not-loaded-unit\n")
         source.update(binary=core.file_record(binary)[0], unit_file=core.file_record(unit)[0])
-        argv = " ".join([str(binary)] + [value for pair in flags.items() for value in pair])
+        # Discovery is mocked below, but its returned process/declaration pair
+        # must still satisfy the real snapshot comparison contract.
+        executable = source["process"]["exe"]
+        arguments = [executable] + [value for pair in flags.items() for value in pair]
+        source["arguments_sha256"] = core.sha(core.encoded(arguments))
+        argv = " ".join(arguments)
         source["properties"] = {"Environment": core.sha(b""), "NeedDaemonReload": "no",
                                 "MainPID": str(source["process"]["pid"]),
-                                "ExecStart": "{ path=" + str(binary) + " ; argv[]=" + argv
+                                "ExecStart": "{ path=" + executable + " ; argv[]=" + argv
                                 + " ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0"
                                 + " ; code=(null) ; status=0/0 }"}
         mapping = directory / "mapping.json"

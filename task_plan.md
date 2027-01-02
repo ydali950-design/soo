@@ -19,7 +19,7 @@
 
 ## Next Step
 
-集成TCP/DNS/路由基础兼容和迁移文件冻结，完成Linux隔离功能验收；等待DNS缓存零值的长时间对照。保持Redis失效不影响代理，生产节点不改动。
+完成DNS回复归属、异步系统解析及缓存零值对照修正；重新编译固定Linux测试包，验收最终网络资源、迁移及故障恢复链路。保持Redis失效不影响代理，生产节点不改动。
 
 ## 当前：TCP跨节点限制、路由与DNS兼容
 
@@ -37,6 +37,8 @@
 - run=20270102-175514：tcp_limits仅users/distributed及Redis测试，已集成45df633；route_geo仅Geo与routing模块及测试，已集成f1576ebe/4f662a0d；dns仅DNS模块和测试，已集成36e7427/1c24459；各独立分支/工作树。后续tcp_runtime仅新运行时测试、network_migration仅两迁移脚本/schema/迁移说明及测试，6.3主仓只读审计，root统一接线和Linux执行。
 - 基础接线e380810通过全目标Clippy；独立TCP Redis域按DB默认shared，关闭无远端TCP登记；路由/DNS/Geo同代替换，DNS之后重验用户和私网策略。审计指出远程更新饿死/阻塞panel，已移到独立网络更新future；HTTP仅200、禁降级、禁Referer，编译移到blocking线程。
 - Linux固定soga对照确认node_id首匹配与protocolAND、命中DNS组失败不回退default、缓存1分钟到65秒重新查询。0至少2秒仍缓存，正在605秒对照；首版测试客户端复用目录触发stale_post_up_marker，已改新目录并保留失败证据。组内上游当前soga并发与文档顺序存在差异，未以此声称精确一致。
+- 已集成TCP、Geo/DNS资源同代重载、迁移资源冻结及严格路由检查。首个固定bbe0ec7 Linux包265默认、26 Redis/TCP和1个真实Redis恢复用例通过；原4服务6文件保持。该包不含后续DNS及迁移补修，不代替最终验收。
+- 审计补修：连接总期限传入DNS；A/AAAA独立等待保留已完成答案；DoT/DoH名称与地址分离；非普通文件读取有界。6.3继续处理DNS答案归属和系统解析阻塞，独立测试任务已提交FIFO/真实daemon回归。DNS缓存0的595/605秒边界探针运行中。
 
 ## 当前：在线IP上报门槛
 

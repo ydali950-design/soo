@@ -51,6 +51,7 @@ def main():
         shutil.copyfile(repo / source, stage / target)
     files = ['deploy/MIGRATE.md', 'deploy/soo-migrate.schema.md', 'deploy/soo-migrate-auto.schema.md',
              'deploy/soo.env.example', 'docs/SOO_MIGRATION_ACCEPTANCE.md', 'docs/FLAT_CONFIG.md',
+             'docs/NETWORK_CONFIG.md',
              'docs/SOGA_CONFIG_SEMANTICS.md', 'examples/soo.conf', 'examples/soo-ssr.conf',
              'examples/soo-trojan.conf', 'examples/routes.toml',
              'src/ssr/LICENSE', 'src/ssr/NOTICE.md', 'src/vmess/LICENSE', 'src/vmess/SOURCES.md']
