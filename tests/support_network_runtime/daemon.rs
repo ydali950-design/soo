@@ -154,6 +154,9 @@ impl Process {
     pub async fn reloaded(&self) {
         self.events.wait("network_rules_reloaded", 1).await;
     }
+    pub async fn rejected(&self) {
+        self.events.wait("route_reload_rejected", 1).await;
+    }
     pub async fn stop(mut self) {
         self.control.write_u8(1).await.unwrap();
         self.control.flush().await.unwrap();
@@ -225,6 +228,17 @@ pub struct Fixture {
     _files: tempfile::TempDir,
 }
 impl Fixture {
+    pub async fn with_local_routes(route: String) -> (Self, PathBuf) {
+        let fixture = Self::new(route.clone()).await;
+        let routes = fixture._files.path().join("routes.toml");
+        std::fs::write(&routes, route).unwrap();
+        let mut config: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&fixture.config).unwrap()).unwrap();
+        assert!(config.remove("routes_url").is_some());
+        config.insert("routes".into(), toml::Value::String("routes.toml".into()));
+        std::fs::write(&fixture.config, toml::to_string(&config).unwrap()).unwrap();
+        (fixture, routes)
+    }
     pub async fn new(route: String) -> Self {
         async fn node(Query(query): Query<HashMap<String, String>>) -> Json<Value> {
             assert_eq!(query.get("key").unwrap(), KEY);

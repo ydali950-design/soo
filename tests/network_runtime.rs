@@ -262,6 +262,57 @@ async fn network_daemon_process_helper() {
 }
 
 #[tokio::test]
+async fn daemon_rejects_fifo_reload_and_preserves_routes_panel_sync_and_shutdown() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    use std::{process::Stdio, sync::atomic::Ordering};
+
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let route = format!(
+        "enable=true\n[[routes]]\nrules=['*']\nhealth_check=false\n[[routes.Outs]]\ntype='redirect'\nserver='127.0.0.1'\nport={}\n",
+        backend.local_addr().unwrap().port()
+    );
+    let (fixture, routes) = daemon::Fixture::with_local_routes(route).await;
+    let process = fixture.start().await;
+    let mut initial = fixture.connect().await;
+    let (mut initial_remote, _) = timeout(DEADLINE, backend.accept()).await.unwrap().unwrap();
+    exchange(&mut initial, &mut initial_remote).await;
+
+    let fifo = routes.with_extension("fifo");
+    assert!(
+        timeout(
+            Duration::from_secs(5),
+            tokio::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
+        .expect("FIFO fixture creation exceeded its deadline")
+        .unwrap()
+        .success()
+    );
+    // Atomic replacement ensures the observed rejection is for the FIFO,
+    // rather than an intermediate missing-path window.
+    std::fs::rename(&fifo, &routes).unwrap();
+    process.rejected().await;
+    let panel_before = fixture.panel.user_calls.load(Ordering::SeqCst);
+    fixture.panel.wait_users(panel_before + 2).await;
+    exchange(&mut initial, &mut initial_remote).await;
+    let mut after = fixture.connect().await;
+    let (mut after_remote, _) = timeout(DEADLINE, backend.accept()).await.unwrap().unwrap();
+    exchange(&mut after, &mut after_remote).await;
+    assert_eq!(fixture.panel.route_calls.load(Ordering::SeqCst), 0);
+    drop((initial, initial_remote, after, after_remote));
+    // Process::stop bounds the actual child exit to eight seconds. Its child
+    // is kill_on_drop, so a regression cannot strand the parent test process.
+    process.stop().await;
+    fixture.finish().await;
+}
+
+#[tokio::test]
 #[ignore = "real daemon: two 60-second remote-refresh periods; isolated Linux only"]
 async fn daemon_refreshes_remote_routes_and_slow_next_refresh_does_not_block_panel_or_shutdown() {
     use std::sync::atomic::Ordering;

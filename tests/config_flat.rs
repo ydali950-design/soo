@@ -4,6 +4,70 @@ use std::{path::Path, process::Command};
 const BASE: &str = "type=sspanel-uim\napi=webapi\nserver_type=v2ray\nnode_id=1\nwebapi_url=https://panel.example.invalid/\nsoo_listen_port=20111\nsoo_state_database=state/traffic.db\n";
 const AUTOMATIC: &str = "type=sspanel-uim\napi=webapi\nserver_type=v2ray\nnode_id=1\nwebapi_url=https://panel.example.invalid/\n";
 
+#[tokio::test]
+async fn cli_check_rejects_nonregular_configuration_without_hanging() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    use std::{process::Stdio, time::Duration};
+    use tokio::{process::Command as AsyncCommand, time::timeout};
+
+    async fn check(path: &Path) -> std::process::Output {
+        timeout(
+            Duration::from_secs(5),
+            AsyncCommand::new(env!("CARGO_BIN_EXE_soo"))
+                .args(["check", "--config"])
+                .arg(path)
+                .env_remove("SOO_PANEL_KEY")
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("configuration check blocked on a nonregular input")
+        .unwrap()
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let fifo = directory.path().join("fifo.conf");
+    assert!(
+        timeout(
+            Duration::from_secs(5),
+            AsyncCommand::new("mkfifo")
+                .arg(&fifo)
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
+        .expect("FIFO fixture creation exceeded its deadline")
+        .unwrap()
+        .success()
+    );
+    let nonfile = directory.path().join("directory.conf");
+    std::fs::create_dir(&nonfile).unwrap();
+    for path in [fifo.as_path(), nonfile.as_path(), Path::new("/dev/null")] {
+        let output = check(path).await;
+        assert_eq!(output.status.code(), Some(1));
+        let logs = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(logs.contains("configuration_read_failed"));
+        assert!(!logs.contains("configuration_valid"));
+    }
+    let regular = directory.path().join("regular.conf");
+    std::fs::write(&regular, BASE).unwrap();
+    let output = check(&regular).await;
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "configuration_valid"
+    );
+    assert!(!directory.path().join("state").exists());
+}
+
 #[test]
 fn remote_resources_do_not_probe_shadowed_implicit_local_paths() {
     let directory = tempfile::tempdir().unwrap();
