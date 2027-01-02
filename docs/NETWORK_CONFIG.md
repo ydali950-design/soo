@@ -104,7 +104,7 @@ Linux 系统解析使用 `/etc/hosts`、`/etc/resolv.conf` 和异步 DNS，保�
 
 ## Geo 与更新
 
-本地使用 `soo_geosite`、`soo_geoip`；相对路径以主配置目录为准。支持 V2Fly protobuf 数据中的整类 Geosite、IPv4/IPv6 GeoIP 和反向 GeoIP，不支持 Geosite 属性选择器。
+本地使用 `soo_geosite`、`soo_geoip`；相对路径以主配置目录为准。`.conf` 未指定路径且未启用远程更新时，启动会读取同目录已有的 `geosite.dat`、`geoip.dat`，运行后新建默认文件不会自动成为资源来源。这是 soo 的默认发现行为，不代表已经核实原 soga 的默认 Geo 路径。支持 V2Fly protobuf 数据中的整类 Geosite、IPv4/IPv6 GeoIP 和反向 GeoIP，不支持 Geosite 属性选择器。
 
 自动更新通过 `geo_update_enable=true` 开启，默认关闭；`geo_update_interval` 单位小时，范围 1..8760，默认 24。`geo_site_url`、`geo_ip_url` 可覆盖下载地址。开启后远程来源优先本地，冷启动必须取得并验证有效数据。
 

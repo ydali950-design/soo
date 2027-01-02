@@ -43,7 +43,7 @@ sudo systemctl enable --now soo
 sudo systemctl status soo --no-pager
 ```
 
-`check` 只验证本地配置、路由和 TLS 文件，不能确认生产面板授权及协议互通。没有密钥、证书或有效面板响应时，服务不会成功启动。
+`check` 验证本地配置、TLS 文件及已配置的本地或远程路由、DNS、Geo 资源；远程资源会联网下载。它不请求面板或创建账本，不能确认生产面板授权及协议互通。没有密钥、证书或有效面板响应时，服务不会成功启动。
 
 按自己的防火墙和安全组放行**入站 TCP 8443**。Trojan UDP 也经 TLS/TCP 入站，不要求额外开放入站 UDP 8443；服务器仍需能向目标发送出站 TCP/UDP，进行 DNS 解析并访问面板 HTTPS。不要照搬关闭整机防火墙的操作。
 
