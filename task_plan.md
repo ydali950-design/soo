@@ -19,7 +19,19 @@
 
 ## Next Step
 
-固定02d94f4包已完成Linux两批验收、三路原始证据复核及migration-20270102.1公开发布；测试机匿名下载与19声明文件核验通过。一键命令可交付。安装器和soo不要求soga授权码。BT禁止与在线IP上报门槛延期，3.2.0默认路径未支持；客户原实例保持运行。
+实现在线IP上报门槛。先从已保存官方文档与隔离源程序探测核实单位、累计粒度和周期；再确定无共享写入的实现范围，Linux验证后审计交付。BT禁止仍延期，已迁移客户节点不自动重启或覆盖配置。
+
+## 当前：在线IP上报门槛
+
+- [x] 读取配置、计量和上报链路；官方字段为submit_alive_ip_min_traffic，缺省0，单位KB、每周期按用户流量过滤。
+- [x] 固定soga3.2.0七组隔离实测确认1024、合计含等值和submit_interval周期；soo独立在线窗口，每tick清零，失败不重用资格，0保留30秒行为。
+- [ ] 实现配置、运行时过滤和自动迁移保留；独立worktree实现互不共享的任务。
+- [ ] Linux测试：边界、周期、用户隔离、TCP/UDP、失败和计费保持；6.3交叉审计。
+- [ ] 更新文档和验收记录、构建Linux交付；按实际测试范围报告。
+
+基准ae191e88633b3e78972b4a4e153245a19843b76d。主任务负责配置公共接口、daemon整合、远程及发布；初期子任务只读核语义/测试。
+
+- run=20270102-162356，alive_migration分支codex/20270102-162356/alive_migration、工作树C:/Users/barne/.codex/worktrees/parallel/soo/20270102-162356/alive_migration：仅auto迁移脚本/schema、deploy/MIGRATE.md和对应迁移测试；alive_acceptance同run下工作树与分支，仅tests/acceptance.rs及support_acceptance_alive.rs。二者无共享写入，root独占远端，6.3只读交叉审计。
 
 ## 当前：完成现场一键迁移
 

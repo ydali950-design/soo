@@ -16,6 +16,7 @@
 - `soo_routes`可指定现有格式的本地路由文件，相对路径按配置文件目录解析。
 - `cert_file`、`key_file`映射TLS文件；Trojan必须填写。
 - `check_interval`、`submit_interval`单位秒，范围1..120；分别默认60。`soo_request_timeout_secs`默认10，`soo_stale_secs`默认180，沿用现有约束。
+- `submit_alive_ip_min_traffic`为在线IP上报门槛，非负整数，单位KB（1024字节），最大18014398509481983，缺省0。正值按`submit_interval`取窗，每个用户已成功交付的上传+下载合计达到门槛，才上报采样时仍准入在线的IP；同用户各连接/IP合计，TCP和UDP计入同一窗口。0保留原30秒全量在线上报。仅影响在线IP，不影响转发、用户准入/Redis限制或流量计费。
 - `proxy_protocol`、`udp_proxy_protocol`、`force_proxy_protocol`均默认false；前两者分别开TCP/SSR原生UDP接收，force仅使已开启方向强制要求头部。来源名单不必填；可选soo扩展项`soo_proxy_trusted_cidrs`为逗号分隔CIDR，空值不限制来源。
 - `tcp_timeout`、`udp_timeout`使用分钟，分别默认120、2；TCP为0时不因空闲关闭，UDP必须大于0，上限均10080分钟。旧TOML的`idle_timeout_secs`仍为秒，未指定独立UDP时限时保留旧共享行为。
 - `ban_private_ip`映射目标内网阻止，soo缺省true；需要改变时明确填写。`ssr_cid_limit=true`尚未实现；SSR配置必须明确填写`ssr_cid_limit=false`，沿用当前按IP计数。
@@ -43,4 +44,12 @@
 
 ## 不支持的配置
 
-`tunnel_proxy_protocol`、`nodes`、数据库直连、自动申请证书、BT识别、SSR设备数、在线IP流量门槛等未实现配置不接受。原soga配置不能直接覆盖后启动；先对照上述字段整理，再运行`soo check --config soo.conf`。
+`tunnel_proxy_protocol`、`nodes`、数据库直连、自动申请证书、BT识别、SSR设备数等未实现配置不接受。原soga配置不能直接覆盖后启动；先对照上述字段整理，再运行`soo check --config soo.conf`。
+
+## 在线IP窗口与失败处理
+
+旧TOML在`[panel]`下使用相同字段`submit_alive_ip_min_traffic`；正门槛窗口使用`report_secs`。计数与流量账本独立，计费取走或恢复不会重置、重复增加在线资格；改门槛不改变账本scope。
+
+每次计时器采样都清空在线计数，包括无人在线、未达标或上报失败的窗口。HTTP独立执行，最多保留最新待发快照，空快照也替换旧快照；慢请求不让流量跨多个正常采样周期累加，不补发失效窗口。单请求仍有20秒总期限和配置的请求超时，关闭daemon时一起取消。进程长时间停止调度不是硬实时窗口；计数在实际采样时清零。
+
+IP集合沿用soo当前连接注册表：只报告采样时仍有准入连接的IP，不存储已关闭IP历史；报告发出后连接仍可自然关闭。启动、重启后的在线计数从0开始，计费账本保持独立持久化。已有旧迁移包移除了该字段的节点，在升级新程序后需重新配置所需门槛，升级二进制本身不会从旧备份自动恢复此值。

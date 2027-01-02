@@ -21,6 +21,7 @@ const KEYS: &[&str] = &[
     "key_file",
     "check_interval",
     "submit_interval",
+    "submit_alive_ip_min_traffic",
     "soo_request_timeout_secs",
     "soo_stale_secs",
     "proxy_protocol",
@@ -64,7 +65,6 @@ const UNSUPPORTED: &[&str] = &[
     "tunnel_proxy_protocol",
     "nodes",
     "forbidden_bit_torrent",
-    "submit_alive_ip_min_traffic",
     "submit_traffic_min_traffic",
     "redis_speed_limit_sync_interval",
     "user_tcp_limit",
@@ -284,6 +284,12 @@ pub(super) fn parse(text: &str) -> Result<Config, Error> {
             request_timeout_secs: timeout,
             sync_secs: sync,
             report_secs: f.number("submit_interval", 60, 1, 120)?,
+            submit_alive_ip_min_traffic: f.number(
+                "submit_alive_ip_min_traffic",
+                0,
+                0,
+                u64::MAX / 1024,
+            )?,
             stale_secs: stale,
             allow_http_loopback: f.boolean("soo_allow_http_loopback", false)?,
         },
@@ -511,6 +517,36 @@ mod tests {
         let rendered = error.to_string();
         assert!(rendered.contains(&format!("field={field}")), "{rendered}");
         assert!(rendered.contains(&format!("reason={reason}")), "{rendered}");
+    }
+
+    #[test]
+    fn alive_threshold_flat_preserves_units_and_rejects_invalid_values() {
+        let field = "submit_alive_ip_min_traffic";
+        let default = config("");
+        assert_eq!(default.panel.submit_alive_ip_min_traffic, 0);
+        for (text, expected) in [
+            ("0".to_owned(), 0),
+            ("00030".to_owned(), 30),
+            ("0".repeat(6000), 0),
+            ((u64::MAX / 1024).to_string(), u64::MAX / 1024),
+        ] {
+            let parsed = config(&format!("{field}={text}\n"));
+            assert_eq!(parsed.panel.submit_alive_ip_min_traffic, expected);
+            assert_eq!(parsed.scope(), default.scope());
+        }
+        rejected(
+            &format!("{field}={}\n", u64::MAX / 1024 + 1),
+            field,
+            "out_of_range",
+        );
+        for text in ["", "-1", "+1", "1.0", "１", "18446744073709551616"] {
+            rejected(&format!("{field}={text}\n"), field, "invalid_integer");
+        }
+        rejected(
+            &format!("{field}={}\n", "9".repeat(6000)),
+            field,
+            "invalid_integer",
+        );
     }
 
     #[test]

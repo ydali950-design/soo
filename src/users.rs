@@ -271,12 +271,24 @@ pub fn canonical_ip(ip: IpAddr) -> IpAddr {
 
 #[derive(Default)]
 pub struct Meter {
-    values: Mutex<BTreeMap<u64, Traffic>>,
+    values: Mutex<MeterValues>,
+    alive_min_bytes: u64,
+}
+#[derive(Default)]
+struct MeterValues {
+    traffic: BTreeMap<u64, Traffic>,
+    alive: BTreeMap<u64, u64>,
 }
 impl Meter {
+    pub fn with_alive_threshold(alive_min_bytes: u64) -> Self {
+        Self {
+            alive_min_bytes,
+            ..Self::default()
+        }
+    }
     pub fn add(&self, user: u64, upload: bool, bytes: usize) -> Result<(), Error> {
         let mut m = self.values.lock().unwrap();
-        let v = m.entry(user).or_insert(Traffic {
+        let v = m.traffic.entry(user).or_insert(Traffic {
             user_id: user,
             u: 0,
             d: 0,
@@ -286,10 +298,28 @@ impl Meter {
             .checked_add(bytes as u64)
             .filter(|v| *v <= i64::MAX as u64)
             .ok_or(Error::Accounting)?;
+        // Only confirmed delivery reaches add(). Billing retries must not feed
+        // this independent, bounded-per-user online-report window.
+        if self.alive_min_bytes != 0 && bytes != 0 {
+            let count = m.alive.entry(user).or_default();
+            *count = count.saturating_add(bytes as u64).min(self.alive_min_bytes);
+        }
         Ok(())
     }
+    pub fn take_alive(&self, alive: Vec<AliveIp>) -> Vec<AliveIp> {
+        if self.alive_min_bytes == 0 {
+            return alive;
+        }
+        let counts = std::mem::take(&mut self.values.lock().unwrap().alive);
+        alive
+            .into_iter()
+            .filter(|entry| {
+                counts.get(&entry.user_id).copied().unwrap_or(0) >= self.alive_min_bytes
+            })
+            .collect()
+    }
     pub fn take(&self, alive: &[AliveIp]) -> Vec<Traffic> {
-        let mut map = std::mem::take(&mut *self.values.lock().unwrap());
+        let mut map = std::mem::take(&mut self.values.lock().unwrap().traffic);
         for a in alive {
             map.entry(a.user_id).or_insert(Traffic {
                 user_id: a.user_id,
@@ -301,7 +331,7 @@ impl Meter {
     }
     pub fn restore(&self, batch: &[Traffic]) -> Result<(), Error> {
         let mut current = self.values.lock().unwrap();
-        let mut next = current.clone();
+        let mut next = current.traffic.clone();
         for v in batch {
             let entry = next.entry(v.user_id).or_insert(Traffic {
                 user_id: v.user_id,
@@ -319,7 +349,7 @@ impl Meter {
                 .filter(|v| *v <= i64::MAX as u64)
                 .ok_or(Error::Accounting)?;
         }
-        *current = next;
+        current.traffic = next;
         Ok(())
     }
 }
@@ -500,5 +530,140 @@ mod tests {
             }]
         );
         assert!(m.take(&[]).is_empty());
+    }
+
+    fn online(user_id: u64, ip: &str) -> AliveIp {
+        AliveIp {
+            user_id,
+            ip: ip.parse().unwrap(),
+        }
+    }
+
+    fn assert_online(actual: Vec<AliveIp>, expected: &[AliveIp]) {
+        let pairs = |rows: &[AliveIp]| rows.iter().map(|a| (a.user_id, a.ip)).collect::<Vec<_>>();
+        assert_eq!(pairs(&actual), pairs(expected));
+    }
+
+    #[test]
+    fn alive_threshold_combines_directions_per_user_and_resets_each_window() {
+        let m = Meter::with_alive_threshold(1024);
+        let ips = vec![
+            online(1, "192.0.2.1"),
+            online(1, "192.0.2.2"),
+            online(2, "192.0.2.3"),
+        ];
+        m.add(1, true, 511).unwrap();
+        m.add(1, false, 513).unwrap();
+        m.add(2, true, 1023).unwrap();
+        assert_online(m.take_alive(ips.clone()), &ips[..2]);
+        assert!(m.take_alive(ips.clone()).is_empty());
+        m.add(2, false, 1).unwrap();
+        assert!(m.take_alive(ips.clone()).is_empty());
+        m.add(2, false, 1025).unwrap();
+        assert_online(m.take_alive(ips.clone()), &ips[2..]);
+        m.add(1, true, 1024).unwrap();
+        assert!(m.take_alive(vec![]).is_empty());
+        assert!(m.take_alive(ips).is_empty());
+        assert_eq!(
+            m.take(&[]),
+            vec![
+                Traffic {
+                    user_id: 1,
+                    u: 1535,
+                    d: 513
+                },
+                Traffic {
+                    user_id: 2,
+                    u: 1023,
+                    d: 1026
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn billing_snapshots_and_restoration_do_not_replay_online_qualification() {
+        let m = Meter::with_alive_threshold(1024);
+        let ips = vec![online(1, "192.0.2.1")];
+        m.add(1, true, 600).unwrap();
+        let batch = m.take(&ips);
+        m.restore(&batch).unwrap();
+        assert!(m.take_alive(ips.clone()).is_empty());
+        m.add(1, false, 424).unwrap();
+        assert!(m.take_alive(ips.clone()).is_empty());
+        assert_eq!(
+            m.take(&[]),
+            [Traffic {
+                user_id: 1,
+                u: 600,
+                d: 424
+            }]
+        );
+        m.add(1, true, 600).unwrap();
+        let batch = m.take(&ips);
+        m.add(1, false, 424).unwrap();
+        assert_online(m.take_alive(ips.clone()), &ips);
+        m.restore(&batch).unwrap();
+        assert!(m.take_alive(ips).is_empty());
+        assert_eq!(
+            m.take(&[]),
+            [Traffic {
+                user_id: 1,
+                u: 600,
+                d: 424
+            }]
+        );
+    }
+
+    #[test]
+    fn failed_accounting_does_not_count_and_zero_payload_does_not_allocate_online_entry() {
+        let m = Meter::with_alive_threshold(1);
+        let ips = vec![online(1, "192.0.2.1")];
+        m.add(1, true, 0).unwrap();
+        assert!(m.values.lock().unwrap().alive.is_empty());
+        m.restore(&[Traffic {
+            user_id: 1,
+            u: i64::MAX as u64,
+            d: 0,
+        }])
+        .unwrap();
+        assert!(m.add(1, true, 1).is_err());
+        assert!(m.take_alive(ips.clone()).is_empty());
+        m.add(1, false, 3).unwrap();
+        assert_eq!(m.values.lock().unwrap().alive.get(&1), Some(&1));
+        assert_online(m.take_alive(ips.clone()), &ips);
+        assert_eq!(
+            m.take(&[]),
+            [Traffic {
+                user_id: 1,
+                u: i64::MAX as u64,
+                d: 3
+            }]
+        );
+    }
+
+    #[test]
+    fn disabled_threshold_keeps_idle_ips_without_online_counters() {
+        let m = Meter::default();
+        let ips = vec![online(1, "192.0.2.1"), online(2, "192.0.2.2")];
+        m.add(1, true, 10).unwrap();
+        assert!(m.values.lock().unwrap().alive.is_empty());
+        assert_online(m.take_alive(ips.clone()), &ips);
+        assert_online(m.take_alive(ips.clone()), &ips);
+        assert_eq!(
+            m.take(&ips),
+            [
+                Traffic {
+                    user_id: 1,
+                    u: 10,
+                    d: 0
+                },
+                Traffic {
+                    user_id: 2,
+                    u: 0,
+                    d: 0
+                }
+            ]
+        );
     }
 }

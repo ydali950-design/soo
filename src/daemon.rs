@@ -167,7 +167,9 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<(), Stri
         );
     }
     let users = Arc::new(Registry::default());
-    let meter = Arc::new(Meter::default());
+    let meter = Arc::new(Meter::with_alive_threshold(
+        config.panel.submit_alive_ip_min_traffic * 1024,
+    ));
     let initial = async {
         let node = panel.node().await.map_err(|e| e.to_string())?;
         if node.protocol != config.server.protocol {
@@ -269,7 +271,7 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<(), Stri
             result=sync_loop(&config,&panel,&state,&last_sync,revisions,&listen_updates)=>(result,false),
             result=report_loop(&config,&panel,&state,&mut journal,started)=>(result,false),
             _=&mut stale_task=>(Err("stale_monitor_stopped".into()),false),
-            _=alive_loop(&panel,&state)=>(Err("alive_monitor_stopped".into()),false),
+            _=alive_loop(&config,&panel,&state)=>(Err("alive_monitor_stopped".into()),false),
         }
     };
     stop.cancel();
@@ -518,23 +520,42 @@ async fn report_once(
     }
     Ok(())
 }
-async fn alive_loop(panel: &PanelClient, state: &ServerState) {
-    let mut timer = tokio::time::interval(Duration::from_secs(30));
+async fn alive_loop(config: &Config, panel: &PanelClient, state: &ServerState) {
+    let seconds = if config.panel.submit_alive_ip_min_traffic == 0 {
+        30
+    } else {
+        config.panel.report_secs
+    };
+    let mut timer = tokio::time::interval(Duration::from_secs(seconds));
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     timer.tick().await;
-    loop {
-        timer.tick().await;
-        let alive = state.users.alive();
-        if alive.is_empty() {
-            continue;
+    let (updates, mut receiver) = watch::channel(Arc::new(Vec::new()));
+    let windows = async {
+        loop {
+            timer.tick().await;
+            // Slow or failed HTTP must not extend the accounting window. Empty
+            // windows also replace queued snapshots, so stale IPs are not replayed.
+            let alive = state.meter.take_alive(state.users.alive());
+            updates.send_replace(Arc::new(alive));
         }
-        match tokio::time::timeout(Duration::from_secs(20), panel.report_alive(&alive)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!(event="alive_report_failed",reason=%e),
-            Err(_) => tracing::warn!(
-                event = "alive_report_failed",
-                reason = "request_deadline_exceeded"
-            ),
+    };
+    let reports = async {
+        while receiver.changed().await.is_ok() {
+            // Drop the watch read guard before awaiting the network request.
+            let alive = receiver.borrow_and_update().clone();
+            if alive.is_empty() {
+                continue;
+            }
+            match tokio::time::timeout(Duration::from_secs(20), panel.report_alive(&alive)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!(event="alive_report_failed",reason=%e),
+                Err(_) => tracing::warn!(
+                    event = "alive_report_failed",
+                    reason = "request_deadline_exceeded"
+                ),
+            }
         }
-    }
+    };
+    // Both futures belong to the daemon lifetime; no reporting task survives shutdown.
+    tokio::select! { _ = windows => {}, _ = reports => {} }
 }

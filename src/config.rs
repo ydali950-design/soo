@@ -33,6 +33,9 @@ pub struct PanelConfig {
     pub sync_secs: u64,
     #[serde(default = "sixty")]
     pub report_secs: u64,
+    /// Combined delivered upload/download per reporting window, in 1024-byte KB.
+    #[serde(default)]
+    pub submit_alive_ip_min_traffic: u64,
     #[serde(default = "stale")]
     pub stale_secs: u64,
     #[serde(default)]
@@ -195,6 +198,7 @@ impl Config {
             || !(1..=60).contains(&p.request_timeout_secs)
             || !(1..=120).contains(&p.sync_secs)
             || !(1..=120).contains(&p.report_secs)
+            || p.submit_alive_ip_min_traffic > u64::MAX / 1024
             || p.stale_secs < p.sync_secs + 2 * p.request_timeout_secs + 1
             || p.stale_secs > 3600
             || (s.port_from_panel && s.listen.port() != 0)
@@ -254,6 +258,35 @@ pub fn read_limited(path: &Path, limit: usize) -> Result<Vec<u8>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alive_threshold_toml_defaults_and_byte_conversion_bound() {
+        let base = include_str!("../examples/config-vmess.toml");
+        let default: Config = toml::from_str(base).unwrap();
+        assert_eq!(default.panel.submit_alive_ip_min_traffic, 0);
+        for threshold in [0, 1, 30, u64::MAX / 1024] {
+            let text = base.replace(
+                "[panel]",
+                &format!("[panel]\nsubmit_alive_ip_min_traffic={threshold}"),
+            );
+            let config: Config = toml::from_str(&text).unwrap();
+            config.validate().unwrap();
+            assert_eq!(config.panel.submit_alive_ip_min_traffic, threshold);
+            assert_eq!(config.scope(), default.scope());
+        }
+        let mut invalid = default;
+        invalid.panel.submit_alive_ip_min_traffic = u64::MAX / 1024 + 1;
+        assert!(invalid.validate().is_err());
+        for value in ["-1", "1.5", "'30'"] {
+            assert!(
+                toml::from_str::<Config>(&base.replace(
+                    "[panel]",
+                    &format!("[panel]\nsubmit_alive_ip_min_traffic={value}"),
+                ))
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn proxy_modes_allow_omitted_empty_or_explicit_source_lists() {

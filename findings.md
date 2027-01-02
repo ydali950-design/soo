@@ -1,5 +1,9 @@
 # 核验事实
 
+- 在线IP门槛隔离实测：固定soga3.2.0构建，submit_interval=2、submit_alive_ip_min_traffic=1，单用户单IP VMess AEAD真实TCP回显。上传/下载各499、500、501、511字节均未上报；各512、513字节上报，下一空闲周期不再上报。对应计费JSON精确等于真实载荷，证实1024字节含等值、按2秒窗；不外推所有版本或已关闭IP语义。7组进程仍存活，原4服务6文件保持，原始私有结果alive_threshold_probe2.result.json。
+
+- 在线IP门槛新任务：原文reference/soga-config.txt第308行确认字段submit_alive_ip_min_traffic、缺省0、单位KB、一个上报周期内按用户流量过滤；没有说明1000/1024。soo当前alive_loop固定30秒，从Registry.alive读取仍有连接的已准入IP，Meter.take供独立流量报告使用，不能将IP过滤应用到计费流量。
+
 - 客户soga同构建SHA256 54979ea748c71d8d7d80223a2bd921bfd8bb0031f77d1172c65686ec70fa2fea，在Linux测试机隔离网络运行-version输出2.14.0；-h确认默认辅助文件为/etc/soga/blockList、/etc/soga/whiteList、/etc/soga/routes.toml、/etc/soga/dns.yml。客户四文件root0644普通单链接且仅#注释/空行；routes.toml解析为空对象。此证据不外推所有soga版本的默认行为。
 
 - 用户要求使用代理后，读取本机实际系统代理并用HTTP CONNECT建立SSH，保持原主机密钥验证。固定soga 4fd75e0d1d6771952adbc4ae6328de7362540a5f776648f323b6321c7b8e4945的16项合成面板探测证实：node_id/webapi_key精确同名环境变量覆盖文件，文件缺失仍读取环境；两项压力元数据不影响该业务请求。原4服务/6文件不变；此结果只证明这两项的配置行为，不外推全部版本。
