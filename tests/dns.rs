@@ -1,6 +1,9 @@
 use hickory_resolver::proto::{
     op::{Message, ResponseCode},
-    rr::{RData, Record, RecordType, rdata::A, rdata::AAAA},
+    rr::{
+        Name, RData, Record, RecordType,
+        rdata::{A, AAAA, CNAME},
+    },
 };
 use soo::{
     dns::{DnsConfig, DnsError, DnsResolver, DnsStrategy},
@@ -331,6 +334,66 @@ async fn udp_family_strategies_preserve_order_and_only_filters() {
             .iter()
             .all(|(name, _)| name == "host.example.test.")
     );
+}
+
+#[tokio::test]
+async fn udp_only_delivers_the_requested_owner_in_direct_and_aliased_answers() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let yaml = format!("'{}': ['*']", socket.local_addr().unwrap());
+    let resolver = resolver(config(Vec::new()), Some(&yaml));
+    let serve = async {
+        let target = Name::from_ascii("target.example.test.").unwrap();
+        let unrelated = Name::from_ascii("other.example.test.").unwrap();
+        let mut buffer = [0; 4096];
+        for expected in ["direct", "inline", "recursive", "target"] {
+            let (size, peer) = socket.recv_from(&mut buffer).await.unwrap();
+            let request = Message::from_vec(&buffer[..size]).unwrap();
+            let mut reply = Message::response(request.metadata.id, request.metadata.op_code);
+            reply.metadata.recursion_available = true;
+            reply.edns = request.edns;
+            reply.add_queries(request.queries);
+            let query = &reply.queries[0];
+            assert_eq!(query.query_type(), RecordType::A);
+            let mut owner = query.name().clone();
+            assert_eq!(owner.to_string(), format!("{expected}.example.test."));
+            reply.add_answer(Record::from_rdata(
+                unrelated.clone(),
+                1,
+                RData::A(A::new(192, 0, 2, 99)),
+            ));
+            if matches!(expected, "inline" | "recursive") {
+                reply.add_answer(Record::from_rdata(
+                    owner,
+                    1,
+                    RData::CNAME(CNAME(target.clone())),
+                ));
+                owner = target.clone();
+            }
+            if expected != "recursive" {
+                reply.add_answer(Record::from_rdata(
+                    owner,
+                    1,
+                    RData::A(A::new(192, 0, 2, 34)),
+                ));
+            }
+            socket
+                .send_to(&reply.to_vec().unwrap(), peer)
+                .await
+                .unwrap();
+        }
+    };
+    let query = async {
+        for label in ["direct", "inline", "recursive"] {
+            let addresses = resolver
+                .lookup(&format!("{label}.example.test"))
+                .await
+                .unwrap();
+            assert_eq!(addresses, vec![IpAddr::from([192, 0, 2, 34])]);
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(serve, query) })
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

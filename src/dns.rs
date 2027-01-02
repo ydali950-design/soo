@@ -15,8 +15,8 @@ use hickory_resolver::{
         xfer::{DnsExchange, DnsHandle, DnsMultiplexer, DnsResponseStream, FirstAnswer},
     },
     proto::{
-        op::{DnsRequest, DnsResponse},
-        rr::RecordType,
+        op::{DnsRequest, DnsRequestOptions, DnsResponse},
+        rr::{DNSClass, Name, RData, Record, RecordType},
     },
 };
 use regex::{Regex, RegexBuilder};
@@ -429,6 +429,7 @@ impl Upstream {
         options.num_concurrent_reqs = 1;
         options.server_ordering_strategy = ServerOrderingStrategy::UserProvidedOrder;
         options.use_hosts_file = ResolveHosts::Never;
+        options.preserve_intermediates = true;
         let resolver = builder.build().map_err(|_| DnsError::ResolutionFailed)?;
         *slot = Some(CachedResolver {
             resolver: resolver.clone(),
@@ -453,14 +454,15 @@ impl Upstream {
         if Deadline::now() >= deadline {
             return Err(DnsError::ResolutionFailed);
         }
-        let name = format!("{name}.");
+        let name = Name::from_ascii(format!("{name}.")).map_err(|_| DnsError::InvalidName)?;
         // Time each family independently. Timing out the entire join loses an
         // already completed lookup when its sibling never replies.
         let family = async |ty| {
-            timeout_at(deadline, resolver.lookup(name.as_str(), ty))
+            let answer = timeout_at(deadline, resolver.lookup(name.clone(), ty))
                 .await
                 .ok()?
-                .ok()
+                .ok()?;
+            Some((ty, answer))
         };
         let (first, second) = match strategy {
             DnsStrategy::Ipv4Only => (family(RecordType::A).await, None),
@@ -472,11 +474,51 @@ impl Upstream {
             first
                 .iter()
                 .chain(&second)
-                .flat_map(|answer| answer.answers())
-                .filter_map(|record| record.data.ip_addr()),
+                .flat_map(|(ty, answer)| matching_addresses(&name, *ty, answer.answers())),
             strategy,
         )
     }
+}
+
+/// Hickory can return the entire ANSWER section once any record matches.
+/// Only deliver addresses of the requested class and family at the end of
+/// the chain rooted at this question, including chains spanning messages.
+fn matching_addresses<'a>(
+    name: &'a Name,
+    ty: RecordType,
+    records: &'a [Record],
+) -> impl Iterator<Item = IpAddr> + 'a {
+    let owner = canonical_owner(name, records);
+    records.iter().filter_map(move |record| {
+        if record.dns_class == DNSClass::IN
+            && record.record_type() == ty
+            && Some(&record.name) == owner
+        {
+            record.data.ip_addr()
+        } else {
+            None
+        }
+    })
+}
+
+fn canonical_owner<'a>(mut name: &'a Name, records: &'a [Record]) -> Option<&'a Name> {
+    for _ in 0..=DnsRequestOptions::default().max_request_depth {
+        let mut aliases = records.iter().filter_map(|record| match &record.data {
+            RData::CNAME(alias) if record.dns_class == DNSClass::IN && &record.name == name => {
+                Some(&alias.0)
+            }
+            _ => None,
+        });
+        let Some(target) = aliases.next() else {
+            return Some(name);
+        };
+        if aliases.any(|alias| alias != target) {
+            return None;
+        }
+        name = target;
+    }
+    // A loop or an excessively long chain must not yield an address.
+    None
 }
 
 /// Keep Hickory's DNS lookups, name-server selection and response processing.
@@ -572,7 +614,19 @@ impl DnsHandle for Connection {
 
     fn send(&self, request: DnsRequest) -> Self::Response {
         match self {
-            Self::Exchange(exchange) => Box::pin(exchange.send(request).first_answer()).into(),
+            Self::Exchange(exchange) => {
+                let op = request.metadata.op_code;
+                let questions = request.queries.clone();
+                let response = exchange.send(request).first_answer();
+                Box::pin(async move {
+                    let answer = response.await?;
+                    if answer.metadata.op_code != op || answer.queries != questions {
+                        return Err(NetError::Message("dns_response_mismatch"));
+                    }
+                    Ok(answer)
+                })
+                .into()
+            }
             Self::Https(client, url) => {
                 Box::pin(doh_query(client.clone(), url.clone(), request)).into()
             }
@@ -780,13 +834,53 @@ mod tests {
         TlsConfig,
         proto::{
             op::{Message, Query},
-            rr::{Name, RData, Record, rdata::A},
+            rr::rdata::{A, AAAA, CNAME},
         },
     };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+
+    #[test]
+    fn delivery_rejects_wrong_class_family_and_ambiguous_aliases() {
+        let name = Name::from_ascii("query.example.test.").unwrap();
+        let mid = Name::from_ascii("mid.example.test.").unwrap();
+        let target = Name::from_ascii("owner.example.test.").unwrap();
+        let alias = |from: &Name, to: &Name| {
+            Record::from_rdata(from.clone(), 1, RData::CNAME(CNAME(to.clone())))
+        };
+        let addr = |owner: &Name, last| {
+            Record::from_rdata(owner.clone(), 1, RData::A(A::new(192, 0, 2, last)))
+        };
+        let mut other_class = addr(&target, 1);
+        other_class.dns_class = DNSClass::CH;
+        let mut other_alias = alias(&name, &target);
+        other_alias.dns_class = DNSClass::CH;
+        let mut records = vec![
+            other_class,
+            other_alias,
+            addr(&name, 2),
+            addr(&mid, 3),
+            Record::from_rdata(
+                target.clone(),
+                1,
+                RData::AAAA(AAAA(std::net::Ipv6Addr::LOCALHOST)),
+            ),
+            addr(&target, 4),
+            alias(&mid, &target),
+            alias(&name, &mid),
+        ];
+        let addresses = |records: &[Record]| {
+            matching_addresses(&name, RecordType::A, records).collect::<Vec<_>>()
+        };
+        assert_eq!(addresses(&records), vec![IpAddr::from([192, 0, 2, 4])]);
+        records.push(alias(&name, &target));
+        assert!(addresses(&records).is_empty());
+        records.pop();
+        records.push(alias(&target, &name));
+        assert!(addresses(&records).is_empty());
+    }
 
     #[tokio::test]
     async fn upstream_initialization_lock_consumes_the_same_lookup_budget() {
@@ -851,6 +945,7 @@ mod tests {
             .with_no_client_auth();
         for (scheme, bind, wrong_question) in [
             ("tcp-tls", "127.0.0.1:0", false),
+            ("tcp-tls", "127.0.0.1:0", true),
             ("https", "127.0.0.1:0", false),
             ("https", "[::1]:0", false),
             ("https", "127.0.0.1:0", true),
@@ -938,10 +1033,12 @@ mod tests {
                     .first_answer()
                     .await;
                 if wrong_question {
-                    assert!(matches!(
-                        result,
-                        Err(NetError::Message("dns_doh_invalid_response"))
-                    ));
+                    let expected = if https {
+                        "dns_doh_invalid_response"
+                    } else {
+                        "dns_response_mismatch"
+                    };
+                    assert!(matches!(result, Err(NetError::Message(reason)) if reason == expected));
                 } else {
                     assert_eq!(
                         result.unwrap().answers[0].data.ip_addr(),
