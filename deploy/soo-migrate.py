@@ -1410,18 +1410,25 @@ def stopped(unit, original_process, expected_listeners):
     require(not any(s in current for s in expected_listeners), 'listener_release_unconfirmed')
 
 
-def stop_service(tx, unit, instance, listeners, original=None, allow_failed_start=False):
-    before = systemd(unit)
+def stop_service(tx, unit, instance, listeners, original=None, allow_failed_start=False,
+                 verify_before_stop=None):
+    before = systemd(unit) if verify_before_stop is None else verify_before_stop()
+    if before is None:
+        return False
     failed_start = (allow_failed_start and (before['ActiveState'] == 'failed' or
                     (before['ActiveState'] == 'activating' and before['SubState'] == 'auto-restart'))
                     and before['MainPID'] == '0' and before['Result'] == 'exit-code'
                     and not cgroup_pids(before['ControlGroup']))
     tx.intent('stop_service', instance)
+    if verify_before_stop is not None and verify_before_stop() is None:
+        return False
     command([SYSTEMCTL, 'stop', unit], timeout=STOP_SECONDS)
     stopped(unit, original, listeners)
     after = systemd(unit)
     require(after['Result'] == 'success' or (failed_start and after['Result'] == 'exit-code'),
             'service_stop_result_not_clean')
+    if verify_before_stop is not None:
+        return True
 
 
 def enable_state(tx, unit, enabled, instance):
@@ -1444,6 +1451,91 @@ def target_process(item, plan, props):
     require(uid == [[str(plan['account']['uid'])] * 4], 'target_process_user_changed')
     require(cgroup_pids(props['ControlGroup']) == [current['pid']], 'target_process_tree_unexpected')
     return current
+
+
+def stop_unready_target(tx, item, plan, previous_group):
+    # Only identity observation is retried. systemctl retains its own timeout;
+    # a mismatch never authorizes stopping an unverified process.
+    deadline = time.monotonic() + 15
+    groups = {previous_group} if previous_group else set()
+    state_fields = ('ActiveState', 'SubState', 'MainPID', 'InvocationID',
+                    'NRestarts', 'ControlGroup', 'Result')
+
+    def same_state(before, after):
+        return all(before[key] == after[key] for key in state_fields)
+
+    def snapshot():
+        target_files_unchanged(item, plan)
+        props = target_unit_unchanged(item)
+        if props['ControlGroup']:
+            groups.add(props['ControlGroup'])
+        return props
+
+    def observe():
+        before = snapshot()
+        pid = int(before['MainPID'])
+        identity = None
+        if pid:
+            proc_files = {str(PROC / str(pid) / name)
+                          for name in ('stat', 'exe', 'ns/net', 'cmdline', 'status')}
+            try:
+                identity = target_process(item, plan, before)
+            except FileNotFoundError as error:
+                # A missing installed binary is never a process-exit retry.
+                target_files_unchanged(item, plan)
+                if error.filename not in proc_files:
+                    raise
+                after = snapshot()
+                if same_state(before, after):
+                    try:
+                        proc_identity(pid)
+                    except FileNotFoundError as missing:
+                        if missing.filename not in proc_files:
+                            raise
+                    else:
+                        raise error
+                return None
+            except MigrationError as error:
+                if error.args != ('target_executable_mismatch',):
+                    raise
+                target_files_unchanged(item, plan)
+                return None
+        else:
+            settled = ((before['ActiveState'] == 'inactive' and before['Result'] == 'success')
+                       or (before['Result'] == 'exit-code'
+                           and (before['ActiveState'] == 'failed'
+                                or (before['ActiveState'] == 'activating'
+                                    and before['SubState'] == 'auto-restart'))))
+            if not settled:
+                return None
+        after = snapshot()
+        if not same_state(before, after):
+            return None
+        for group in groups:
+            expected = [pid] if pid and group == before['ControlGroup'] else []
+            require(cgroup_pids(group) == expected,
+                    'target_process_tree_unexpected' if pid else 'service_stop_unconfirmed')
+        return before, identity
+
+    while time.monotonic() < deadline:
+        checkpoint()
+        verified = observe()
+        if verified is not None:
+            def verify_before_stop():
+                if time.monotonic() >= deadline:
+                    return None
+                current = observe()
+                if (current is None or not same_state(verified[0], current[0])
+                        or verified[1] != current[1] or time.monotonic() >= deadline):
+                    return None
+                return current[0]
+
+            if stop_service(tx, item['target_unit'], item['instance'], item['source']['listeners'],
+                            verified[1], allow_failed_start=True, verify_before_stop=verify_before_stop):
+                require(all(not cgroup_pids(group) for group in groups), 'service_stop_unconfirmed')
+                return groups
+        time.sleep(0.25)
+    raise MigrationError('target_stop_identity_deadline')
 
 
 def readiness(item, plan):
@@ -1543,6 +1635,7 @@ def rollback_transaction(tx, plan):
         if not progress['source_touched']:
             continue
         try:
+            stopped_target_groups = None
             target_files_unchanged(item, plan)
             source_unit_unchanged(item['source'])
             new = target_unit_unchanged(item)
@@ -1556,10 +1649,12 @@ def rollback_transaction(tx, plan):
                         and not cgroup_pids(new['ControlGroup']), 'old_and_target_overlap')
                 restored_source(item, proc_identity(int(old['MainPID'])))
             else:
-                new_identity = target_process(item, plan, new) if int(new['MainPID']) else None
                 # Never start old while a new process, cgroup or listener is uncertain.
-                stop_service(tx, item['target_unit'], name, item['source']['listeners'], new_identity,
-                             allow_failed_start=not progress['ready'])
+                if progress['ready']:
+                    new_identity = target_process(item, plan, new) if int(new['MainPID']) else None
+                    stop_service(tx, item['target_unit'], name, item['source']['listeners'], new_identity)
+                else:
+                    stopped_target_groups = stop_unready_target(tx, item, plan, new['ControlGroup'])
             enable_state(tx, item['target_unit'], False, name)
             enable_state(tx, item['source']['unit'], item['source']['properties']['UnitFileState'] == 'enabled', name)
             source_unit_unchanged(item['source'])
@@ -1568,6 +1663,12 @@ def rollback_transaction(tx, plan):
                 # live competing soo identities/ledger ownership are checked.
                 reject_duplicate_nodes([item])
                 tx.intent('restart_original_service', name)
+                if stopped_target_groups is not None:
+                    target_files_unchanged(item, plan)
+                    target_unit_unchanged(item)
+                    stopped(item['target_unit'], None, item['source']['listeners'])
+                    require(all(not cgroup_pids(group) for group in stopped_target_groups),
+                            'service_stop_unconfirmed')
                 command([SYSTEMCTL, 'start', item['source']['unit']], timeout=STOP_SECONDS)
             deadline = time.monotonic() + 30
             while True:
