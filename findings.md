@@ -179,3 +179,10 @@
 
 - 保存的配置文档给出redis_tcp_limit_enable/addr/password/db/tls，user_tcp_limit统计用户入站TCP连接。DNS字段为default_dns、dns_cache_time（分钟）、dns_strategy、dns_config_url（每分钟更新）；路由远程字段routes_url（每分钟更新）。高级DNS规则格式尚需读取原文。
 - 当前soo仅支持同Redis协调器的IP/速度及总连接/关联限额；TCP独立开关拒绝。routing模块为src/routing.rs，现有默认解析使用tokio lookup_host。现有路由文件与DNS辅助迁移拒绝非空内容。
+
+## TCP、路由与DNS兼容：本轮结论
+
+- 起始缺口已实现：TCP独立共享协调器及本机降级；Geo/node路由、DNS四种上游、完整网络策略更新；迁移保留参数并冻结本地资源。准确字段与范围见docs/NETWORK_CONFIG.md。
+- 加密DNS唯一测试失败来自测试自身provider提前释放，正式Resolver持有provider。测试修正后五分支在Linux通过，正式release SHA前后相同；不把该失败误记为生产TLS问题。
+- 最终分批327项用例取得通过证据，另有Linux迁移helper及两组真实systemd验收。327不代表所有忽略测试已执行，迁移回显也不代表最终账户扣费或性能达标。原始失败、版本和证据摘要在docs/NETWORK_ACCEPTANCE.md列明。
+- 兼容不等于完整soga替代：混跑不共享TCP配额键，Redis故障期间只保证本机上限，路由仅direct/redirect；主动健康检查、代理出口及出站PROXY未实现。DNS组内顺序与固定soga构建观察到的并发不同，系统解析不包含任意NSS模块。
