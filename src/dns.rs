@@ -1238,6 +1238,10 @@ mod tests {
             let https = scheme == "https";
             let listener = TcpListener::bind(bind).await.unwrap();
             let addr = listener.local_addr().unwrap();
+            let case = format!(
+                "{scheme} ipv6={} wrong_question={wrong_question}",
+                addr.is_ipv6()
+            );
             let authority = if addr.is_ipv6() {
                 addr.to_string()
             } else {
@@ -1248,12 +1252,16 @@ mod tests {
             let upstream = Upstream::parse(&uri).unwrap();
             let serve = async {
                 let (stream, _) = listener.accept().await.unwrap();
-                let mut stream = acceptor.accept(stream).await.unwrap();
+                let mut stream = acceptor
+                    .accept(stream)
+                    .await
+                    .unwrap_or_else(|e| panic!("{case} TLS accept: {:?}", e.kind()));
                 // DNS hosts send SNI. A literal IP uses its certificate IP SAN
                 // without sending an invalid bracketed host or port as SNI.
                 assert_eq!(
                     stream.get_ref().1.server_name(),
-                    addr.is_ipv4().then_some(HOST)
+                    addr.is_ipv4().then_some(HOST),
+                    "{case} SNI"
                 );
                 let size = if https {
                     let mut headers = Vec::new();
@@ -1277,6 +1285,8 @@ mod tests {
                 let mut body = vec![0; usize::from(size)];
                 stream.read_exact(&mut body).await.unwrap();
                 let request = Message::from_vec(&body).unwrap();
+                assert_eq!(request.queries.len(), 1, "{case} question count");
+                assert_eq!(request.queries[0].query_type(), RecordType::A, "{case}");
                 let mut reply = Message::response(request.metadata.id, request.metadata.op_code);
                 let owner = request.queries[0].name().clone();
                 reply.add_query(if wrong_question {
@@ -1304,11 +1314,14 @@ mod tests {
                 stream.flush().await.unwrap();
             };
             let query = async {
-                let connection = DnsProvider::default()
+                // As in the resolver pool, retain the provider for the full
+                // exchange. Dropping its last handle aborts the DoT I/O task.
+                let provider = DnsProvider::default();
+                let connection = provider
                     .new_connection(addr.ip(), &upstream.connections[0], &cx)
-                    .unwrap()
+                    .unwrap_or_else(|e| panic!("{case} setup: {}", e.as_metrics_label()))
                     .await
-                    .unwrap();
+                    .unwrap_or_else(|e| panic!("{case} connect: {}", e.as_metrics_label()));
                 let query = Query::query(
                     Name::from_ascii("host.example.test.").unwrap(),
                     RecordType::A,
@@ -1323,17 +1336,28 @@ mod tests {
                     } else {
                         "dns_response_mismatch"
                     };
-                    assert!(matches!(result, Err(NetError::Message(reason)) if reason == expected));
+                    let Err(error) = result else {
+                        panic!("{case} mismatched DNS question accepted");
+                    };
+                    assert!(
+                        matches!(error, NetError::Message(reason) if reason == expected),
+                        "{case} expected {expected}, got {}",
+                        error.as_metrics_label()
+                    );
                 } else {
+                    let answer =
+                        result.unwrap_or_else(|e| panic!("{case} reply: {}", e.as_metrics_label()));
+                    assert_eq!(answer.answers.len(), 1, "{case} answer count");
                     assert_eq!(
-                        result.unwrap().answers[0].data.ip_addr(),
-                        Some(IpAddr::from([192, 0, 2, 53]))
+                        answer.answers[0].data.ip_addr(),
+                        Some(IpAddr::from([192, 0, 2, 53])),
+                        "{case}"
                     );
                 }
             };
             timeout(QUERY_TIMEOUT, async { tokio::join!(serve, query) })
                 .await
-                .unwrap();
+                .unwrap_or_else(|_| panic!("{case} exchange timed out"));
         }
     }
 }
