@@ -35,7 +35,7 @@ sudo python3 deploy/soo-migrate.py rollback --transaction /var/lib/soo-migrate/T
 
 映射必须完整覆盖本次发现的所有运行中 soga。`inspect` 同时扫描 systemd running services 和 `/proc/*/exe`，basename 必须精确为 `soga`。任何未归属支持的 systemd 服务的 soga 都会阻塞。源配置须显式通过 `-c` 指定。未知参数、子进程、自定义环境文件、`PassEnvironment/UnsetEnvironment`、drop-in、复杂启动钩子、别名和非 enabled/disabled 状态均明确拒绝。源服务支持直接 ExecStart 和 `%i/%n`，不解释 shell。
 
-`-b/-w/-r/-d` 分别支持单个显式绝对路径，显式文件必须存在。省略时按下表记录默认路径和存在状态。现存文件必须通过与源配置相同的文件信任检查，且内容仅限 UTF-8 空文件、空白行或以 `#` 开头的注释行。允许 LF、CRLF 及行首空格或制表符，拒绝有效规则、控制字符（制表符除外）、Unicode 分行符和无效编码。
+`-b/-w/-r/-d` 分别支持单个显式绝对路径，显式文件必须存在。省略时按下表记录默认路径和存在状态。现存文件必须通过与源配置相同的文件信任检查。`-b/-w` 内容仍仅限 UTF-8 空文件、空白行或以 `#` 开头的注释行；允许 LF、CRLF 及行首空格或制表符，拒绝有效规则、控制字符（制表符除外）、Unicode 分行符和无效编码。非空 `-r/-d` 分别保留为 `soo_routes/soo_dns_rules`，目标缺少字段时自动加入；若目标已指向不同文件，以 `source_target_auxiliary_conflict` 拒绝。纯空白或注释文件不转为显式规则路径。其余内容须复制后通过完整产品检查，不能因文件存在就视为兼容。
 
 | 参数 | 默认路径 |
 | --- | --- |
@@ -52,11 +52,17 @@ sudo python3 deploy/soo-migrate.py rollback --transaction /var/lib/soo-migrate/T
 
 `check_source_defaults` 阶段结束时，先停止临时服务、清除失败状态并验证 `inactive/dead`、`MainPID=0` 及空 `ControlGroup`。只删除已确认的副本、私有输出文件和已知空挂载目录。停止未确认时报告 `sandbox_stop_unconfirmed` 并保留现场，发现意外路径或链接时报告 `sandbox_cleanup_unsafe`。探测失败时不能进入 apply。
 
-源进程环境不使用机器变量名白名单。`effective_source_config(config_data, environment)` 将文件与实际 `/proc/<pid>/environ` 合成有效配置，识别范围是原文件的精确键、已核配置文档的 152 个明确接口名、21 个具体 DNS 接口名以及 `vless/vless_flow/tunnel_enable/tunnel_proxy_protocol`。不推断大小写、前缀、`DNS_xxx` 占位或带 `~` 的弃用标记。环境存在即覆盖，空值也不回退。已实测 soga 两协议的 `node_id/webapi_key` 覆盖、缺失文件值、空值及 `webapi_key` 首尾空白行为。其他字段的识别用于防止功能被遗漏，不表示每项迁移语义已通过运行验收。未知环境项不解码其值、不复制给 soo，无法保证未知运行库开关或外部代理策略等价。精确列举的 17 个 soo 目标扩展环境项也不覆盖文件、不激活目标行为，原文件明确提供的迁移设置保留。
+源进程环境不使用机器变量名白名单。`effective_source_config(config_data, environment)` 将文件与实际 `/proc/<pid>/environ` 合成有效配置，识别范围是原文件的精确键、已核配置文档的 152 个明确接口名、21 个具体 DNS 接口名以及 `vless/vless_flow/tunnel_enable/tunnel_proxy_protocol`。不推断大小写、前缀、`DNS_xxx` 占位或带 `~` 的弃用标记。环境存在即覆盖，空值也不回退。已实测 soga 两协议的 `node_id/webapi_key` 覆盖、缺失文件值、空值及 `webapi_key` 首尾空白行为。其他字段的识别用于防止功能被遗漏，不表示每项迁移语义已通过运行验收。未知环境项不解码其值、不复制给 soo，无法保证未知运行库开关或外部代理策略等价。精确列举的 soo 目标扩展环境项（含新增网络资源路径和路由兼容开关）也不覆盖文件、不激活目标行为，原文件明确提供的迁移设置保留。
 
 已识别业务环境值必须是 UTF-8，且可原样序列化为单行 flat 配置；拒绝控制字符、Unicode 分行和首尾空白，保留内部 `=`，绝不 trim 凭据。解析固定错误为 `source_environment_format_unsupported/source_environment_duplicate_key/source_environment_encoding_invalid/source_environment_value_unrepresentable`。源 unit 支持多次 `Environment=` 声明和空重置，实际取值由 systemd 完成；脚本不解析声明的引号、转义或执行其中内容。要求 `NeedDaemonReload=no`；非空声明时，使用 `busctl --json=short` 的 Manager `GetUnit` 返回对象路径，再读取 Service `Environment` 的强类型字符串数组。已识别业务项必须与实际进程双向一致，删除或修改声明但未重启也会在停旧前以 `source_environment_declaration_mismatch` 拒绝。无业务声明却存在业务环境也拒绝；manager 全局业务环境来源尚未适配。未知机器元数据不参与该一致性比较；无显式 Environment 时不要求 busctl。
 
-源有效配置、目标必须显式 `type=sspanel-uim`、`api=webapi`、`server_type` 和 `node_id`。支持的协议字段为 `v2ray`、`ssr`、`trojan`；`server_type=v2ray`出现 `vless` 时只能为 `false`。配置必须通过真实 `soo check --config`，不以 Python 解析代替产品校验；check 以专用 soo 用户执行，不访问面板。目标配置原始字节保持不变，`cert_file`、`key_file`、`soo_routes` 必须为可信绝对路径，外部文件冻结摘要。源/目标 Config::scope、协议、node_id 必须相同。
+源有效配置、目标必须显式 `type=sspanel-uim`、`api=webapi`、`server_type` 和 `node_id`。支持的协议字段为 `v2ray`、`ssr`、`trojan`；`server_type=v2ray`出现 `vless` 时只能为 `false`。配置必须通过真实 `soo check --migration-compat --config`，不以 Python 解析代替产品校验；check 以专用 soo 用户执行，不访问面板，但配置有远程规则或 Geo 更新时会请求这些资源。源/目标 Config::scope、协议、node_id 必须相同。
+
+输入配置保留原文件摘要；冻结目标按已解析 key=value 序列化，固定写入 `soo_soga_route_compatibility=true`。启用路由要求各 route 显式 `health_check=false`，缺省或 true 均拒绝；禁用空表可迁移，其他内容仍须完整有效。该要求继续约束运行时远程重载。迁移未增加代理出口支持，只有已实现的 direct/redirect 可用。
+
+`cert_file/key_file` 与 `soo_routes/soo_dns_rules/soo_geosite/soo_geoip` 输入必须为可信绝对路径。证书仍仅冻结外部身份；四种网络资源分别复制为目标目录内 `routes.toml/dns.yml/geosite.dat/geoip.dat`，重写为相对文件名，原始资源同时保持摘要及身份核验。规则文件上限 256KiB，Geo 文件各 32MiB。预检以 root:soo 0640 临时副本读取，正式目录 root:soo 0750，资源 root:soo 0640；停止、回滚目标身份核验也覆盖已安装资源。没有已核实的源 Geo 隐式默认路径，不推测或自动导入。
+
+远程 URL 保留，正文不冻结。产品检查要求当次请求 HTTP 200、限制重定向、不发送 Referer、不允许 HTTPS 降级；之后远程内容仍能更新网络策略，只有完整有效的新版本才生效，节点身份和本地冻结配置不随远程内容改变。自动入口另以原文件网络选项构造私有 `source-network.conf` 并完整检查，防止有效环境覆盖掩盖原值错误；其内容只用于验证，不安装为目标配置。
 
 保持产品 scope 原算法：`SHA256(webapi_url.rstrip('/') + '\n' + 十进制 node_id)`。另按 URL scheme、规范 IP 或小写 DNS 主机、有效端口和 node_id 生成 endpoint 身份，检测主机大小写或默认端口不同写法造成的重复。只支持 ASCII HTTP/HTTPS 根路径，无用户信息、查询、片段、尾点 DNS、非规范 IPv4 或歧义编码。**不同域名指向同一面板无法靠该规则识别，须人工确认别名没有重复节点。** 不修改配置 URL 或账本 scope。
 
@@ -77,9 +83,9 @@ sudo python3 deploy/soo-migrate.py rollback --transaction /var/lib/soo-migrate/T
 | apply | applied | `transaction`, `plan_sha256`, `retained_resources`, `acceptance:"listener_and_panel_sync_only"` |
 | rollback | rolled_back | 同 apply；acceptance 不是客户端/Redis 验收声明 |
 
-事务为 `/var/lib/soo-migrate/<32位小写hex>/`、root `0700`。含 `inputs/soo`、`inputs/<instance>/{soo.conf,soo.service,可选soo.env}`，`backups/<instance>/{unit,soga,soga.conf,现存附加文件的aux-b/aux-w/aux-r/aux-d}`，以及 `plan.json`、`state.json`。备份和输入为 root 私有文件，含原配置秘密，**不得公开分发事务目录**。
+事务为 `/var/lib/soo-migrate/<32位小写hex>/`、root `0700`。含 `inputs/soo`、`inputs/<instance>/{soo.conf,soo.service,可选soo.env/source-network.conf/routes.toml/dns.yml/geosite.dat/geoip.dat}`，`backups/<instance>/{unit,soga,soga.conf,现存附加文件的aux-b/aux-w/aux-r/aux-d}`，以及 `plan.json`、`state.json`。备份和输入为 root 私有文件，含原配置秘密，**不得公开分发事务目录**。
 
-`plan.json` 固定字段：`schema_version, transaction_id, prepared_unix, account, binary, mapping, existing_release, release_directory, target_binary, instances`。`account={uid,gid}`；文件指纹为 `path,sha256,bytes,mode,uid,gid,device,inode`，mode 是整数。`existing_release` 为 null 或 `{directory_device,directory_inode,binary}`。各实例含 `instance,source,node,input_config,input_environment,external_files,ledger,ledger_guards,target_directory,target_config,target_environment,target_unit,target_unit_path,readiness_seconds,unit_sha256`。
+`plan.json` 固定字段：`schema_version, transaction_id, prepared_unix, account, binary, mapping, existing_release, release_directory, target_binary, instances`。`account={uid,gid}`；文件指纹为 `path,sha256,bytes,mode,uid,gid,device,inode`，mode 是整数。`existing_release` 为 null 或 `{directory_device,directory_inode,binary}`。各实例含 `instance,source,node,input_config,input_environment,external_files,copied_files,target_config_sha256,ledger,ledger_guards,target_directory,target_config,target_environment,target_unit,target_unit_path,readiness_seconds,unit_sha256`。`copied_files` 每项为 `{field,filename,file}`，file 是原资源指纹；filename 只能为字段对应的固定目标文件名。自动入口另有 `source_network_sha256`，对应只验证不安装的原层网络配置。
 
 `source` 含 `unit,process,properties,binary,config,unit_file,auxiliary_files,arguments_sha256,environment_sha256,effective_config_sha256,node,listeners,after_nss_lookup`。`process={pid,start_ticks,exe}`；`node={scope,protocol,node_id,endpoint_node}`；`listeners` 项为 `transport,family,address_hex,port`，地址是 `/proc/net` 的实际格式。`auxiliary_files` 项为 `{flag,file}`。`properties` 为脚本 `PROPERTIES` 的 systemd show 值，但源 `Environment` 单项只保存其原字符串 UTF-8 字节的 SHA-256，避免声明中的秘密进入 plan；目标校验仍使用原始属性。`NeedDaemonReload` 必须为 `no`。调用方不得自行构造这些字段。
 
@@ -93,7 +99,7 @@ sudo python3 deploy/soo-migrate.py rollback --transaction /var/lib/soo-migrate/T
 
 ## 切换、就绪、回滚边界
 
-全机锁为 `/run/soo-migrate.lock`。prepare 缺少专用用户和同名组时创建 `soo` 系统用户/组以及 `/var/lib/soo 0700`；已有账号/目录只验证，不改 UID/GID/权限。两者不完整或非专用账号直接拒绝。prepare 不安装新实例，不停旧服务。临时 check 目录为 `/opt/soo/checks/<事务ID>`、root:soo `0750`，只清理自己创建的两个文件和该 UUID 目录。共享 `/opt/soo/checks` 在 durable intent 后按需创建并保留；它及 `/opt`、`/opt/soo` 须为可信 root:root `0755`，已有目录不改权限。若所在挂载为 `noexec`，明确返回 `check_directory_noexec`，不修改系统挂载或自动换路径。此位置避免依赖 `/run` 可执行。
+全机锁为 `/run/soo-migrate.lock`。prepare 缺少专用用户和同名组时创建 `soo` 系统用户/组以及 `/var/lib/soo 0700`；已有账号/目录只验证，不改 UID/GID/权限。两者不完整或非专用账号直接拒绝。prepare 不安装新实例，不停旧服务。临时 check 目录为 `/opt/soo/checks/<事务ID>`、root:soo `0750`，只清理自己创建的程序、配置、网络资源副本及该 UUID 目录。共享 `/opt/soo/checks` 在 durable intent 后按需创建并保留；它及 `/opt`、`/opt/soo` 须为可信 root:root `0755`，已有目录不改权限。若所在挂载为 `noexec`，明确返回 `check_directory_noexec`，不修改系统挂载或自动换路径。此位置避免依赖 `/run` 可执行。
 
 该锁只约束本脚本的其他进程，不能原子阻止管理员或其他工具修改服务。每项停旧前、启新前重新检查现有 soo 的节点/账本身份，启新前再检查账本不存在；回滚启旧前检查活动 soo 冲突，但保留并允许已经生成的账本。最终检查与 systemd 操作之间仍有极短外部并发窗口，迁移期间应暂停其他部署控制器。
 

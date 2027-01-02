@@ -37,17 +37,20 @@ sudo python3 -I -B /ABS/PACKAGE/soo-migrate-auto.py --status /var/lib/soo-migrat
 ## 自动转换边界
 
 - 复用核心发现所有 running systemd soga，并用 `/proc` 互核；支持核心已核验的直接启动 unit、可信 `.conf`、单节点及 `Environment=` 生效业务覆盖。机器环境不按固定名称白名单拒绝；业务来源、无损表示及停旧前核验见 [核心契约](soo-migrate.schema.md)。`EnvironmentFiles/PassEnvironment/UnsetEnvironment/drop-in` 仍未适配，manager 全局业务覆盖不混作机器元数据。
-- 源 argv 必须显式提供 `-c`。核心按[默认路径表](soo-migrate.schema.md)核对 `-b/-w/-r/-d` 省略项，仍逐项冻结四个文件的路径和存在状态。只允许空白、纯 `#` 注释或缺失的默认文件，有效规则须先人工处理。存在省略项时，prepare 必须通过冻结源程序的隔离 `-h` 探测，无法确认默认路径就不切换。
+- 源 argv 必须显式提供 `-c`。核心按[默认路径表](soo-migrate.schema.md)核对 `-b/-w/-r/-d` 省略项，逐项冻结四个文件的路径和存在状态。`-b/-w` 仍只允许空白、纯 `#` 注释或缺失的默认文件。非空 `-r/-d` 分别映射为 `soo_routes/soo_dns_rules`，复制冻结后交完整产品检查；目标已有不同文件路径时以 `source_target_auxiliary_conflict` 拒绝。存在省略项时，prepare 必须通过冻结源程序的隔离 `-h` 探测，无法确认默认路径就不切换。
 - 实例名固定 `node-<十进制node_id>-<原scope前16位hex>`。源/目标面板、节点、scope、协议保持一致；`listen` 从实际 TCP 监听精确恢复，已写的非空 listen 先与实际核对。只支持一个监听地址，不将特定地址扩大成通配地址。端口仍按核心的原监听及就绪验证，不任意改节点或端口。
 - `ban_private_ip` 缺失时补 `false`，保留已核 soga 缺省值；显式值保留。不会自动打开 `soo_allow_http_loopback`。隔离 HTTP 测试配置须原先显式指定 `soo_allow_http_loopback=true`。
 - SSR 必须显式 `ssr_cid_limit=false`。缺失代表原缺省设备限制开启，不转成按 IP 限制。
 - VMess 的 `vmess_auth_mode` 接受缺省、`auto` 或 `aead`。`md5` 和其他值拒绝。迁移后**仅支持 AEAD 客户端、alterId=0、裸 TCP**，记录 `require_aead_clients`。原有 MD5 客户端无法继续使用，面板与监听就绪不能证明所有客户端兼容。
 - `random_interval_range` 可缺省或为 `0/10`。记录 `use_fixed_intervals`，保留显式 `check_interval/submit_interval`，不继续添加随机抖动。`log_file_dir` 可缺省、为空、`false` 或 `/etc/soga/`，记录 `use_systemd_journal`。日志位置和保留策略改由 systemd journal 管理，自定义日志目录拒绝。
-- `default_dns` 只允许空值或缺省，`dns_strategy` 只允许 `ipv4_first` 或缺省，`dns_cache_time` 只允许 `10` 或缺省。记录 `use_system_resolver_cache`，查询使用系统解析器，不保证原进程十分钟缓存。缓存刷新时点与 DNS 请求量会受系统配置影响。
-- `domain_sniff` 可缺省、为空或为 `tls,http,quic`，记录 `omit_inactive_sniffing`。这要求 `sniff_redirect/detect_packet/access_log_enable` 均为 `false` 或缺省，四项附加文件没有生效规则。未迁移域名嗅探能力。面板下发策略仍须通过 soo 检查，切换期间未能就绪将按核心流程回滚。
+- 保留 `default_dns/dns_strategy/dns_cache_time`。策略精确接受 `ipv4_first/ipv6_first/ipv4_only/ipv6_only`，缓存分钟值接受 `0..525600`，不再将 `10` 移除或记录系统缓存替代。`0` 原样保留，其运行语义由对应产品版本定义，不声明为关闭缓存。上游格式及规则通过产品检查。
+- 保留 `routes_url/dns_config_url/geo_update_enable/geo_update_interval/geo_site_url/geo_ip_url`，Geo 更新间隔接受 `1..8760` 小时。`soo_routes/soo_dns_rules/soo_geosite/soo_geoip` 的显式本地文件复制到事务及目标私有目录并冻结字节；不推测源 Geo 默认位置。
+- 目标固定写入 `soo_soga_route_compatibility=true`，记录 `require_explicit_route_health_off`。预检使用 `soo check --migration-compat`，启用路由的每个 route 必须显式 `health_check=false`；缺省或 true 都拒绝。`enable=false` 空表允许；代理出口仍仅支持已实现的 direct/redirect，其他出口不能静默忽略。该限制在后续远程重载时持续生效。
+- 非空 URL 记录 `retain_remote_url_response_not_frozen`，开启 Geo 更新记录 `retain_remote_geo_updates`，均只含字段名和动作。预检会访问实际远程资源，要求 HTTP 200、限制重定向、不发送 Referer、不允许 HTTPS 降级；检查的是当次响应，远程正文未冻结。后续响应仍可改变网络策略，不改变已冻结节点身份；新配置必须完整有效才替换当前策略。
+- `domain_sniff` 可缺省、为空或为 `tls,http,quic`，记录 `omit_inactive_sniffing`。这要求 `sniff_redirect/detect_packet/access_log_enable` 均为 `false` 或缺省，黑白名单没有生效规则。未迁移域名嗅探能力。面板下发策略仍须通过 soo 检查，切换期间未能就绪将按核心流程回滚。
 - **迁移后暂不提供 BT 过滤。** `forbidden_bit_torrent` 仅接受 `true/false`；原文件或有效配置任一处开启，就在该实例的 `changes` 和全批 `deferred_features` 中记录 `disable_bt_filter`。仅在两层都未开启时按 `remove_explicit_inactive_field` 移除显式禁用值。该字段不写入 soo 配置，回滚仍使用原 soga 配置。
 - `submit_alive_ip_min_traffic` 按原文件与有效配置两层独立校验，只接受非空 ASCII 十进制数字，范围为 `0..=18014398509481983`（`u64::MAX / 1024`），允许前导零。合法有效值原样写入 soo 配置；缺省为 `0`，`0` 关闭门槛，不列入 `deferred_features`。环境中的合法值不能隐藏原文件的非法值或超限值。单位为 KB，`1 KB = 1024` 字节；按当前上报窗口内用户的上传与下载之和判断，达到门槛才上报在线 IP，下一空窗口不沿用上个窗口流量。门槛不改变流量计费。
-- 可以剔除的明确禁用项：`submit_traffic_min_traffic=0`，`user_conn_limit/user_tcp_limit/user_speed_limit/node_speed_limit=0`，`sniff_redirect/detect_packet/auto_update/geo_update_enable/access_log_enable=false`，`log_level=info`。仅 VMess 可剔除 `vless=false`。任何其他值拒绝，逐字段记录操作，不输出值。
+- 可以剔除的明确禁用项：`submit_traffic_min_traffic=0`，`user_conn_limit/user_speed_limit/node_speed_limit=0`，`sniff_redirect/detect_packet/auto_update/access_log_enable=false`，`log_level=info`。仅 VMess 可剔除 `vless=false`。任何其他值拒绝，逐字段记录操作，不输出值。`user_tcp_limit` 与 `geo_update_enable` 保留。
 - `soga_key` 是原软件授权码，记录 `remove_source_license` 后移除，不传给 soo。面板密钥 `webapi_key` 保留。原配置及其备份仍按敏感文件保护。
 - 可剔除的已确认空模板项：`nodes/db_host/db_name/db_user/db_password/v2ray_fallback_addr/v2ray_fallback_port/trojan_remote_addr/trojan_remote_port/cert_domain/dns_provider`。仅空值可剔除。非 Trojan 的空 `cert_file/key_file` 可剔除，非空则拒绝，不能将原 TLS 配置静默忽略。Trojan 文件继续按核心验证。
 - `api=webapi` 时可移除空 `db_port`。仅 `server_type=v2ray` 且 `vless=false` 时可移除空 `vless_flow`。在此基础上，`cert_file/key_file/cert_domain/cert_mode` 全部显式为空时，可移除空 `cert_mode`、`cert_key_length=ec-256`、`force_close_ssl=false` 和 `v2ray_reduce_memory=false`。记录 `remove_explicit_inactive_field`。
@@ -55,11 +58,13 @@ sudo python3 -I -B /ABS/PACKAGE/soo-migrate-auto.py --status /var/lib/soo-migrat
 - 其余只接受 `src/config/flat.rs` 已支持的精确字段。产品 `check` 仍决定值、范围和组合有效性。未知字段即便为空也拒绝。
 - 此入口将源有效配置中的 `webapi_key` 写入私有转换文件，不复制整份原进程环境、不自动生成目标环境文件；原文件的 `soo_webapi_key_env/soo_redis_url_env` 仍拒绝。源环境中的精确 soo 扩展键被忽略，不能借此打开 `soo_allow_http_loopback`、更改 `soo_state_database/soo_routes` 或其他目标设置。转换文件和备份仅存本机 root 私有目录，正式安装的 `/etc/soo/<instance>/soo.conf` 沿用核心的 root:soo `0640`，stdout 不打印正文。
 
-两层执行同一组旧功能兼容检查。先检查原文件，再检查合成的有效配置。已实测的 `node_id/webapi_key` 可以由环境覆盖或补齐。SSR 缺失设备限制设置而环境写 false、VMess 明确指定 md5 而环境写 aead 仍拒绝。环境新增的非空 `default_dns` 或 `routes_url` 等已知但未支持的设置会进入兼容检查，不会被当作元数据丢掉。
+两层执行同一组兼容检查。先检查原文件，再检查合成的有效配置；网络选项还会用原层值覆盖到同一目标身份，单独执行完整产品检查并保存 `source-network.conf` 摘要。原层不合法的上游、URL、规则或启用参数不能被合法环境覆盖掩盖。该原层检查也可能请求远程资源。已实测的 `node_id/webapi_key` 可以由环境覆盖或补齐。SSR 缺失设备限制设置而环境写 false、VMess 明确指定 md5 而环境写 aead 仍拒绝。环境中的 DNS、路由和 TCP 字段保留并检查，不作元数据丢弃。
 
 转换输出按已解析 key=value 保存。源配置完全不改。原文件能力检查从受保护的读取取得指纹和同份字节，必须与发现快照相等；合成过程通过核心 `read_effective_source_config` 再核同一 PID、原环境摘要、文件记录和有效配置摘要。之后复查全部源快照；核心 prepare 后还将其 plan 中源快照与转换前快照逐项比较，禁止转换和 prepare 之间配置漂移造成错配。conversion 的新增动作 `read_effective_environment_value` 只记录字段名，不含原值或生效值。
 
 ## Redis
+
+`user_tcp_limit` 与 `redis_tcp_limit_enable/addr/password/db/tls` 六个字段保留。TCP 连接数为 `0..4294967295`，数据库为 `0..9223372036854775807`；数值要求非空 ASCII 十进制、允许前导零且不受 Python 超长整数转换限制。启用 TCP Redis 必须有非空地址，布尔值只接受 `true/false`。原文件与有效配置均检查。TCP 使用独立 Redis 地址和 DB 分组，不按面板生成 TCP namespace；仅启用 TCP 不触发下述 IP/速度/旧连接组的 namespace 派生或冲突检查。TCP 使用 soo 独立键格式，soga 与 soo 混跑不会共享 TCP 配额；任一旧组或 TCP 启用时，转换报告 `redis_isolated_from_soga=true`。
 
 新 IP 字段任一存在时优先新组，否则使用旧 `redis_enable`，与产品精确规则一致；速度和连接限额单独判断。启用 Redis 且缺少 namespace 时生成 `soo-` 加 `SHA256(webapi_url.rstrip('/'))` 的前 60 个十六进制字符，合计 64 字符；只按面板 URL，不按节点。显式 namespace 保留。本批同一规范面板只允许一个 namespace，同名 namespace 不允许对应不同面板。
 

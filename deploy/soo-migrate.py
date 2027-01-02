@@ -41,6 +41,10 @@ STOP_SECONDS = 180
 # Linux soga 2.14.0 -h. Do not infer these paths from -c or WorkingDirectory.
 DEFAULT_AUXILIARY = {'-b': '/etc/soga/blockList', '-w': '/etc/soga/whiteList',
                      '-r': '/etc/soga/routes.toml', '-d': '/etc/soga/dns.yml'}
+NETWORK_FILES = {'soo_routes': ('routes.toml', MAX_TEXT),
+                 'soo_dns_rules': ('dns.yml', MAX_TEXT),
+                 'soo_geosite': ('geosite.dat', 32 * 1024 * 1024),
+                 'soo_geoip': ('geoip.dat', 32 * 1024 * 1024)}
 SAFE_PATH = re.compile(r'/[A-Za-z0-9_./@:+-]+\Z')
 UNIT_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.@-]{0,180}\.service\Z')
 INSTANCE = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*\Z')
@@ -93,7 +97,8 @@ DNS_Tencent_SecretKey'''.split()) | frozenset(('vless', 'vless_flow', 'tunnel_en
 # These exact soo extensions are accepted only from the reviewed file. Source
 # environment must not activate target-only features or redirect target storage.
 SOO_TARGET_CONFIG_KEYS = frozenset('''soo_webapi_key_env soo_listen_port
-soo_state_database soo_routes soo_request_timeout_secs soo_stale_secs
+soo_state_database soo_routes soo_dns_rules soo_geosite soo_geoip soo_soga_route_compatibility
+soo_request_timeout_secs soo_stale_secs
 soo_proxy_trusted_cidrs soo_max_connections soo_handshake_timeout_secs
 soo_connect_timeout_secs soo_max_udp_targets soo_max_udp_sockets
 soo_allow_http_loopback soo_redis_url_env soo_redis_namespace soo_redis_timeout_secs
@@ -367,10 +372,27 @@ def source_auxiliary_files(flags):
                 entry['default_path'] = default
             if flag in flags or not auxiliary_missing(default):
                 record, data = file_record(flags.get(flag, default))
-                require(inactive_auxiliary(data), 'source_auxiliary_file_nonempty')
+                if flag in ('-b', '-w'):
+                    require(inactive_auxiliary(data), 'source_auxiliary_file_nonempty')
                 entry['file'] = record
             entries.append(entry)
     return entries
+
+
+def preserve_source_network_files(fields, source):
+    preserved = []
+    for entry in source['auxiliary_files']:
+        field = {'-r': 'soo_routes', '-d': 'soo_dns_rules'}.get(entry['flag'])
+        record = entry.get('file')
+        if field and record:
+            current, raw = file_record(record['path'])
+            require(current == record, 'source_auxiliary_changed_before_conversion')
+            if not inactive_auxiliary(raw):
+                require(not fields.get(field) or fields[field] == record['path'],
+                        'source_target_auxiliary_conflict', field=field)
+                fields[field] = record['path']
+                preserved.append(field)
+    return preserved
 
 
 def verify_source_auxiliary(entries):
@@ -985,7 +1007,7 @@ def unit_bytes(item, binary):
         after, 'Conflicts=' + item['source']['unit'],
         'Before=' + item['source']['unit'], '', '[Service]', 'Type=exec',
         'User=soo', 'Group=soo', 'WorkingDirectory=' + str(STATE_DIRECTORY),
-        'UMask=0077', 'ExecStartPre=' + binary + ' check --config ' + item['target_config'],
+        'UMask=0077', 'ExecStartPre=' + binary + ' check --migration-compat --config ' + item['target_config'],
         'ExecStart=' + binary + ' run --config ' + item['target_config'],
         *(['EnvironmentFile=' + item['target_environment']] if item['target_environment'] else []),
         'Restart=on-failure', 'RestartSec=5s', 'KillSignal=SIGTERM', 'KillMode=control-group',
@@ -1084,7 +1106,7 @@ def sandbox_source_help(backup, expected_sha):
             remove_help_root(directory)
 
 
-def local_check(tx, binary_data, config_data, account):
+def local_check(tx, binary_data, config_data, account, resources=()):
     tx.intent('ensure_check_root')
     root_directory(CHECK_ROOT)
     for ancestor in (Path('/opt'), Path('/opt/soo'), CHECK_ROOT):
@@ -1099,17 +1121,23 @@ def local_check(tx, binary_data, config_data, account):
     require(not directory.exists(), 'check_directory_exists')
     tx.intent('create_check_directory')
     create_directory(directory, 0o750, gid=account['gid'])
+    created = []
     try:
         create_file(directory / 'soo', binary_data, 0o750, account['gid'])
+        created.append('soo')
         create_file(directory / 'soo.conf', config_data, 0o640, account['gid'])
-        r = command([str(directory / 'soo'), 'check', '--config', str(directory / 'soo.conf')],
+        created.append('soo.conf')
+        for filename, data in resources:
+            create_file(directory / filename, data, 0o640, account['gid'])
+            created.append(filename)
+        r = command([str(directory / 'soo'), 'check', '--migration-compat', '--config', str(directory / 'soo.conf')],
                     timeout=30, allow_failure=True, user=account['uid'], group=account['gid'],
                     extra_groups=[], cwd=str(STATE_DIRECTORY))
         require(r.returncode == 0 and b'configuration_valid\n' in r.stdout.splitlines(keepends=True),
                 'soo_check_failed')
     finally:
-        # Only these two exclusively created files; no recursive deletion.
-        for name in ('soo', 'soo.conf'):
+        # Only exclusively created files; no recursive deletion.
+        for name in reversed(created):
             p = directory / name
             if p.exists():
                 p.unlink()
@@ -1171,7 +1199,7 @@ def validate_listen(fields, source):
                 'configured_listen_port_mismatch')
 
 
-def prepare(binary, binary_sha, mapping_path):
+def prepare(binary, binary_sha, mapping_path, validation_configs=None):
     require(bool(HEX.fullmatch(binary_sha)), 'sha256_invalid')
     binary_record, binary_data = file_record(absolute(binary), MAX_BINARY)
     require(binary_record['sha256'] == binary_sha, 'binary_sha256_mismatch')
@@ -1201,6 +1229,7 @@ def prepare(binary, binary_sha, mapping_path):
         require(config_path.suffix == '.conf', 'target_flat_conf_required')
         config_record, data = file_record(config_path)
         fields = flat_config(data)
+        preserve_source_network_files(fields, by_unit[source_unit])
         identity = node_identity(fields)
         require(identity == by_unit[source_unit]['node'], 'source_target_identity_mismatch')
         validate_listen(fields, by_unit[source_unit])
@@ -1209,10 +1238,14 @@ def prepare(binary, binary_sha, mapping_path):
             environment_record, environment_data = file_record(absolute(row['environment_file']))
         target_environment(fields, environment_data)
         external = []
-        for field in ('cert_file', 'key_file', 'soo_routes'):
+        copied = []
+        for field in ('cert_file', 'key_file', *NETWORK_FILES):
             if fields.get(field):
-                record, _ = file_record(absolute(fields[field]))
+                limit = NETWORK_FILES[field][1] if field in NETWORK_FILES else MAX_TEXT
+                record, _ = file_record(absolute(fields[field]), limit)
                 external.append(record)
+                if field in NETWORK_FILES:
+                    copied.append({'field': field, 'filename': NETWORK_FILES[field][0], 'file': record})
         paths = ledger_paths(fields, identity)
         absent_ledgers(paths)
         check_interval = int(fields.get('check_interval', '60'))
@@ -1221,7 +1254,8 @@ def prepare(binary, binary_sha, mapping_path):
         directory = CONFIGS / name
         item = {'instance': name, 'source': by_unit[source_unit], 'node': identity,
                 'input_config': config_record, 'input_environment': environment_record,
-                'external_files': external, 'ledger': fields.get('soo_state_database', str(STATE_DIRECTORY / ('traffic-' + identity['scope'] + '.db'))),
+                'external_files': external, 'copied_files': copied,
+                'ledger': fields.get('soo_state_database', str(STATE_DIRECTORY / ('traffic-' + identity['scope'] + '.db'))),
                 'ledger_guards': paths, 'target_directory': str(directory),
                 'target_config': str(directory / 'soo.conf'),
                 'target_environment': str(directory / 'soo.env') if environment_record else None,
@@ -1272,6 +1306,17 @@ def prepare(binary, binary_sha, mapping_path):
                     item['source_help_sha256'] = sha(help_data)
             same_file(item['input_config'])
             config_data = Path(item['input_config']['path']).read_bytes()
+            fields = flat_config(config_data)
+            fields['soo_soga_route_compatibility'] = 'true'
+            resources = []
+            for copied in item['copied_files']:
+                record, raw = file_record(copied['file']['path'], NETWORK_FILES[copied['field']][1])
+                require(record == copied['file'], 'frozen_file_changed')
+                create_file(inputs / copied['filename'], raw)
+                resources.append((copied['filename'], raw))
+                fields[copied['field']] = copied['filename']
+            config_data = ('\n'.join(key + '=' + value for key, value in fields.items()) + '\n').encode()
+            item['target_config_sha256'] = sha(config_data)
             create_file(inputs / 'soo.conf', config_data)
             if item['input_environment']:
                 same_file(item['input_environment'])
@@ -1280,7 +1325,20 @@ def prepare(binary, binary_sha, mapping_path):
             tx.intent('check_configuration', name)
             with failure_context(stage='check_configuration', source_unit=source['unit'],
                                  file_role='target_config'):
-                local_check(tx, binary_data, config_data, account)
+                local_check(tx, binary_data, config_data, account, resources)
+            if validation_configs is not None and source['unit'] in validation_configs:
+                validation_fields = flat_config(validation_configs[source['unit']])
+                require(node_identity(validation_fields) == item['node'], 'validation_node_identity_changed')
+                validation_fields['soo_soga_route_compatibility'] = 'true'
+                for copied in item['copied_files']:
+                    validation_fields[copied['field']] = copied['filename']
+                validation_data = ('\n'.join(key + '=' + value for key, value in validation_fields.items()) + '\n').encode()
+                create_file(inputs / 'source-network.conf', validation_data)
+                item['source_network_sha256'] = sha(validation_data)
+                tx.intent('check_original_network_configuration', name)
+                with failure_context(stage='check_original_network_configuration', source_unit=source['unit'],
+                                     file_role='source_config'):
+                    local_check(tx, binary_data, validation_data, account, resources)
             tx.state['instances'][name] = {'source_touched': False, 'target_touched': False,
                                            'ready': False, 'restored': False}
         require(sources_equal(sources, discover_sources()), 'sources_changed_during_prepare')
@@ -1355,11 +1413,26 @@ def validate_frozen(tx, plan):
     require(sha(data) == plan['binary']['sha256'], 'frozen_binary_changed')
     for item in plan['instances']:
         p = tx.path / 'inputs' / item['instance']
-        for filename, digest in [('soo.conf', item['input_config']['sha256']),
+        for filename, digest in [('soo.conf', item.get('target_config_sha256', item['input_config']['sha256'])),
                                  ('soo.service', item['unit_sha256'])] + ([
                                  ('soo.env', item['input_environment']['sha256'])] if item['input_environment'] else []):
             _, raw = file_record(p / filename)
             require(sha(raw) == digest, 'frozen_input_changed')
+        if 'source_network_sha256' in item:
+            _, raw = file_record(p / 'source-network.conf')
+            require(sha(raw) == item['source_network_sha256'], 'frozen_input_changed')
+        fields = flat_config((p / 'soo.conf').read_bytes())
+        seen = set()
+        for copied in item.get('copied_files', []):
+            field = copied.get('field')
+            require(field in NETWORK_FILES and field not in seen
+                    and copied.get('filename') == NETWORK_FILES[field][0]
+                    and fields.get(field) == copied['filename']
+                    and copied.get('file') in item['external_files'], 'transaction_network_schema_unsupported')
+            seen.add(field)
+            record, _ = file_record(p / copied['filename'], NETWORK_FILES[field][1])
+            require(record['sha256'] == copied['file']['sha256']
+                    and record['bytes'] == copied['file']['bytes'], 'frozen_input_changed')
         require(sha(unit_bytes(item, plan['target_binary'])) == item['unit_sha256'],
                 'unit_template_changed')
         source = item['source']
@@ -1382,10 +1455,13 @@ def source_files_unchanged(source):
 
 def target_files_unchanged(item, plan, allow_missing=False):
     records = [(plan['target_binary'], plan['binary']['sha256'], 0o755, 0),
-               (item['target_config'], item['input_config']['sha256'], 0o640, plan['account']['gid']),
+               (item['target_config'], item.get('target_config_sha256', item['input_config']['sha256']), 0o640, plan['account']['gid']),
                (item['target_unit_path'], item['unit_sha256'], 0o644, 0)]
     if item['target_environment']:
         records.append((item['target_environment'], item['input_environment']['sha256'], 0o600, 0))
+    records.extend((str(Path(item['target_directory']) / copied['filename']),
+                    copied['file']['sha256'], 0o640, plan['account']['gid'])
+                   for copied in item.get('copied_files', []))
     for path, digest, mode, gid in records:
         if allow_missing and not Path(path).exists():
             no_symlinks(path, missing=True)
@@ -1609,6 +1685,9 @@ def install(tx, plan):
         tx.intent('install_instance_files', name)
         create_directory(Path(item['target_directory']), 0o750, gid=plan['account']['gid'])
         create_file(Path(item['target_config']), (inputs / 'soo.conf').read_bytes(), 0o640, plan['account']['gid'])
+        for copied in item.get('copied_files', []):
+            create_file(Path(item['target_directory']) / copied['filename'],
+                        (inputs / copied['filename']).read_bytes(), 0o640, plan['account']['gid'])
         if item['target_environment']:
             create_file(Path(item['target_environment']), (inputs / 'soo.env').read_bytes())
         create_file(Path(item['target_unit_path']), (inputs / 'soo.service').read_bytes(), 0o644)

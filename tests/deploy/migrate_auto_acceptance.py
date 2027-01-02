@@ -26,7 +26,7 @@ CASES = ("bad_package", "deferred_file_features", "incompatible_ssr", "cold_fail
          "environment_override", "environment_bt", *DECLARATION_CASES, *NORMAL_CASES)
 DEFERRED_ACTIONS = {"forbidden_bit_torrent": "disable_bt_filter"}
 RUNTIME_ACTIONS = {"random_interval_range": "use_fixed_intervals", "log_file_dir": "use_systemd_journal",
-                   "dns_cache_time": "use_system_resolver_cache", "vmess_auth_mode": "require_aead_clients",
+                   "vmess_auth_mode": "require_aead_clients",
                    "domain_sniff": "omit_inactive_sniffing"}
 
 
@@ -54,6 +54,8 @@ def normal_settings(old, expected):
                      redis_db="0", redis_password="", conn_limit_expiry="60")
     old.update(preserved)
     expected.update(preserved)
+    expected.update(default_dns="", dns_cache_time="10", dns_strategy="ipv4_first", user_tcp_limit="0",
+                    geo_update_enable="false", soo_soga_route_compatibility="true")
     old.update(forbidden_bit_torrent="true", log_file_dir="false",
                default_dns="", dns_cache_time="10", dns_strategy="ipv4_first", db_port="", db_host="",
                db_name="", db_user="", db_password="", cert_mode="", cert_file="", key_file="",
@@ -410,7 +412,8 @@ def transaction(h, case, result):
         generated = run / "configs" / (peer.name + ".conf")
         peer.config = tx / "inputs" / peer.name / "soo.conf"
         h.require(item["input_config"]["path"] == str(generated)
-                  and item["input_config"]["sha256"] == h.digest(generated) == h.digest(peer.config),
+                  and item["input_config"]["sha256"] == h.digest(generated)
+                  and item["target_config_sha256"] == h.digest(peer.config),
                   "generated_input_mismatch")
         check_license_absent(h, case, generated.read_bytes())
         # Check the generated values against the independent loopback fixture.

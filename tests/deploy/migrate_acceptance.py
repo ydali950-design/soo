@@ -172,7 +172,7 @@ def settings(base, protocol, panel):
                random_interval_range="0", auto_update="false", geo_update_enable="false",
                submit_alive_ip_min_traffic="0", submit_traffic_min_traffic="0", access_log_enable="false",
                log_file_dir="false", log_level="info")
-    return old, dict(common, soo_allow_http_loopback="true")
+    return old, dict(common, soo_allow_http_loopback="true", soo_soga_route_compatibility="true")
 
 
 def client_config(base, protocol, port, socks):

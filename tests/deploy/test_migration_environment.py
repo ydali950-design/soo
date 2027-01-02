@@ -37,7 +37,9 @@ def parsing(core):
     environment = combined + b"MEMORY_PRESSURE_WATCH=/dev/null\0MEMORY_PRESSURE_WRITE=token=\0"
     environment += b"MIGRATION_TEST_MACHINE_METADATA=\xff\xfe\0"
     require(decode(file_data, environment) == expected, "metadata_imported")
-    dedicated = b"soo_allow_http_loopback=false\0soo_state_database=/ignored\0soo_routes=/ignored\0"
+    dedicated = (b"soo_allow_http_loopback=false\0soo_state_database=/ignored\0soo_routes=/ignored\0"
+                 b"soo_dns_rules=/ignored\0soo_geosite=/ignored\0soo_geoip=/ignored\0"
+                 b"soo_soga_route_compatibility=false\0")
     require(decode(b"soo_allow_http_loopback=true\n", dedicated)
             == {"soo_allow_http_loopback": "true"}, "target_settings_from_environment")
     require(decode(file_data, b"node_id=\0webapi_key=\0") == {"node_id": "", "webapi_key": ""},

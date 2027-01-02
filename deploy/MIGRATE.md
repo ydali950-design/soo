@@ -14,19 +14,19 @@
 
 自动转换只处理已核验的配置语义，以下是主要边界；完整规则见[自动入口合同](soo-migrate-auto.schema.md)：
 
-- 原服务必须直接传入`-c`，满足下文的systemd服务要求。四个辅助参数`-b`、`-w`、`-r`、`-d`可以显式传入，也支持标准默认文件`/etc/soga/blockList`、`/etc/soga/whiteList`、`/etc/soga/routes.toml`、`/etc/soga/dns.yml`。仅接受空文件或整行`#`注释；默认文件缺失会冻结缺失状态，随后出现文件即拒绝切换。省略参数时，停旧前必须在独立、非root、无网络的临时根目录中运行冻结源二进制的`-h`，验证实际默认路径一致。隔离设施不足、帮助不兼容或路径不一致时拒绝，不用二进制哈希白名单猜默认值。普通机器环境变量不按固定名单拒绝，运行元数据不复制到soo。
+- 原服务必须直接传入`-c`，满足下文的systemd服务要求。四个辅助参数`-b`、`-w`、`-r`、`-d`可以显式传入，也支持标准默认文件`/etc/soga/blockList`、`/etc/soga/whiteList`、`/etc/soga/routes.toml`、`/etc/soga/dns.yml`。黑白名单仅接受空文件或整行`#`注释；路由和DNS有效内容复制后交产品完整检查。默认文件缺失会冻结缺失状态，随后出现文件即拒绝切换。省略参数时，停旧前必须在独立、非root、无网络的临时根目录中运行冻结源二进制的`-h`，验证实际默认路径一致。隔离设施不足、帮助不兼容或路径不一致时拒绝，不用二进制哈希白名单猜默认值。普通机器环境变量不按固定名单拒绝，运行元数据不复制到soo。
 - 源服务的`Environment=`可提供已识别业务配置，按原进程实际值读取；节点和密钥的环境覆盖已在固定soga上分别实测。有效声明与进程业务环境必须一致，声明已更改或删除但进程仍用旧值时拒绝。非空声明使用支持JSON输出的`busctl`读取systemd实际数组，不猜显示文本转义。`EnvironmentFile`、`PassEnvironment`、`UnsetEnvironment`、drop-in及未核验的全局业务环境来源仍不自动迁移。
 - 环境值为空不回退到文件；无法无损写入目标配置的边缘空白或控制字符明确拒绝。源环境不能激活soo专属扩展。不能只凭尚未独立验证的环境覆盖关闭原文件启用或缺省启用的不支持功能，然后声称已经兼容。
 - `random_interval_range`缺省或`0/10`转为soo固定同步周期；日志缺省、空、`false`或`/etc/soga/`转入systemd journal。原同步/上报周期数值保留，原日志目录、轮转和外部采集不自动搬迁。自定义日志目录及其他随机区间仍拒绝。
-- DNS仅接受系统解析、IPv4优先及原默认缓存设置，转为soo系统解析器的缓存策略，不保留soga应用内10分钟缓存；解析刷新和查询量可能不同。自定义DNS、非默认策略及有效辅助规则仍拒绝。域名嗅探仅在没有活动辅助规则且未启用重定向/包审计的组合下省略，并记录差异；不能据此宣称已实现域名嗅探。
+- DNS保留`default_dns/dns_strategy/dns_cache_time`，支持产品已实现的四种地址族策略、上游及规则格式。缓存分钟值合法范围`0..525600`，迁移不移除`10`或改写`0`；`0`的运行语义由产品版本定义，不声明为关闭缓存。域名嗅探仅在黑白名单无活动规则且未启用重定向/包审计的组合下省略，并记录差异；不能据此宣称已实现域名嗅探。
 - VMess接受原`vmess_auth_mode=aead/auto`或缺省，目标只支持AEAD，面板必须下发裸TCP和`alterId=0`；旧式MD5客户端不兼容，显式`md5`拒绝。SSR仍要求明确`ssr_cid_limit=false`及受支持的加密/协议/混淆组合。Trojan按核心支持的TLS证书组合检查，本轮自动迁移黑箱验收不覆盖Trojan。
 - BT禁止继续延期。合法`forbidden_bit_torrent=true`从生成配置中移除，公开结果的`deferred_features`明确列出；原文件中的启用状态不能被环境覆盖隐藏，无效值仍拒绝。
 - 在线IP上报门槛`submit_alive_ip_min_traffic`保留有效配置中的合法原值；原文件和环境覆盖两层都必须是非空ASCII十进制，允许前导零，最大为`18014398509481983`（`u64::MAX / 1024`）。单位为KB，`1 KB = 1024`字节，缺省或`0`关闭门槛并保留soo原30秒周期；非零时按`submit_interval`内用户上传与下载之和判断，达到门槛才上报周期采样时仍有准入连接的IP，下一空窗口不沿用上个窗口流量。采样前已经全部断开的短连接仍计费，不保留历史IP。超限和非法值在停旧服务前拒绝，合法环境值不能隐藏原文件错误。其他未知或未支持行为仍拒绝。原配置不含`ban_private_ip`时补`false`，监听地址保留源进程实际范围。
-- 继续沿用原面板、密钥、节点和受支持的限制。Redis启用且缺少`soo_redis_namespace`时，按面板地址确定命名空间；同一站点必须使用一致地址。soo与soga的Redis数据不兼容，其他主机仍运行soga时不能声称跨两种软件共享限额；脚本无法核验其他主机或不同域名是否为同一面板。
+- 继续沿用原面板、密钥、节点和受支持的限制。IP、速度或旧连接组Redis启用且缺少`soo_redis_namespace`时，按面板地址确定命名空间；同一站点必须使用一致地址。soo与soga的Redis数据不兼容，其他主机仍运行soga时不能声称跨两种软件共享限额；脚本无法核验其他主机或不同域名是否为同一面板。
 
 原始文件不改写。生成配置和完整冻结包存放于`/var/lib/soo-migrate-auto/<run-id>/`，权限仅root可读。控制器由systemd托管，SSH断开不会终止它；终端观察器等待实际终态。默认执行只有`state=applied`且控制单元成功退出才返回成功；仅预检的成功状态为`prepared`，状态查询退出0只代表查询完成。失败时返回具体固定错误原因；发生切换后的失败由原迁移核心逆序回滚，无法确认恢复的状态阻止后续新批次。
 
-结果包含实际`run_directory`、`controller`、`transaction`、`plan_sha256`以及适用状态的`apply_command`或`rollback_command`。`deferred_features`记录BT功能延期，`runtime_changes`记录固定周期、journal日志、系统DNS缓存、AEAD客户端要求及无效嗅探省略；仅输出字段与固定动作，不输出配置值。失败的`diagnostic`定位阶段、源服务、文件角色及检查项，可确定的配置冲突会集中列出。回滚必须执行结果内的冻结脚本，不能换新版。如果SSH在结果输出前断开，在`/var/lib/soo-migrate-auto/`读取对应目录的`request.json`、`state.json`，确认控制器和模式后，使用该目录冻结包的入口查询：
+结果包含实际`run_directory`、`controller`、`transaction`、`plan_sha256`以及适用状态的`apply_command`或`rollback_command`。`deferred_features`记录BT功能延期，`runtime_changes`记录固定周期、journal日志、AEAD客户端要求及无效嗅探省略；DNS设置原样保留；仅输出字段与固定动作，不输出配置值。失败的`diagnostic`定位阶段、源服务、文件角色及检查项，可确定的配置冲突会集中列出。回滚必须执行结果内的冻结脚本，不能换新版。如果SSH在结果输出前断开，在`/var/lib/soo-migrate-auto/`读取对应目录的`request.json`、`state.json`，确认控制器和模式后，使用该目录冻结包的入口查询：
 
 ```sh
 python3 -I -B /var/lib/soo-migrate-auto/<run-id>/package/soo-migrate-auto.py \
@@ -58,7 +58,11 @@ sudo python3 "$SOO_PACKAGE/soo-migrate.py" inspect --output /root/soo-mapping.js
 
 密钥使用配置内`webapi_key`或受限环境文件，不放在命令行。脚本不执行环境文件中的shell代码。配置、环境文件与备份都含敏感信息，保留在root控制的目录，不上传GitHub。
 
-证书、私钥、路由及显式账本路径必须使用绝对路径，防止配置复制后改变相对路径含义。目标服务启用`ProtectHome=true`，证书及路由不能放在`/root`或用户家目录；应放在soo可读的独立受控位置。脚本不会复制这些外部文件，也不能预先创建目标`/etc/soo/<instance>/`目录。原soga的黑白名单、路由和DNS附加文件仅允许空白与完整注释行；存在有效规则时，脚本会停止并要求先处理差异，不把它们当作soo格式直接复制。
+证书、私钥、显式网络资源及账本输入路径必须使用绝对路径。目标服务启用`ProtectHome=true`，证书和私钥不复制，必须放在soo可读且不在用户家目录的受控位置。`soo_routes/soo_dns_rules/soo_geosite/soo_geoip` 会复制为事务及目标私有文件；不要求源文件对soo用户开放，也不要预先创建目标`/etc/soo/<instance>/`目录。
+
+原soga黑白名单`-b/-w`仍只允许空白与完整注释行。非空`-r/-d`保留并复制；人工目标已指向不同辅助文件时拒绝，不能静默丢弃原规则。所有配置与资源必须通过`soo check --migration-compat`；启用路由每项必须明确`health_check=false`，缺省或true拒绝，禁用空表允许。出口只支持已实现的direct/redirect。目标固定开启`soo_soga_route_compatibility=true`，运行中重载继续执行该限制。源Geo默认位置未核实，不自动猜路径。
+
+TCP连接数和独立Redis TCP组、DNS三字段、路由/DNS远程URL及Geo更新设置保留。TCP按独立Redis地址和DB分组，不生成面板TCP namespace；不同DB不共享该限额。TCP使用soo独立键格式，与soga混跑不共享TCP配额。原文件和有效环境网络值分别检查。远程资源在预检时实际读取，要求HTTP 200且限制重定向、不发送Referer、不允许HTTPS降级；只冻结URL，不冻结响应，后续有效响应仍能更新策略。原配置文件与进程环境不被改写。
 
 原配置涉及BT识别、SSR设备数限制、在线IP上报门槛或旧PROXY字段时，先阅读[已核验的配置语义与差异](../docs/SOGA_CONFIG_SEMANTICS.md)。相同字段格式不代表功能等价，删除不支持项也不代表原功能已迁移。
 
@@ -100,7 +104,7 @@ cat /root/soo-prepare-result.json
 
 首次安装会创建缺失的专用soo用户、组和状态目录；已有项只校验，不擅改权限。新建共享目录及账号会保留，不在回滚时删除。新二进制放在`/opt/soo/releases/<sha256>/soo`，避免覆盖其他正在运行的soo程序。
 
-脚本只支持已能明确核实的服务启动方式。未知参数、未支持的环境来源、声明与活动进程业务环境不一致、未完成daemon-reload、非systemd soga进程、复杂服务钩子、配置漂移、重复节点和既有账本均会阻止操作。已有soo进程使用TOML配置时，此工具也会拒绝继续，避免无法核实其节点与账本冲突；这不影响产品本身支持TOML。`soo check`通过只代表本地配置可解析，不等于面板和真实代理已经验收。
+脚本只支持已能明确核实的服务启动方式。未知参数、未支持的环境来源、声明与活动进程业务环境不一致、未完成daemon-reload、非systemd soga进程、复杂服务钩子、配置漂移、重复节点和既有账本均会阻止操作。已有soo进程使用TOML配置时，此工具也会拒绝继续，避免无法核实其节点与账本冲突；这不影响产品本身支持TOML。`soo check`通过代表本次配置及已加载的网络资源有效，不等于面板和真实代理已经验收。
 
 ## 执行切换
 

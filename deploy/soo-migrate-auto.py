@@ -34,14 +34,15 @@ DEFERRED_ACTIONS = {
 RUNTIME_ACTIONS = {
     'random_interval_range': 'use_fixed_intervals',
     'log_file_dir': 'use_systemd_journal',
-    'dns_cache_time': 'use_system_resolver_cache',
     'vmess_auth_mode': 'require_aead_clients',
     'domain_sniff': 'omit_inactive_sniffing',
 }
 # Exact supported flat keys from src/config/flat.rs; the product check remains
 # authoritative for values, ranges, combinations and supported panel features.
 CONFIG_KEYS = frozenset('''type api server_type node_id webapi_url webapi_key
-soo_webapi_key_env listen soo_listen_port soo_state_database soo_routes cert_file
+soo_webapi_key_env listen soo_listen_port soo_state_database soo_routes routes_url soo_soga_route_compatibility
+soo_dns_rules dns_config_url default_dns dns_cache_time dns_strategy soo_geosite soo_geoip
+geo_update_enable geo_update_interval geo_site_url geo_ip_url cert_file
 key_file check_interval submit_interval submit_alive_ip_min_traffic soo_request_timeout_secs soo_stale_secs
 proxy_protocol udp_proxy_protocol force_proxy_protocol soo_proxy_trusted_cidrs
 tcp_timeout udp_timeout ban_private_ip ssr_cid_limit soo_max_connections
@@ -51,8 +52,12 @@ redis_ip_limit_addr redis_ip_limit_password redis_ip_limit_db redis_ip_limit_tls
 redis_ip_limit_expiry redis_speed_limit_enable redis_speed_limit_addr
 redis_speed_limit_password redis_speed_limit_db redis_speed_limit_tls redis_enable
 redis_addr redis_password redis_db redis_tls conn_limit_expiry redis_tcp_limit_enable
+redis_tcp_limit_addr redis_tcp_limit_password redis_tcp_limit_db redis_tcp_limit_tls user_tcp_limit
 soo_redis_url_env soo_redis_namespace soo_redis_timeout_secs
 soo_redis_max_connections_per_user'''.split())
+NETWORK_KEYS = frozenset('''user_tcp_limit redis_tcp_limit_enable redis_tcp_limit_addr
+redis_tcp_limit_password redis_tcp_limit_db redis_tcp_limit_tls default_dns dns_cache_time
+dns_strategy routes_url dns_config_url geo_update_enable geo_update_interval geo_site_url geo_ip_url'''.split())
 
 
 class AutoError(Exception):
@@ -344,10 +349,28 @@ def strip_legacy_fields(fields, changes, protocol, known_fields=()):
         check(value.isascii() and value.isdecimal()
               and (len(significant), significant) <= (len(MAX_ALIVE_IP_TRAFFIC_KB), MAX_ALIVE_IP_TRAFFIC_KB),
               'submit_alive_ip_min_traffic_unsupported', 'submit_alive_ip_min_traffic')
-    for name in ('user_conn_limit', 'user_tcp_limit', 'user_speed_limit', 'node_speed_limit',
+    for name, minimum, maximum in (('user_tcp_limit', '0', '4294967295'),
+                                    ('redis_tcp_limit_db', '0', '9223372036854775807'),
+                                    ('dns_cache_time', '0', '525600'),
+                                    ('geo_update_interval', '1', '8760')):
+        if name in fields:
+            value = fields[name]
+            significant = value.lstrip('0') or '0'
+            check(value.isascii() and value.isdecimal()
+                  and (len(minimum), minimum) <= (len(significant), significant)
+                  <= (len(maximum), maximum), 'source_network_field_invalid', name)
+    for name in ('redis_tcp_limit_enable', 'redis_tcp_limit_tls', 'geo_update_enable'):
+        if name in fields:
+            check(fields[name] in ('true', 'false'), 'source_network_field_invalid', name)
+    if 'dns_strategy' in fields:
+        check(fields['dns_strategy'] in ('ipv4_first', 'ipv6_first', 'ipv4_only', 'ipv6_only'),
+              'source_network_field_invalid', 'dns_strategy')
+    if fields.get('redis_tcp_limit_enable') == 'true':
+        check(bool(fields.get('redis_tcp_limit_addr')), 'source_network_field_invalid', 'redis_tcp_limit_addr')
+    for name in ('user_conn_limit', 'user_speed_limit', 'node_speed_limit',
                  'submit_traffic_min_traffic'):
         remove(name, {'0'}, 'nonzero_legacy_limit_unsupported')
-    for name in ('sniff_redirect', 'detect_packet', 'auto_update', 'geo_update_enable', 'access_log_enable'):
+    for name in ('sniff_redirect', 'detect_packet', 'auto_update', 'access_log_enable'):
         remove(name, {'false'}, 'enabled_legacy_feature_unsupported')
     remove('tunnel_enable', {'false'}, 'enabled_legacy_feature_unsupported')
     remove('tunnel_proxy_protocol', {'true', 'false'}, 'source_config_field_unsupported')
@@ -366,12 +389,9 @@ def strip_legacy_fields(fields, changes, protocol, known_fields=()):
         remove('vless', {'false'}, 'vless_not_supported')
     adapt('random_interval_range', {'0', '10'}, 'random_interval_range_unsupported')
     adapt('log_file_dir', {'', 'false', '/etc/soga/'}, 'log_file_dir_unsupported')
-    # sniff_redirect and detect_packet checked above. All four auxiliary
-    # inputs have to pass the core's inactive-file checks before conversion.
+    # sniff_redirect and detect_packet checked above. Audit lists remain inactive;
+    # routing/DNS resources are copied, frozen, and checked by the target binary.
     adapt('domain_sniff', {'', 'tls,http,quic'}, 'domain_sniff_unsupported')
-    remove('default_dns', {''}, 'source_config_field_unsupported')
-    remove('dns_strategy', {'ipv4_first'}, 'source_config_field_unsupported')
-    adapt('dns_cache_time', {'10'}, 'source_config_field_unsupported')
     if protocol == 'ssr':
         check(fields.get('ssr_cid_limit') == 'false', 'ssr_cid_limit_explicit_false_required',
               'ssr_cid_limit')
@@ -392,8 +412,6 @@ def strip_legacy_fields(fields, changes, protocol, known_fields=()):
             changes.append({'field': name, 'action': 'remove_empty_non_tls_path'})
         elif fields.get(name) and protocol != 'trojan':
             check(False, 'non_trojan_tls_files_unsupported', name)
-    check(fields.get('redis_tcp_limit_enable', 'false') == 'false', 'redis_tcp_limit_unsupported',
-          'redis_tcp_limit_enable')
     for name in fields:
         check(name in CONFIG_KEYS, 'source_config_field_unsupported',
               name if name in known_fields else 'unknown')
@@ -425,6 +443,15 @@ def convert_config(core, source):
                 blockers.setdefault((issue['field'], issue['reason']),
                                     {**issue, 'stage': stage, 'file_role': 'source_config'})
     reject_blockers(list(blockers.values()))
+    for field in core.preserve_source_network_files(fields, source):
+        changes.append({'field': field, 'action': 'preserve_source_auxiliary'})
+    fields['soo_soga_route_compatibility'] = 'true'
+    changes.append({'field': 'soo_soga_route_compatibility', 'action': 'require_explicit_route_health_off'})
+    for field in ('routes_url', 'dns_config_url', 'geo_site_url', 'geo_ip_url'):
+        if fields.get(field):
+            changes.append({'field': field, 'action': 'retain_remote_url_response_not_frozen'})
+    if fields.get('geo_update_enable') == 'true':
+        changes.append({'field': 'geo_update_enable', 'action': 'retain_remote_geo_updates'})
     # An override cannot hide a feature enabled in the original file. Keep
     # its warning even when the effective value has explicitly disabled it.
     deferred = {item['field'] for item in original_changes if item['action'] in DEFERRED_ACTIONS.values()}
@@ -450,7 +477,7 @@ def convert_config(core, source):
     max_connections = fields.get('soo_redis_max_connections_per_user', '0')
     require(max_connections.isascii() and max_connections.isdecimal(), 'redis_connection_limit_invalid',
             field='soo_redis_max_connections_per_user')
-    enabled = fields.get(ip_key, 'false') == 'true' or fields.get('redis_speed_limit_enable', 'false') == 'true' or int(max_connections) > 0
+    enabled = fields.get(ip_key, 'false') == 'true' or fields.get('redis_speed_limit_enable', 'false') == 'true' or bool(max_connections.lstrip('0'))
     if enabled and 'soo_redis_namespace' not in fields:
         fields['soo_redis_namespace'] = 'soo-' + digest(fields['webapi_url'].rstrip('/').encode())[:60]
         changes.append({'field': 'soo_redis_namespace', 'action': 'derive_panel_url_namespace'})
@@ -458,6 +485,20 @@ def convert_config(core, source):
     core.validate_listen(fields, source)
     data = ('\n'.join(key + '=' + value for key, value in fields.items()) + '\n').encode()
     return data, changes, enabled
+
+
+def original_network_config(core, source, converted):
+    # Keep effective credentials/node/listener identity, but validate every network
+    # option in the original file even if an environment override replaced it.
+    record, original = core.file_record(source['config']['path'])
+    require(record == source['config'], 'source_config_changed_before_conversion')
+    original, fields = core.flat_config(original), core.flat_config(converted)
+    for name in NETWORK_KEYS:
+        if name in original:
+            fields[name] = original[name]
+        else:
+            fields.pop(name, None)
+    return ('\n'.join(key + '=' + value for key, value in fields.items()) + '\n').encode()
 
 
 def failure_reason(error, core):
@@ -499,6 +540,7 @@ def controller_work(core, directory, request, state):
         require(bool(sources), 'no_running_soga')
         core.create_directory(directory / 'configs')
         rows, report, blockers = [], [], []
+        validation_configs = {}
         namespaces, panels = {}, {}
         for source in sources:
             name = 'node-' + str(source['node']['node_id']) + '-' + source['node']['scope'][:16]
@@ -512,6 +554,7 @@ def controller_work(core, directory, request, state):
                                 for issue in error.diagnostic['blockers'])
                 continue
             fields = core.flat_config(data)
+            validation_configs[source['unit']] = original_network_config(core, source, data)
             if redis_enabled:
                 panel = core.panel_endpoint(fields['webapi_url'], 0)
                 namespace = fields['soo_redis_namespace']
@@ -522,7 +565,7 @@ def controller_work(core, directory, request, state):
             core.create_file(config, data)
             rows.append({'source_unit': source['unit'], 'instance': name, 'config': str(config), 'environment_file': None})
             report.append({'source_unit': source['unit'], 'instance': name, 'changes': changes,
-                           'redis_isolated_from_soga': redis_enabled})
+                           'redis_isolated_from_soga': redis_enabled or fields.get('redis_tcp_limit_enable') == 'true'})
         reject_blockers(blockers)
         state['deferred_features'] = deferred_features(report)
         state['runtime_changes'] = runtime_changes(report)
@@ -534,7 +577,8 @@ def controller_work(core, directory, request, state):
         state['state'] = 'preparing'
         save(core, directory, state)
         manifest = core.json_read(directory / 'package' / 'manifest.json')
-        result = core.prepare(str(directory / 'package' / 'soo'), manifest['binary_sha256'], str(mapping))
+        result = core.prepare(str(directory / 'package' / 'soo'), manifest['binary_sha256'], str(mapping),
+                              validation_configs=validation_configs)
         state.update(transaction=result['transaction'], plan_sha256=result['plan_sha256'])
         tx, plan = core.load_transaction(result['transaction'], result['plan_sha256'])
         require(core.sources_equal(sources, [item['source'] for item in sorted(plan['instances'], key=lambda item: item['source']['unit'])]),

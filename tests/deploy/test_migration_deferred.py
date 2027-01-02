@@ -27,7 +27,6 @@ ALIVE_IP_INVALID_VALUES = ("", "-1", "+1", "1.0", "1e3", "\u0661", "\uff11",
 RUNTIME_ACTIONS = {
     "random_interval_range": "use_fixed_intervals",
     "log_file_dir": "use_systemd_journal",
-    "dns_cache_time": "use_system_resolver_cache",
     "vmess_auth_mode": "require_aead_clients",
     "domain_sniff": "omit_inactive_sniffing",
 }
@@ -132,19 +131,16 @@ def runtime_strip_checks(auto, checks):
     permitted = {
         "random_interval_range": (None, "0", "10"),
         "log_file_dir": (None, "", "false", "/etc/soga/"),
-        "dns_cache_time": (None, "10"),
         "vmess_auth_mode": (None, "auto", "aead"),
         "domain_sniff": (None, "", "tls,http,quic"),
     }
     rejected = (
         ("random_interval_range", "11", "random_interval_range_unsupported"),
         ("log_file_dir", "/migration-custom-log/", "log_file_dir_unsupported"),
-        ("dns_cache_time", "0", "source_config_field_unsupported"),
-        ("dns_cache_time", "11", "source_config_field_unsupported"),
+        ("dns_cache_time", "525601", "source_network_field_invalid"),
         ("vmess_auth_mode", "md5", "vmess_auth_mode_explicit_aead_required"),
         ("domain_sniff", "http", "domain_sniff_unsupported"),
-        ("default_dns", "127.0.0.1:15353", "source_config_field_unsupported"),
-        ("dns_strategy", "ipv6_first", "source_config_field_unsupported"),
+        ("dns_strategy", "invalid", "source_network_field_invalid"),
         ("sniff_redirect", "true", "enabled_legacy_feature_unsupported"),
         ("detect_packet", "true", "enabled_legacy_feature_unsupported"),
         ("access_log_enable", "true", "enabled_legacy_feature_unsupported"),
@@ -267,10 +263,13 @@ def conversion_checks(core, auto, directory, checks):
                 with source_fixture(core, directory, dict(fields(protocol), **initial), environment) as source:
                     rejects(auto, field + "_unsupported", auto.convert_config, core, source)
                 checks.append(f"convert_{protocol}_{field}_invalid_{'original' if original_bad else 'effective'}")
-        with source_fixture(core, directory, dict(fields(protocol), redis_tcp_limit_enable="true"),
+        with source_fixture(core, directory, dict(fields(protocol), redis_tcp_limit_enable="true",
+                                                 redis_tcp_limit_addr="127.0.0.1:16380"),
                             {"redis_tcp_limit_enable": "false"}) as source:
-            rejects(auto, "redis_tcp_limit_unsupported", auto.convert_config, core, source)
-        checks.append(f"convert_{protocol}_redis_restriction_preserved")
+            data, _, _ = auto.convert_config(core, source)
+            require(core.flat_config(data)["redis_tcp_limit_enable"] == "false",
+                    "tcp_effective_disable_not_preserved")
+        checks.append(f"convert_{protocol}_redis_tcp_preserved")
     expected = [{"field": field, "action": ACTIONS[field]} for field in sorted(ACTIONS)]
     require(auto.deferred_features(all_reports + list(reversed(all_reports))) == expected,
             "deferred_not_sorted_or_deduplicated")
@@ -322,7 +321,8 @@ def runtime_conversion_checks(core, auto, directory, checks):
             data, changes, enabled = auto.convert_config(core, source)
             actual = core.flat_config(data)
             expected = {key: value for key, value in original.items()
-                        if key not in ("default_dns", "dns_strategy", "soga_key")}
+                        if key != "soga_key"}
+            expected["soo_soga_route_compatibility"] = "true"
             require(actual == expected and enabled is True, "default_runtime_changed_target")
             require(action_for(changes, "soga_key") == "remove_source_license"
                     and SECRET not in json.dumps(changes), "license_not_separate_from_panel_key")
@@ -333,9 +333,8 @@ def runtime_conversion_checks(core, auto, directory, checks):
             ("random_interval_range", "11", "10", "random_interval_range_unsupported"),
             ("log_file_dir", "/migration-custom-log/", "false", "log_file_dir_unsupported"),
             ("domain_sniff", "http", "tls,http,quic", "domain_sniff_unsupported"),
-            ("dns_cache_time", "11", "10", "source_config_field_unsupported"),
-            ("default_dns", "127.0.0.1:15353", "", "source_config_field_unsupported"),
-            ("dns_strategy", "ipv6_first", "ipv4_first", "source_config_field_unsupported"),
+            ("dns_cache_time", "525601", "10", "source_network_field_invalid"),
+            ("dns_strategy", "invalid", "ipv4_first", "source_network_field_invalid"),
             ("sniff_redirect", "true", "false", "enabled_legacy_feature_unsupported"),
             ("detect_packet", "true", "false", "enabled_legacy_feature_unsupported"),
             ("access_log_enable", "true", "false", "enabled_legacy_feature_unsupported"),
@@ -386,7 +385,9 @@ def template_checks(core, auto, checks):
                     tunnel_proxy_protocol="true")
     current, changes = dict(fields(), **template), []
     auto.strip_legacy_fields(current, changes, "v2ray", core.SOGA_CONFIG_KEYS)
-    require(not set(template).intersection(current) and current["webapi_key"] == SECRET
+    retained = {"default_dns", "dns_strategy", "dns_cache_time"}
+    require(set(template).intersection(current) == retained
+            and all(current[key] == template[key] for key in retained) and current["webapi_key"] == SECRET
             and current["proxy_protocol"] == "true" and current["udp_proxy_protocol"] == "false",
             "template_changed_live_fields")
     checks.append("template_explicit_empty_non_tls_fields")
@@ -508,8 +509,14 @@ def auxiliary_checks(core, directory, checks):
                                           b"# bad\r", b"# bad\x7f\n", b"\xff", "# bad\u2028\n".encode(),
                                           b"\v# comment\n")):
                 path.write_bytes(data)
-                rejects(core, "source_auxiliary_file_nonempty", core.source_auxiliary_files, flags)
-                checks.append(f"auxiliary_reject_active_or_invalid_{flag[1:]}_{index}")
+                if flag in ("-b", "-w"):
+                    rejects(core, "source_auxiliary_file_nonempty", core.source_auxiliary_files, flags)
+                else:
+                    recorded = core.source_auxiliary_files(flags)
+                    core.verify_source_auxiliary(recorded)
+                    require(next(row for row in recorded if row["flag"] == flag)["file"]["sha256"]
+                            == digest(path), "network_resource_not_recorded")
+                checks.append(f"auxiliary_active_or_invalid_{flag[1:]}_{index}")
             path.write_bytes(comments)
             path.chmod(0o666)
             rejects(core, "file_untrusted", core.source_auxiliary_files, flags)
