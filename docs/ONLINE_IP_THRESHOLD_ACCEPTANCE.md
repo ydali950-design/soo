@@ -64,3 +64,7 @@ submit_alive_ip_min_traffic=30
 ## 验收限制
 
 本轮使用合成回环面板与隔离服务，未修改或重启客户节点。未新增公网性能、最终站点账户扣费、公网IPv6、所有soga版本或Trojan自动迁移的验收结论。未改变密码算法、协议帧或成功交付后的计费语义。
+
+## 发布与下载
+
+[migration-20270102.2](https://github.com/ydali950-design/soo/releases/tag/migration-20270102.2)已公开发布为预发布版本，标签固定于`cf60468d745e872b3ddeff37da871036be7c737c`。三个附件大小和SHA256与实测包一致。授权Linux测试机未使用GitHub登录凭据，下载入口并执行`--download-only`成功；安装入口、压缩包及包内19个声明文件摘要均通过，原4服务6文件再次保持。没有执行客户升级或迁移。
