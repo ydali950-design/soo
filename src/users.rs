@@ -52,11 +52,17 @@ impl Limiter {
         }
     }
 }
+#[derive(Default)]
+struct Reservations {
+    ips: HashMap<IpAddr, usize>,
+    tcp: usize,
+}
+
 pub struct AuthorizedUser {
     pub policy: User,
     pub cancel: CancellationToken,
     pub limiter: Limiter,
-    ips: Mutex<HashMap<IpAddr, usize>>,
+    reservations: Mutex<Reservations>,
     admitted_ips: Mutex<HashMap<IpAddr, usize>>,
 }
 pub struct Lease {
@@ -64,8 +70,10 @@ pub struct Lease {
     pub node_limiter: Arc<Limiter>,
     pub source: IpAddr,
     pub distributed: Option<crate::distributed::DistributedLease>,
+    pub tcp_distributed: Option<crate::distributed::DistributedLease>,
     pub distributed_speed_limit: bool,
     admitted: bool,
+    counts_tcp: bool,
 }
 impl Lease {
     pub(crate) fn admit(&mut self) -> Result<(), Error> {
@@ -87,12 +95,15 @@ impl Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut ips = self.user.ips.lock().unwrap();
-        if let Some(n) = ips.get_mut(&self.source) {
+        let mut reservations = self.user.reservations.lock().unwrap();
+        if let Some(n) = reservations.ips.get_mut(&self.source) {
             *n -= 1;
             if *n == 0 {
-                ips.remove(&self.source);
+                reservations.ips.remove(&self.source);
             }
+        }
+        if self.counts_tcp {
+            reservations.tcp -= 1;
         }
         if self.admitted {
             let mut active = self.user.admitted_ips.lock().unwrap();
@@ -175,7 +186,7 @@ impl Registry {
                     limiter: Limiter::new(policy.speed_mbps),
                     policy,
                     cancel: CancellationToken::new(),
-                    ips: Mutex::new(HashMap::new()),
+                    reservations: Mutex::new(Reservations::default()),
                     admitted_ips: Mutex::new(HashMap::new()),
                 })
             });
@@ -214,6 +225,18 @@ impl Registry {
         source: IpAddr,
         max_connections: u32,
     ) -> Result<Lease, Error> {
+        self.reserve_tcp_limited(credential, source, max_connections, 0)
+    }
+
+    /// Reserve one physical TCP ingress connection. A zero TCP cap leaves its
+    /// counter disabled; the existing total-session and IP caps still apply.
+    pub(crate) fn reserve_tcp_limited(
+        &self,
+        credential: &str,
+        source: IpAddr,
+        max_connections: u32,
+        max_tcp_connections: u32,
+    ) -> Result<Lease, Error> {
         let source = canonical_ip(source);
         let s = self.state.lock().unwrap();
         let user = s.users.get(credential).ok_or(Error::Auth)?;
@@ -226,26 +249,37 @@ impl Registry {
         {
             return Err(Error::Policy);
         }
-        let mut ips = user.ips.lock().unwrap();
+        let mut reservations = user.reservations.lock().unwrap();
         // Count reservations as well as admitted sessions under the same lock.
         // Redis outages must not turn a configured connection cap into unlimited.
-        if max_connections != 0 && ips.values().sum::<usize>() >= max_connections as usize {
-            return Err(Error::Policy);
-        }
-        if !ips.contains_key(&source)
-            && user.policy.max_ips != 0
-            && ips.len() >= user.policy.max_ips as usize
+        if max_connections != 0
+            && reservations.ips.values().sum::<usize>() >= max_connections as usize
         {
             return Err(Error::Policy);
         }
-        *ips.entry(source).or_default() += 1;
+        if max_tcp_connections != 0 && reservations.tcp >= max_tcp_connections as usize {
+            return Err(Error::Policy);
+        }
+        if !reservations.ips.contains_key(&source)
+            && user.policy.max_ips != 0
+            && reservations.ips.len() >= user.policy.max_ips as usize
+        {
+            return Err(Error::Policy);
+        }
+        *reservations.ips.entry(source).or_default() += 1;
+        let counts_tcp = max_tcp_connections != 0;
+        if counts_tcp {
+            reservations.tcp += 1;
+        }
         Ok(Lease {
             user: user.clone(),
             node_limiter: s.node_limiter.clone(),
             source,
             distributed: None,
+            tcp_distributed: None,
             distributed_speed_limit: true,
             admitted: false,
+            counts_tcp,
         })
     }
     pub fn alive(&self) -> Vec<AliveIp> {
@@ -357,6 +391,172 @@ impl Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_reservations_keep_native_udp_and_total_limits_separate() {
+        let registry = Registry::default();
+        let policy = user();
+        registry
+            .apply(UserSnapshot::Active(vec![policy.clone()]), 0.0)
+            .unwrap();
+        let source = "192.0.2.1".parse().unwrap();
+        let udp = registry
+            .reserve_limited(&policy.credential, source, 3)
+            .unwrap();
+        let mut tcp = registry
+            .reserve_tcp_limited(&policy.credential, source, 3, 1)
+            .unwrap();
+        assert!(registry.alive().is_empty());
+        assert!(
+            registry
+                .reserve_tcp_limited(&policy.credential, source, 3, 1)
+                .is_err()
+        );
+        // Exhausting the TCP cap does not reject another native UDP association.
+        let another_udp = registry
+            .reserve_limited(&policy.credential, source, 3)
+            .unwrap();
+        assert!(
+            registry
+                .reserve_limited(&policy.credential, source, 3)
+                .is_err()
+        );
+        tcp.admit().unwrap();
+        assert_online(registry.alive(), &[online(policy.id, "192.0.2.1")]);
+        drop(tcp);
+        assert!(registry.alive().is_empty());
+        let replacement = registry
+            .reserve_tcp_limited(&policy.credential, source, 3, 1)
+            .unwrap();
+        drop(udp);
+        drop(another_udp);
+        assert_eq!(replacement.user.reservations.lock().unwrap().tcp, 1);
+        drop(replacement);
+        assert!(
+            registry
+                .reserve_tcp_limited(&policy.credential, source, 1, 1)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn tcp_rejection_and_disabled_cap_do_not_consume_tcp_slots() {
+        let registry = Registry::default();
+        let policy = user();
+        registry
+            .apply(UserSnapshot::Active(vec![policy.clone()]), 0.0)
+            .unwrap();
+        let source = "192.0.2.1".parse().unwrap();
+        let unlimited = registry
+            .reserve_tcp_limited(&policy.credential, source, 0, 0)
+            .unwrap();
+        assert!(!unlimited.counts_tcp);
+        assert_eq!(unlimited.user.reservations.lock().unwrap().tcp, 0);
+        // A failed IP reservation must not consume a TCP slot.
+        assert!(
+            registry
+                .reserve_tcp_limited(&policy.credential, "192.0.2.2".parse().unwrap(), 0, 1)
+                .is_err()
+        );
+        assert_eq!(unlimited.user.reservations.lock().unwrap().tcp, 0);
+        let tcp = registry
+            .reserve_tcp_limited(
+                &policy.credential,
+                "::ffff:192.0.2.1".parse().unwrap(),
+                0,
+                1,
+            )
+            .unwrap();
+        assert_eq!(tcp.source, source);
+        drop(unlimited);
+        assert_eq!(tcp.user.reservations.lock().unwrap().tcp, 1);
+    }
+
+    #[test]
+    fn tcp_limits_are_atomic_with_total_reservations() {
+        let registry = Arc::new(Registry::default());
+        let policy = user();
+        registry
+            .apply(UserSnapshot::Active(vec![policy.clone()]), 0.0)
+            .unwrap();
+        let source = "192.0.2.1".parse().unwrap();
+        let udp = registry
+            .reserve_limited(&policy.credential, source, 6)
+            .unwrap();
+        let second_udp = registry
+            .reserve_limited(&policy.credential, source, 6)
+            .unwrap();
+        let start = std::sync::Barrier::new(16);
+        let leases = std::thread::scope(|scope| {
+            let attempts: Vec<_> = (0..16)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        registry.reserve_tcp_limited(&policy.credential, source, 6, 4)
+                    })
+                })
+                .collect();
+            attempts
+                .into_iter()
+                .filter_map(|attempt| match attempt.join().unwrap() {
+                    Ok(lease) => Some(lease),
+                    Err(error) => {
+                        assert!(matches!(error, Error::Policy));
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(leases.len(), 4);
+        {
+            let reservations = udp.user.reservations.lock().unwrap();
+            assert_eq!(reservations.tcp, 4);
+            assert_eq!(reservations.ips.values().sum::<usize>(), 6);
+        }
+        drop(leases);
+        assert_eq!(udp.user.reservations.lock().unwrap().tcp, 0);
+        drop(second_udp);
+        drop(udp);
+    }
+
+    #[test]
+    fn tcp_slots_follow_user_and_revocation_generation() {
+        let registry = Registry::default();
+        let first = user();
+        let mut second = first.clone();
+        second.id += 1;
+        second.credential = "b".repeat(56);
+        let snapshot = || UserSnapshot::Active(vec![first.clone(), second.clone()]);
+        registry.apply(snapshot(), 0.0).unwrap();
+        let source = "192.0.2.1".parse().unwrap();
+        let mut old = registry
+            .reserve_tcp_limited(&first.credential, source, 0, 1)
+            .unwrap();
+        let other_user = registry
+            .reserve_tcp_limited(&second.credential, source, 0, 1)
+            .unwrap();
+        registry.apply(snapshot(), 0.0).unwrap();
+        assert!(
+            registry
+                .reserve_tcp_limited(&first.credential, source, 0, 1)
+                .is_err()
+        );
+        registry.revoke_all();
+        assert!(old.admit().is_err());
+        registry.apply(snapshot(), 0.0).unwrap();
+        let current = registry
+            .reserve_tcp_limited(&first.credential, source, 0, 1)
+            .unwrap();
+        drop(old);
+        drop(other_user);
+        assert_eq!(current.user.reservations.lock().unwrap().tcp, 1);
+        assert!(
+            registry
+                .reserve_tcp_limited(&first.credential, source, 0, 1)
+                .is_err()
+        );
+    }
+
     #[test]
     fn local_connection_cap_includes_pending_and_ipv4_mapped_reservations() {
         let registry = Registry::default();

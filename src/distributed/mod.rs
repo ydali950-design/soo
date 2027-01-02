@@ -76,6 +76,7 @@ struct View {
 struct Core {
     client: Client,
     namespace: String,
+    key_prefix: &'static str,
     instance: String,
     ttl: Duration,
     timeout: Duration,
@@ -88,7 +89,7 @@ struct Core {
 
 impl Core {
     fn keys(&self, user: u64) -> [String; 5] {
-        let base = format!("soo:{{{}:u:{}}}", self.namespace, user);
+        let base = format!("{}:{{{}:u:{}}}", self.key_prefix, self.namespace, user);
         [
             format!("{base}:leases"),
             format!("{base}:lease_ips"),
@@ -204,6 +205,27 @@ impl Coordinator {
         ttl: Duration,
         request_timeout: Duration,
     ) -> Result<Self, LimitError> {
+        Self::with_key_prefix(url, namespace, ttl, request_timeout, "soo")
+    }
+
+    /// Independent TCP ingress ownership, without altering the existing
+    /// total-session/IP/rate keyspace or its lease metadata.
+    pub fn new_tcp(
+        url: &str,
+        namespace: impl Into<String>,
+        ttl: Duration,
+        request_timeout: Duration,
+    ) -> Result<Self, LimitError> {
+        Self::with_key_prefix(url, namespace, ttl, request_timeout, "soo:tcp")
+    }
+
+    fn with_key_prefix(
+        url: &str,
+        namespace: impl Into<String>,
+        ttl: Duration,
+        request_timeout: Duration,
+        key_prefix: &'static str,
+    ) -> Result<Self, LimitError> {
         let namespace = namespace.into();
         if !(url.starts_with("redis://") || url.starts_with("rediss://"))
             || namespace.is_empty()
@@ -229,6 +251,7 @@ impl Coordinator {
             core: Arc::new(Core {
                 client,
                 namespace,
+                key_prefix,
                 instance: format!("{:032x}", rand::random::<u128>()),
                 ttl,
                 timeout: request_timeout,
@@ -540,6 +563,32 @@ impl Drop for DistributedLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_keyspace_is_not_a_namespace_alias_and_starts_no_worker() {
+        let url = "redis://127.0.0.1:1/";
+        let ttl = Duration::from_secs(3);
+        let deadline = Duration::from_millis(20);
+        let ordinary = Coordinator::new(url, "panel", ttl, deadline).unwrap();
+        let alias = Coordinator::new(url, "tcp:panel", ttl, deadline).unwrap();
+        let tcp = Coordinator::new_tcp(url, "panel", ttl, deadline).unwrap();
+        let suffixes = ["leases", "lease_ips", "state", "rate", "speeds"];
+        assert_eq!(
+            ordinary.core.keys(7),
+            suffixes.map(|key| format!("soo:{{panel:u:7}}:{key}"))
+        );
+        assert_eq!(
+            tcp.core.keys(7),
+            suffixes.map(|key| format!("soo:tcp:{{panel:u:7}}:{key}"))
+        );
+        let unique: HashSet<_> = [ordinary.core.keys(7), alias.core.keys(7), tcp.core.keys(7)]
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(unique.len(), 15);
+        assert!(tcp.core.sender.get().is_none());
+        assert!(tcp.core.live.lock().unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn bounded_control_queue_does_not_retain_closed_sessions() {

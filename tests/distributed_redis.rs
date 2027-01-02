@@ -49,8 +49,183 @@ fn coordinator(namespace: &str) -> Coordinator {
     Coordinator::new(&redis_url(), namespace, lease_ttl(), request_timeout()).unwrap()
 }
 
+fn tcp_coordinator(namespace: &str) -> Coordinator {
+    Coordinator::new_tcp(&redis_url(), namespace, lease_ttl(), request_timeout()).unwrap()
+}
+
 fn source(last: u8) -> IpAddr {
     IpAddr::from([192, 0, 2, last])
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Redis via SOO_TEST_REDIS_URL"]
+async fn tcp_keyspace_shares_only_tcp_ownership_across_nodes() {
+    let ns = namespace();
+    let total = coordinator(&ns);
+    let first_node = tcp_coordinator(&ns);
+    let second_node = tcp_coordinator(&ns);
+    // Total-session accounting remains independent, including its IP quota.
+    let total_lease = total.acquire(1, source(1), 1, 1, 0.0).await.unwrap();
+    let first = first_node
+        .acquire_with_ip_tracking(1, source(2), 0, 2, 0.0, false)
+        .await
+        .unwrap();
+    let second = second_node
+        .acquire_with_ip_tracking(1, source(3), 0, 2, 0.0, false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        first_node
+            .acquire_with_ip_tracking(1, source(4), 0, 2, 0.0, false)
+            .await,
+        Err(LimitError::ConnectionLimit)
+    ));
+    assert!(matches!(
+        total.acquire(1, source(1), 1, 1, 0.0).await,
+        Err(LimitError::ConnectionLimit)
+    ));
+    let different_user = first_node
+        .acquire_with_ip_tracking(2, source(2), 0, 2, 0.0, false)
+        .await
+        .unwrap();
+    let mut redis = redis_connection().await;
+    let tcp_state = format!("soo:tcp:{{{ns}:u:1}}:state");
+    let total_state = format!("soo:{{{ns}:u:1}}:state");
+    let tcp_counts: (usize, usize, usize) = redis
+        .hmget(&tcp_state, ("__conn", "__ip_count", "__untracked_ip"))
+        .await
+        .unwrap();
+    assert_eq!(tcp_counts, (2, 0, 2));
+    sleep(lease_ttl() + Duration::from_millis(100)).await;
+    let renewed: (usize, usize, usize) = redis
+        .hmget(&tcp_state, ("__conn", "__ip_count", "__untracked_ip"))
+        .await
+        .unwrap();
+    assert_eq!(renewed, tcp_counts);
+    assert!(!first.is_degraded());
+    first.close().await.unwrap();
+    assert!(!second.cancel_token().is_cancelled());
+    let replacement = first_node
+        .acquire_with_ip_tracking(1, source(4), 0, 2, 0.0, false)
+        .await
+        .unwrap();
+    second.close().await.unwrap();
+    replacement.close().await.unwrap();
+    different_user.close().await.unwrap();
+    let unchanged: (usize, usize) = redis
+        .hmget(&total_state, ("__conn", "__ip_count"))
+        .await
+        .unwrap();
+    assert_eq!(unchanged, (1, 1));
+    let tcp_exists: bool = redis.exists(&tcp_state).await.unwrap();
+    assert!(!tcp_exists);
+    total_lease.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Redis via SOO_TEST_REDIS_URL"]
+async fn concurrent_tcp_admission_does_not_consume_total_keyspace() {
+    let ns = namespace();
+    let first_node = tcp_coordinator(&ns);
+    let second_node = tcp_coordinator(&ns);
+    let total = coordinator(&ns);
+    let total_lease = total.acquire(1, source(1), 1, 1, 0.0).await.unwrap();
+    let mut attempts = tokio::task::JoinSet::new();
+    for index in 0..32 {
+        let node = if index % 2 == 0 {
+            first_node.clone()
+        } else {
+            second_node.clone()
+        };
+        attempts.spawn(async move {
+            node.acquire_with_ip_tracking(1, source(1), 0, 4, 0.0, false)
+                .await
+        });
+    }
+    let mut leases = Vec::new();
+    while let Some(attempt) = attempts.join_next().await {
+        match attempt.unwrap() {
+            Ok(lease) => leases.push(lease),
+            Err(error) => assert_eq!(error, LimitError::ConnectionLimit),
+        }
+    }
+    assert_eq!(leases.len(), 4);
+    let mut redis = redis_connection().await;
+    let count: usize = redis
+        .hget(format!("soo:{{{ns}:u:1}}:state"), "__conn")
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    for lease in leases {
+        lease.close().await.unwrap();
+    }
+    total_lease.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable plaintext Redis via SOO_TEST_REDIS_URL"]
+async fn tcp_recovery_keeps_identity_and_does_not_restore_closed_sessions() {
+    let proxy = RedisProxy::start().await;
+    let ns = namespace();
+    let node = Coordinator::new_tcp(&proxy.url, &ns, lease_ttl(), request_timeout()).unwrap();
+    let total = coordinator(&ns);
+    let total_lease = total.acquire(1, source(1), 1, 1, 0.0).await.unwrap();
+    let first = node
+        .acquire_with_ip_tracking(1, source(1), 0, 1, 0.0, false)
+        .await
+        .unwrap();
+    let mut redis = redis_connection().await;
+    let tcp_key = format!("soo:tcp:{{{ns}:u:1}}:leases");
+    let before: Vec<String> = redis.zrange(&tcp_key, 0, -1).await.unwrap();
+    assert_eq!(before.len(), 1);
+    proxy.disconnect();
+    // A pure connection quota must renew/recover without calling rate wait().
+    timeout(
+        lease_ttl() + request_timeout() * 4 + Duration::from_secs(6),
+        async {
+            while !first.is_degraded() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!first.cancel_token().is_cancelled());
+    let second = node
+        .acquire_with_ip_tracking(1, source(2), 0, 1, 0.0, false)
+        .await
+        .unwrap();
+    let closed = node
+        .acquire_with_ip_tracking(1, source(3), 0, 1, 0.0, false)
+        .await
+        .unwrap();
+    drop(closed);
+    proxy.reconnect();
+    recovered(&first).await;
+    recovered(&second).await;
+    assert!(!first.cancel_token().is_cancelled());
+    let after: Vec<String> = redis.zrange(&tcp_key, 0, -1).await.unwrap();
+    assert_eq!(after.len(), 2);
+    assert!(after.contains(&before[0]));
+    assert!(matches!(
+        node.acquire_with_ip_tracking(1, source(4), 0, 1, 0.0, false)
+            .await,
+        Err(LimitError::ConnectionLimit)
+    ));
+    let count: usize = redis
+        .hget(format!("soo:{{{ns}:u:1}}:state"), "__conn")
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    first.close().await.unwrap();
+    second.close().await.unwrap();
+    let next = node
+        .acquire_with_ip_tracking(1, source(4), 0, 1, 0.0, false)
+        .await
+        .unwrap();
+    next.close().await.unwrap();
+    total_lease.close().await.unwrap();
+    proxy.close().await;
 }
 
 #[tokio::test]
