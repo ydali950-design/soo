@@ -17,6 +17,13 @@ pub struct Config {
     pub server: ServerConfig,
     pub state: StateConfig,
     pub routes: Option<PathBuf>,
+    pub routes_url: Option<String>,
+    pub dns_rules: Option<PathBuf>,
+    pub dns_config_url: Option<String>,
+    #[serde(default)]
+    pub dns: crate::dns::DnsConfig,
+    #[serde(default)]
+    pub geo: crate::resources::GeoConfig,
     pub distributed: Option<DistributedConfig>,
     pub tcp_distributed: Option<TcpDistributedConfig>,
 }
@@ -203,14 +210,35 @@ impl Config {
                 *file = parent.join(&*file);
             }
         }
-        if let Some(file) = &mut config.routes
-            && file.is_relative()
-        {
-            *file = parent.join(&*file);
+        for file in [
+            &mut config.routes,
+            &mut config.dns_rules,
+            &mut config.geo.geosite,
+            &mut config.geo.geoip,
+        ] {
+            if let Some(file) = file
+                && file.is_relative()
+            {
+                *file = parent.join(&*file);
+            }
+        }
+        if path.extension() == Some(std::ffi::OsStr::new("conf")) {
+            for (file, name) in [
+                (&mut config.routes, "routes.toml"),
+                (&mut config.dns_rules, "dns.yml"),
+                (&mut config.geo.geosite, "geosite.dat"),
+                (&mut config.geo.geoip, "geoip.dat"),
+            ] {
+                let implicit = parent.join(name);
+                if file.is_none() && implicit.is_file() {
+                    *file = Some(implicit);
+                }
+            }
         }
         Ok(config)
     }
     pub fn validate(&self) -> Result<(), Error> {
+        crate::resources::validate_settings(self)?;
         let p = &self.panel;
         let s = &self.server;
         if p.node_id == 0

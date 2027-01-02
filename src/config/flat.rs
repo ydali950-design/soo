@@ -17,6 +17,18 @@ const KEYS: &[&str] = &[
     "soo_listen_port",
     "soo_state_database",
     "soo_routes",
+    "routes_url",
+    "soo_dns_rules",
+    "dns_config_url",
+    "default_dns",
+    "dns_cache_time",
+    "dns_strategy",
+    "soo_geosite",
+    "soo_geoip",
+    "geo_update_enable",
+    "geo_update_interval",
+    "geo_site_url",
+    "geo_ip_url",
     "cert_file",
     "key_file",
     "check_interval",
@@ -326,6 +338,51 @@ pub(super) fn parse(text: &str) -> Result<Config, Error> {
             .get("soo_routes")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from),
+        routes_url: f
+            .get("routes_url")
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned),
+        dns_rules: f
+            .get("soo_dns_rules")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        dns_config_url: f
+            .get("dns_config_url")
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned),
+        dns: crate::dns::DnsConfig {
+            strategy: match f.value("dns_strategy", "ipv4_first") {
+                "ipv4_first" => crate::dns::DnsStrategy::Ipv4First,
+                "ipv6_first" => crate::dns::DnsStrategy::Ipv6First,
+                "ipv4_only" => crate::dns::DnsStrategy::Ipv4Only,
+                "ipv6_only" => crate::dns::DnsStrategy::Ipv6Only,
+                _ => return Err(f.error("dns_strategy", "unsupported")),
+            },
+            cache_time_minutes: f.number("dns_cache_time", 10, 0, 525600)?,
+            default_dns: f
+                .get("default_dns")
+                .filter(|v| !v.is_empty())
+                .map(|v| v.split(',').map(|v| v.trim().to_owned()).collect())
+                .unwrap_or_default(),
+        },
+        geo: crate::resources::GeoConfig {
+            geosite: f
+                .get("soo_geosite")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            geoip: f
+                .get("soo_geoip")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            update_enable: f.boolean("geo_update_enable", false)?,
+            update_interval_hours: f.number("geo_update_interval", 24, 1, 8760)?,
+            site_url: f
+                .value("geo_site_url", crate::resources::DEFAULT_SITE_URL)
+                .to_owned(),
+            ip_url: f
+                .value("geo_ip_url", crate::resources::DEFAULT_IP_URL)
+                .to_owned(),
+        },
         distributed: redis(&f)?,
         tcp_distributed: tcp_redis(&f)?,
     };

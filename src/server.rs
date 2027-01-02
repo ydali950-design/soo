@@ -4,7 +4,7 @@ use crate::{
     inbound::{Inbound, Kind, ReplayCaches},
     model::{Endpoint, Host, InboundProtocol, IpStrategy, Outbound, Transport},
     protocol::{self, Datagram},
-    routing::RouteTable,
+    resources::NetworkPolicy,
     users::{Lease, Meter, Registry, canonical_ip},
     wire::{BoxIo, Channel, PacketReader, PacketWriter},
 };
@@ -37,7 +37,7 @@ mod tests;
 pub struct ServerState {
     pub users: Arc<Registry>,
     pub meter: Arc<Meter>,
-    pub routes: RwLock<Arc<RouteTable>>,
+    pub network: RwLock<Arc<NetworkPolicy>>,
     pub tls: RwLock<Option<Arc<TlsConfig>>>,
     pub inbound: RwLock<Arc<Inbound>>,
     pub replays: ReplayCaches,
@@ -338,7 +338,7 @@ async fn connection(
     let transfer = async {
         match (channel, transport) {
             (Channel::Tcp(mut stream), Transport::Tcp) => {
-                let outbound = select(&state, &destination, Transport::Tcp, &lease)?;
+                let (outbound, dns) = select(&state, &destination, Transport::Tcp, &lease)?;
                 let mut upstream = timeout(
                     Duration::from_secs(config.connect_timeout_secs),
                     connect_tcp(
@@ -346,6 +346,7 @@ async fn connection(
                         &destination,
                         &lease,
                         config.block_private_addresses,
+                        &dns,
                     ),
                 )
                 .await
@@ -475,7 +476,7 @@ fn select(
     endpoint: &Endpoint,
     transport: Transport,
     lease: &Lease,
-) -> Result<Outbound, Error> {
+) -> Result<(Outbound, Arc<crate::dns::DnsResolver>), Error> {
     if lease.user.policy.forbidden_ports.contains(&endpoint.port) {
         return Err(Error::Policy);
     }
@@ -484,11 +485,11 @@ fn select(
     {
         return Err(Error::Policy);
     }
-    state
+    let network = state.network.read().unwrap().clone();
+    network
         .routes
-        .read()
-        .unwrap()
         .choose(endpoint, transport, lease.user.policy.id, lease.source)
+        .map(|out| (out, network.dns.clone()))
         .map_err(|_| Error::Policy)
 }
 fn forbidden(ip: IpAddr, lease: &Lease) -> bool {
@@ -529,6 +530,7 @@ async fn resolve(
     original: &Endpoint,
     lease: &Lease,
     private: bool,
+    dns: &crate::dns::DnsResolver,
 ) -> Result<Vec<SocketAddr>, Error> {
     if out.target.port == 0 || lease.user.policy.forbidden_ports.contains(&out.target.port) {
         return Err(Error::Policy);
@@ -544,10 +546,12 @@ async fn resolve(
             if !protocol::valid_domain(name) {
                 return Err(Error::Protocol);
             }
-            tokio::net::lookup_host((name.as_str(), out.target.port))
+            dns.lookup(name)
                 .await
                 .map_err(|_| Error::Destination)?
+                .into_iter()
                 .take(128)
+                .map(|ip| SocketAddr::new(ip, out.target.port))
                 .collect::<Vec<_>>()
         }
     };
@@ -562,10 +566,12 @@ async fn resolve(
                 && (!single_v6 || a.is_ipv6())
         })
         .collect();
-    addresses.sort_by_key(|a| match out.strategy {
-        IpStrategy::V4First => a.is_ipv6(),
-        IpStrategy::V6First => a.is_ipv4(),
-    });
+    if out.bind_v4.is_some() && out.bind_v6.is_some() {
+        addresses.sort_by_key(|a| match out.strategy {
+            IpStrategy::V4First => a.is_ipv6(),
+            IpStrategy::V6First => a.is_ipv4(),
+        });
+    }
     addresses.dedup();
     if addresses.is_empty() {
         return Err(Error::Policy);
@@ -584,8 +590,9 @@ async fn connect_tcp(
     original: &Endpoint,
     lease: &Lease,
     private: bool,
+    dns: &crate::dns::DnsResolver,
 ) -> Result<TcpStream, Error> {
-    for remote in resolve(out, original, lease, private).await? {
+    for remote in resolve(out, original, lease, private, dns).await? {
         let attempt = async {
             let socket = if remote.is_ipv4() {
                 TcpSocket::new_v4()?
@@ -853,7 +860,7 @@ async fn udp(
             };
             activity.touch();
             reap_udp_targets(&mut sockets, target_idle).await;
-            let out = select(state, &frame.destination, Transport::Udp, lease)?;
+            let (out, dns) = select(state, &frame.destination, Transport::Udp, lease)?;
             let remotes = timeout(
                 Duration::from_secs(config.connect_timeout_secs),
                 resolve(
@@ -861,6 +868,7 @@ async fn udp(
                     &frame.destination,
                     lease,
                     config.block_private_addresses,
+                    &dns,
                 ),
             )
             .await

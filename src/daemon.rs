@@ -5,13 +5,12 @@ use crate::{
     journal::Journal,
     model::{Node, PanelSnapshot, UserSnapshot},
     panel::{PanelClient, PanelError},
-    routing::RouteTable,
+    resources::NetworkResources,
     server::{self, ServerState},
     users::{Meter, Registry},
 };
 use sha2::{Digest, Sha256};
 use std::{
-    path::Path,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
@@ -21,17 +20,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-fn route_bytes(path: Option<&Path>) -> Result<Option<Vec<u8>>, Error> {
-    path.map(|p| crate::config::read_limited(p, 256 * 1024))
-        .transpose()
-}
-fn parse_routes(raw: Option<&[u8]>) -> Result<Arc<RouteTable>, Error> {
-    Ok(Arc::new(match raw {
-        None => RouteTable::direct(),
-        Some(raw) => RouteTable::parse(std::str::from_utf8(raw).map_err(|_| Error::Config)?)
-            .map_err(|_| Error::Config)?,
-    }))
-}
 fn tls_bytes(config: &Config) -> Result<(Vec<u8>, Vec<u8>), Error> {
     Ok((
         crate::config::read_limited(&config.server.certificate, 512 * 1024)?,
@@ -46,13 +34,15 @@ fn tls_revision(cert: &[u8], key: &[u8]) -> [u8; 32] {
     hash.finalize().into()
 }
 struct Revisions {
-    routes: Option<[u8; 32]>,
     tls: [u8; 32],
+    network: NetworkResources,
 }
 impl Revisions {
-    fn load(config: &Config, state: &ServerState) -> Result<Self, Error> {
-        let raw = route_bytes(config.routes.as_deref())?;
-        let routes = raw.as_ref().map(|v| Sha256::digest(v).into());
+    fn load(
+        config: &Config,
+        state: &ServerState,
+        network: NetworkResources,
+    ) -> Result<Self, Error> {
         let (cert, key) = if config.server.protocol == crate::model::InboundProtocol::Trojan {
             tls_bytes(config)?
         } else {
@@ -63,25 +53,25 @@ impl Revisions {
         } else {
             [0; 32]
         };
-        let new_routes = parse_routes(raw.as_deref())?;
         let new_tls = if config.server.protocol == crate::model::InboundProtocol::Trojan {
             Some(server::tls_from_bytes(&cert, &key)?)
         } else {
             None
         };
-        *state.routes.write().unwrap() = new_routes;
         if let Some(new_tls) = new_tls {
             *state.tls.write().unwrap() = Some(new_tls);
         }
-        Ok(Self { routes, tls })
+        Ok(Self { tls, network })
     }
-    fn refresh_routes(&mut self, config: &Config, state: &ServerState) -> Result<(), Error> {
-        let raw = route_bytes(config.routes.as_deref())?;
-        let revision = raw.as_ref().map(|v| Sha256::digest(v).into());
-        if revision != self.routes {
-            let new = parse_routes(raw.as_deref())?;
-            *state.routes.write().unwrap() = new;
-            self.routes = revision;
+    async fn refresh_network(
+        &mut self,
+        config: &Config,
+        state: &ServerState,
+        remote: bool,
+    ) -> Result<(), Error> {
+        if let Some(network) = self.network.refresh(config, remote).await? {
+            *state.network.write().unwrap() = network;
+            tracing::info!(event = "network_rules_reloaded");
         }
         Ok(())
     }
@@ -102,7 +92,7 @@ impl Revisions {
 pub fn scope(config: &Config) -> String {
     config.scope()
 }
-pub fn check(config: &Config) -> Result<(), String> {
+fn check_base(config: &Config) -> Result<(), String> {
     config.validate().map_err(|e| e.to_string())?;
     PanelClient::new(
         &config.panel.base_url,
@@ -116,16 +106,21 @@ pub fn check(config: &Config) -> Result<(), String> {
         server::tls_config(&config.server.certificate, &config.server.private_key)
             .map_err(|e| e.to_string())?;
     }
-    parse_routes(
-        route_bytes(config.routes.as_deref())
-            .map_err(|e| e.to_string())?
-            .as_deref(),
-    )
-    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+pub async fn check(config: &Config) -> Result<(), String> {
+    check_base(config)?;
+    NetworkResources::load(config)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 pub async fn run(config: Config, shutdown: CancellationToken) -> Result<(), String> {
-    check(&config)?;
+    check_base(&config)?;
+    let (resources, network) = tokio::select! { biased;
+        _ = shutdown.cancelled() => return Ok(()),
+        result = NetworkResources::load(&config) => result.map_err(|e| e.to_string())?,
+    };
     let key = match &config.panel.key {
         Some(key) => key.clone(),
         None => std::env::var(&config.panel.key_env)
@@ -242,7 +237,7 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<(), Stri
     let state = Arc::new(ServerState {
         users: users.clone(),
         meter: meter.clone(),
-        routes: RwLock::new(Arc::new(RouteTable::direct())),
+        network: RwLock::new(network),
         tls: RwLock::new(
             if config.server.protocol == crate::model::InboundProtocol::Trojan {
                 Some(
@@ -258,7 +253,7 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<(), Stri
         distributed,
         tcp_distributed,
     });
-    let revisions = Revisions::load(&config, &state).map_err(|e| e.to_string())?;
+    let revisions = Revisions::load(&config, &state, resources).map_err(|e| e.to_string())?;
     let listeners = server::Listeners::bind(server_config.listen, server_config.protocol)
         .map_err(|_| "listener_bind_failed".to_string())?;
     let stop = CancellationToken::new();
@@ -392,8 +387,19 @@ async fn sync_loop(
     let mut timer = tokio::time::interval(Duration::from_secs(config.panel.sync_secs));
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     timer.tick().await;
+    let mut remote_timer = tokio::time::interval(Duration::from_secs(60));
+    remote_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    remote_timer.tick().await;
     loop {
-        timer.tick().await;
+        tokio::select! { biased;
+            _ = timer.tick() => {},
+            _ = remote_timer.tick() => {
+                if revisions.refresh_network(config, state, true).await.is_err() {
+                    tracing::warn!(event = "network_rules_reload_rejected");
+                }
+                continue;
+            }
+        }
         let update = async {
             let node = panel
                 .node()
@@ -450,8 +456,12 @@ async fn sync_loop(
             }
             Err(reason) => tracing::warn!(event = "panel_sync_failed", reason),
         }
-        if revisions.refresh_routes(config, state).is_err() {
-            tracing::warn!(event = "route_reload_rejected");
+        if revisions
+            .refresh_network(config, state, false)
+            .await
+            .is_err()
+        {
+            tracing::warn!(event = "network_rules_reload_rejected");
         }
         if revisions.refresh_tls(config, state).is_err() {
             tracing::warn!(event = "tls_reload_rejected");

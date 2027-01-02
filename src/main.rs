@@ -50,7 +50,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
     match cli.command {
         Command::Check { config } => {
             let config = Config::load(&config).map_err(|e| e.to_string())?;
-            daemon::check(&config)?;
+            daemon::check(&config).await?;
             println!("configuration_valid");
             Ok(())
         }

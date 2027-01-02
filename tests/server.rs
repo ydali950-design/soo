@@ -3,7 +3,6 @@ use soo::{
     config::ServerConfig,
     model::{Endpoint, Host, User, UserSnapshot},
     protocol,
-    routing::RouteTable,
     server::{self, ServerState},
     users::{Meter, Registry},
 };
@@ -95,7 +94,7 @@ impl Fixture {
         let state = Arc::new(ServerState {
             users,
             meter: Arc::new(Meter::default()),
-            routes: RwLock::new(Arc::new(RouteTable::direct())),
+            network: RwLock::new(Arc::new(Default::default())),
             tls: RwLock::new(Some(server::tls_config(&cert, &key).unwrap())),
             inbound: RwLock::new(Arc::new(soo::inbound::Inbound::trojan())),
             replays: Default::default(),
