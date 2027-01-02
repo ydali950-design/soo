@@ -4,7 +4,9 @@
 
 ## 启动
 
-使用 root、Python 3.9+、systemd 和 cgroup v2。准备真实 Linux soga、Mihomo、解压后的 soo 包和同版仓库中的四个测试脚本。路径必须绝对、无空格、无符号链接，由 root 所有且组和其他人不可写。输出目录必须尚不存在。不要使用 `python -O`。以下变量分别指向准备好的路径。
+使用 root、Python 3.9+、systemd 和 cgroup v2。准备真实 Linux soga、Mihomo、解压后的 soo 包，以及同版仓库中的 `migrate_auto_acceptance.py`、`migrate_acceptance.py`、`support_network_migration.py`、`run.py` 和 `auxiliary.py` 五个测试脚本。路径必须绝对、无空格、无符号链接，由 root 所有且组和其他人不可写。输出目录必须尚不存在。不要使用 `python -O`。以下变量分别指向准备好的路径。
+
+`support_network_migration.py` 必须与 `migrate_auto_acceptance.py` 位于同一目录，文件名不变。入口按该精确路径加载，并将实际文件摘要记入 `input_sha256.network_fixture`，结束时再次核验。即使 `--cases` 只选择原有场景，也必须提供此文件；它是验收脚本依赖，不是产品发布包的运行依赖。
 
 ```sh
 python3 -B "$REPO/tests/deploy/migrate_auto_acceptance.py" \
@@ -16,9 +18,9 @@ python3 -B "$REPO/tests/deploy/migrate_auto_acceptance.py" \
   --directory "$NEW_DIRECTORY"
 ```
 
-默认按下表顺序执行全部 12 组。可在命令末尾追加 `--cases` 和一个或多个表中精确名称，只运行所选组，并保持给定顺序。例如 `--cases normal_defaults_success normal_defaults_failure` 仅运行最后两组；未知名称、空列表、重复名称（包括重复 `--cases` 中的重复项）都会在创建输出目录或启动服务前拒绝。不会隐式补跑前置组。
+默认按下表顺序执行全部 14 组。可在命令末尾追加 `--cases` 和一个或多个表中精确名称，只运行所选组，并保持给定顺序。例如 `--cases normal_defaults_success normal_defaults_failure` 仅运行默认辅助文件两组；`--cases network_files_success network_files_cold_failure` 仅运行非空路由/DNS两组。未知名称、空列表、重复名称（包括重复 `--cases` 中的重复项）都会在创建输出目录或启动服务前拒绝。不会隐式补跑前置组。
 
-`status.json.selected_cases` 和最终 stdout 的 `selected_cases` 记录完整选项；`cases` 保留实际已执行记录，失败后不会把剩余选项算作完成。若紧邻的已选前组记录了 `release_after`，仍要求本组 `release_before` 与其一致；第一组不假定存在前组。各组内部的 release 身份、切换、回滚和清理断言不变。可以用不同的真实 soga 二进制和不同的输出目录分别运行显式辅助文件十组与默认辅助文件两组，每次均由 `input_sha256.soga` 绑定实际输入；一个子集成功不代表另外的子集或其他构建已通过。
+`status.json.selected_cases` 和最终 stdout 的 `selected_cases` 记录完整选项；`cases` 保留实际已执行记录，失败后不会把剩余选项算作完成。若紧邻的已选前组记录了 `release_after`，仍要求本组 `release_before` 与其一致；第一组不假定存在前组。各组内部的 release 身份、切换、回滚和清理断言不变。可以用不同的真实 soga 二进制和不同的输出目录分别运行原显式辅助文件十组、默认辅助文件两组及新增非空路由/DNS两组，每次均由 `input_sha256.soga` 绑定实际输入；一个子集成功不代表另外的子集或其他构建已通过。新增场景不改写历史版本的十二组验收记录。
 
 以下参数只供开发验收时启动合成旧soga服务，**不是一键迁移或soo运行的要求**，不在发布安装器中提供，也不要求用户填写。
 
@@ -26,9 +28,9 @@ python3 -B "$REPO/tests/deploy/migrate_auto_acceptance.py" \
 
 来源文件仅以 `input_sha256.source_license_config` 的 SHA256 记入状态，结束时再次核验。只复制该字段至私有合成 `soga.conf`，不复制来源面板 URL、密钥或其他配置，目标 soo 配置及模板均不得含 `soga_key`，转换记录须为 `remove_source_license`。原始值和 JSON 转义值在 CLI stdout/stderr 落盘前、转换回执及状态读取时检查，发现泄漏以固定类别失败，不把值输出。该参数只用于已经许可的测试，不提供授权或绕过许可证验证。合成源配置及核心原配置备份会包含授权码，必须留在测试机私有目录；外层采集归档必须排除这些内容，并另行检查其他成员不含授权码。夹具不修改来源配置或许可证。
 
-包中必须包含 `soo`、`soo-migrate.py`、`soo-migrate-auto.py`、`manifest.json`、`SHA256SUMS`。入口校验与发布渠道的归档身份核验分开，后者由外层执行。夹具不下载软件。合成旧配置显式关闭 `auto_update` 和 `geo_update_enable`，允许 HTTP 回环面板。前十组 VMess 指定 `vmess_auth_mode=aead`，另有 SSR；最后两组都使用 VMess，省略该字段以验证默认值转换。每组两个独立面板都使用节点 42，A 源单元启用，B 源单元禁用但运行。核心夹具写出的 `unused-template.conf` 仅是本地对照，自动入口不会接收人工 mapping 或目标配置。
+包中必须包含 `soo`、`soo-migrate.py`、`soo-migrate-auto.py`、`manifest.json`、`SHA256SUMS`。入口校验与发布渠道的归档身份核验分开，后者由外层执行。夹具不下载软件。合成旧配置显式关闭 `auto_update` 和 `geo_update_enable`，允许 HTTP 回环面板。除 `normal_defaults_success`、`normal_defaults_failure` 外，每组各有一个 VMess 和 SSR 实例，VMess 指定 `vmess_auth_mode=aead`；这两个默认配置组都使用 VMess，省略该字段以验证默认值转换。每组两个独立面板都使用节点 42，A 源单元启用，B 源单元禁用但运行。核心夹具写出的 `unused-template.conf` 仅是本地对照，自动入口不会接收人工 mapping 或目标配置。
 
-最后两组使用 `check_interval=60`、`submit_interval=60`，要求测试机已存在 `/etc/soga/blockList`、`/etc/soga/whiteList`、`/etc/soga/routes.toml`、`/etc/soga/dns.yml`，文件为 root:root 0644 的普通单链接文件，只有 UTF-8 注释和空行。测试只读这些既有文件，绝不创建、改写或删除它们。开始前、快照/备份检查及结束清理都核对 SHA256、字节数、权限、属主、设备及 inode。父目录必须 root 所有且不可由组或其他用户写入。若现场条件不符，整组拒绝执行，不替换现场文件。冻结计划须保留每项真实默认路径与文件指纹，以及同一个 soga 二进制对应的帮助输出摘要和一次有记录的帮助核验。
+`normal_defaults_success`、`normal_defaults_failure` 使用 `check_interval=60`、`submit_interval=60`，要求测试机已存在 `/etc/soga/blockList`、`/etc/soga/whiteList`、`/etc/soga/routes.toml`、`/etc/soga/dns.yml`，文件为 root:root 0644 的普通单链接文件，只有 UTF-8 注释和空行。测试只读这些既有文件，绝不创建、改写或删除它们。开始前、快照/备份检查及结束清理都核对 SHA256、字节数、权限、属主、设备及 inode。父目录必须 root 所有且不可由组或其他用户写入。若现场条件不符，整组拒绝执行，不替换现场文件。冻结计划须保留每项真实默认路径与文件指纹，以及同一个 soga 二进制对应的帮助输出摘要和一次有记录的帮助核验。
 
 ## 顺序和判据
 
@@ -46,8 +48,14 @@ python3 -B "$REPO/tests/deploy/migrate_auto_acceptance.py" \
 | `environment_declaration_removed` | SSR 文件中为节点 43 和错误合成密钥，原进程使用环境中的节点 42 和正确值。仅删除节点环境声明，保留密钥与测试机器元数据，再执行 daemon-reload。确认新声明与原进程不一致，要求 `source_environment_declaration_mismatch`，拒绝前后均能正常回显。 |
 | `normal_defaults_success` | 双 VMess 的源 argv 只含 `-c`，读取上述真实默认辅助文件，保留 NSS 排序。源 BT=true、门槛30、可选 PROXY=true、Redis=false；省略 VMess 认证模式、域名嗅探和随机间隔，日志显式 false，使用已确认的空数据库/非TLS模板及默认DNS缓存字段。自动迁移成功，核完整目标配置保留门槛、BT 延期和四项运行差异、真实回显，再显式回滚。 |
 | `normal_defaults_failure` | 与上一组相同的独立双 VMess 配置；仅在 A 已就绪、B 旧服务已停且新进程发起节点请求时返回一次 503。通过 B 实例身份触发，不按协议名判断。核自动回滚顺序 B→A、原配置与默认辅助文件不变、账本保留及原业务恢复；重复提交须拒绝已存在的账本。 |
+| `network_files_success` | 两源通过显式 `-r`、`-d` 读取私有非空路由/DNS文件。完成自动切换及显式回滚，在 `before`、`migrated`、`restored` 三阶段分别核两协议的原IP直连、域名重定向及规则DNS解析。核原资源、冻结输入、安装资源字节一致，目标配置保留DNS字段及严格路由标记，原服务恢复且账本身份不变。 |
+| `network_files_cold_failure` | 使用同样的非空路由/DNS资源。先由本次运行回执绑定交易、计划摘要和冻结目标配置，再确认 VMess 已就绪、SSR 旧服务已停，在SSR新进程首次节点请求返回一次503。要求退出1、`rolled_back`、SSR→VMess恢复，无回滚错误；切换前与恢复后均通过三类TCP探测，冻结和安装资源保持，重试以 `ledger_already_exists` 拒绝。 |
 
-各组使用新实例、端口和目录。预检拒绝组在拒绝前后验证原业务，冷失败组在切换前和恢复后验证原业务，成功切换组在切换前、切换后和恢复后分别验证两实例。每次探测用独立 Mihomo 通过同一 SOCKS TCP 会话校验 32 和 65,536 字节两次完整回显及序号。根据实际记录统计次数。SSR 同时验证 TCP、UDP 监听属于预期进程，业务验证仅覆盖 TCP。最后两组的 PROXY 检查是保留可选配置并验证不带头的直连，不宣称已验证 PROXY 头载荷。无公网、UDP 载荷、跨机 Redis、生产扣量或无缝保留原连接的结论。
+各组使用新实例、端口和目录。预检拒绝组在拒绝前后验证原业务，冷失败组在切换前和恢复后验证原业务，成功切换组在切换前、切换后和恢复后分别验证两实例。每实例每阶段启动独立 Mihomo，普通组建立一个 SOCKS TCP 会话；非空路由/DNS组在同一 Mihomo PID 下顺序建立原IP、路由域名、DNS域名三个会话。每会话校验 32 和 65,536 字节两次完整回显及序号。会话分别写入 `probes`，载荷写入 `probes[].echoes[]`，应按实际记录汇总会话、回显及字节数，不能将三条probe算成三个独立客户端。SSR 同时验证 TCP、UDP 监听属于预期进程，代理业务验证仅覆盖 TCP。默认配置两组的 PROXY 检查是保留可选配置并验证不带头的直连，不宣称已验证 PROXY 头载荷。无公网、UDP代理载荷、跨机 Redis、生产扣量或无缝保留原连接的结论。
+
+非空路由/DNS组的路由先以 `domain:route.example.test` 重定向到独立回显端，再以最后一条 `*` 规则直连；两条规则均显式 `health_check=false`。路由探测请求原目标端口，但连接身份必须只出现在重定向端；DNS域名探测必须仍到原目标端。DNS文件的 `domain:dns.example.test` 指向独立回环UDP解析器，另设不同的 `default_dns` 解析器，配置保留 `dns_strategy=ipv4_only`、`dns_cache_time=10`。每阶段、协议和本组随机标识组成不同的 `.example.test` 域名，经 SOCKS ATYP=3 交给代理。DNS判据是group解析器收到该域名A查询、default解析器未收到同域请求；这不证明默认DNS成功回退，也不验证缓存到期、TCP/DoT/DoH上游或UDP代理转发。
+
+资源判据覆盖 `soo_routes`、`soo_dns_rules` 的源绝对路径、`copied_files` 摘要/字节数、冻结副本及安装副本。冻结文件须为root:root 0600，安装文件须为root及交易账号组的0640普通单链接文件。目标配置以计划中的 `target_config_sha256` 绑定，只允许增加 `soo_soga_route_compatibility=true` 并将已复制资源路径改为同目录文件名，其余输入字段必须相同；同时核 `source-network.conf` 的 `source_network_sha256`。Geo原加载路径未由此夹具证明，这两组不加载或验证Geo；下述helper中的合成Geo字节仅覆盖复制、冻结与安装身份。场景表是待执行判据，是否通过以对应发布包的实际回执为准。
 
 `runtime_changes` 与 BT 延期分开核验：`random_interval_range/use_fixed_intervals`、`log_file_dir/use_systemd_journal`、`vmess_auth_mode/require_aead_clients`、`domain_sniff/omit_inactive_sniffing`。逐实例转换记录、私有运行状态和公开结果必须一致，公开数组按字段排序去重，`--status` 不得丢项。SSR 实例没有 VMess 认证项，整批含 VMess 时聚合为四项。它们披露运行差异，不证明旧随机调度、自定义日志、MD5认证或实际嗅探功能被实现。新默认服务组显式 `log_file_dir=false`，避免 soga 在测试时写默认日志目录；缺省日志转换仅由下述模块测试覆盖。
 
@@ -100,4 +108,4 @@ python3 -I -B "$REPO/tests/deploy/test_migration_network.py" \
 
 查看 `status.json`、每组的 `result.json`、`attempt.json`、`cli-*.stdout` 和 `cli-*.stderr`。已提交的控制单元需同时具备匹配的请求、完成回执、退出码、空控制组及 `--status` 结果。查询自身退出 0 与迁移成功分开核对。保留核心交易初始状态与手动切换后的状态快照。所选全部组完成、输入摘要不变、清理无误才会返回 0 和 `valid=true`。第一处未符合预期的结果即停止，失败目录不得重用。
 
-单次命令等待上限 900 秒，超时后终止前台观察器或向独立核心发送 SIGTERM，并额外等待最多 360 秒收集输出。清理前每个新控制单元另有 360 秒等待完成回执和空控制组。仍不能确认时记录 `defer_units` 并交由外层复核，不抢停处于切换中的服务。正常清理只释放已核实本组身份的控制单元，停止本组测试实例、客户端和面板，删除夹具创建的旧服务单元文件。保留新实例禁用状态及其文件、release、账本、账号、运行目录和交易备份。所有结果目录应保持 root 私有。
+单次命令等待上限 900 秒，超时后终止前台观察器或向独立核心发送 SIGTERM，并额外等待最多 360 秒收集输出。清理前每个新控制单元另有 360 秒等待完成回执和空控制组。仍不能确认时记录 `defer_units` 并交由外层复核，不抢停处于切换中的服务。正常清理只释放已核实本组身份的控制单元，停止本组测试实例、客户端和面板，关闭本组回显端及DNS解析器，删除夹具创建的旧服务单元文件。网络夹具另记录 `network_cleanup`，关闭异常计入清理失败；控制器未静止时也只关闭夹具资源，不争抢服务切换。保留新实例禁用状态及其文件、release、账本、账号、运行目录和交易备份。所有结果目录应保持 root 私有。
