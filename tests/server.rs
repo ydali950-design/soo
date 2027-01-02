@@ -100,6 +100,7 @@ impl Fixture {
             inbound: RwLock::new(Arc::new(soo::inbound::Inbound::trojan())),
             replays: Default::default(),
             distributed,
+            tcp_distributed: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -111,6 +112,7 @@ impl Fixture {
             certificate: cert,
             private_key: key,
             max_connections: 32,
+            user_tcp_limit: 0,
             handshake_timeout_secs: if state.distributed.is_some() { 30 } else { 1 },
             connect_timeout_secs: 1,
             idle_timeout_secs: idle,

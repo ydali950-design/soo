@@ -57,6 +57,7 @@ async fn independent_client_tcp_and_udp_with_pinned_test_certificate() {
         inbound: RwLock::new(Arc::new(soo::inbound::Inbound::trojan())),
         replays: Default::default(),
         distributed: None,
+        tcp_distributed: None,
     });
     let config = ServerConfig {
         listen: address,
@@ -65,6 +66,7 @@ async fn independent_client_tcp_and_udp_with_pinned_test_certificate() {
         certificate: cert_path,
         private_key: key_path,
         max_connections: 16,
+        user_tcp_limit: 0,
         handshake_timeout_secs: 5,
         connect_timeout_secs: 5,
         idle_timeout_secs: 10,

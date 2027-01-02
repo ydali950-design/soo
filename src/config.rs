@@ -18,6 +18,7 @@ pub struct Config {
     pub state: StateConfig,
     pub routes: Option<PathBuf>,
     pub distributed: Option<DistributedConfig>,
+    pub tcp_distributed: Option<TcpDistributedConfig>,
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +56,8 @@ pub struct ServerConfig {
     pub private_key: PathBuf,
     #[serde(default = "connections")]
     pub max_connections: usize,
+    #[serde(default)]
+    pub user_tcp_limit: u32,
     #[serde(default = "ten")]
     pub handshake_timeout_secs: u64,
     #[serde(default = "ten")]
@@ -92,6 +95,24 @@ pub struct DistributedConfig {
     pub ip_limit: bool,
     #[serde(default = "yes")]
     pub speed_limit: bool,
+}
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TcpDistributedConfig {
+    #[serde(default)]
+    pub url_env: String,
+    #[serde(skip)]
+    pub url: Option<String>,
+    // Soga groups TCP limits by Redis database, independent of panel URL/node.
+    #[serde(default = "tcp_namespace")]
+    pub namespace: String,
+    #[serde(default = "lease_seconds")]
+    pub lease_secs: u64,
+    #[serde(default = "redis_timeout")]
+    pub timeout_secs: u64,
+}
+fn tcp_namespace() -> String {
+    "shared".into()
 }
 fn lease_seconds() -> u64 {
     30
@@ -218,6 +239,20 @@ impl Config {
             return Err(Error::Config);
         }
         if let Some(d) = &self.distributed
+            && (!valid_secret_source(&d.url, &d.url_env)
+                || d.namespace.is_empty()
+                || d.namespace.len() > 64
+                || !d
+                    .namespace
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+                || !(10..=120).contains(&d.lease_secs)
+                || !(1..=10).contains(&d.timeout_secs)
+                || d.timeout_secs * 3 >= d.lease_secs)
+        {
+            return Err(Error::Config);
+        }
+        if let Some(d) = &self.tcp_distributed
             && (!valid_secret_source(&d.url, &d.url_env)
                 || d.namespace.is_empty()
                 || d.namespace.len() > 64

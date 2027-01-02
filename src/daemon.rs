@@ -217,6 +217,28 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<(), Stri
     } else {
         None
     };
+    let tcp_distributed = if let Some(configured) = config
+        .tcp_distributed
+        .as_ref()
+        .filter(|_| config.server.user_tcp_limit != 0)
+    {
+        let url = match &configured.url {
+            Some(url) => url.clone(),
+            None => std::env::var(&configured.url_env)
+                .map_err(|_| "tcp_distributed_url_missing".to_string())?,
+        };
+        Some(
+            crate::distributed::Coordinator::new_tcp(
+                &url,
+                &configured.namespace,
+                Duration::from_secs(configured.lease_secs),
+                Duration::from_secs(configured.timeout_secs),
+            )
+            .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
     let state = Arc::new(ServerState {
         users: users.clone(),
         meter: meter.clone(),
@@ -234,6 +256,7 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> Result<(), Stri
         inbound: RwLock::new(inbound),
         replays,
         distributed,
+        tcp_distributed,
     });
     let revisions = Revisions::load(&config, &state).map_err(|e| e.to_string())?;
     let listeners = server::Listeners::bind(server_config.listen, server_config.protocol)

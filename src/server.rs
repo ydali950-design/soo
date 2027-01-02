@@ -42,6 +42,7 @@ pub struct ServerState {
     pub inbound: RwLock<Arc<Inbound>>,
     pub replays: ReplayCaches,
     pub distributed: Option<SharedLimits>,
+    pub tcp_distributed: Option<crate::distributed::Coordinator>,
 }
 #[derive(Clone)]
 pub struct SharedLimits {
@@ -273,7 +274,12 @@ async fn connection(
                     .map_err(|_| Error::Protocol)?;
                 let mut tls = tls;
                 let request = protocol::read_request(&mut tls).await?;
-                let lease = reserve(&state, &request.credential, source.ip())?;
+                let lease = reserve_tcp(
+                    &state,
+                    &request.credential,
+                    source.ip(),
+                    config.user_tcp_limit,
+                )?;
                 Ok::<_, Error>((
                     Channel::Tcp(Box::new(tls)),
                     request.destination,
@@ -285,7 +291,7 @@ async fn connection(
             (Kind::Vmess(auth), InboundProtocol::Vmess) => {
                 let session = crate::vmess::accept(socket, auth).await?;
                 let credential = inbound.credential(session.user_id)?;
-                let lease = reserve(&state, credential, source.ip())?;
+                let lease = reserve_tcp(&state, credential, source.ip(), config.user_tcp_limit)?;
                 Ok((
                     session.channel,
                     session.destination,
@@ -297,7 +303,7 @@ async fn connection(
             (Kind::Ssr(auth), InboundProtocol::Ssr) => {
                 let session = crate::ssr::accept(socket, auth).await?;
                 let credential = inbound.credential(session.user_id)?;
-                let lease = reserve(&state, credential, source.ip())?;
+                let lease = reserve_tcp(&state, credential, source.ip(), config.user_tcp_limit)?;
                 Ok((
                     session.channel,
                     session.destination,
@@ -317,7 +323,15 @@ async fn connection(
     .map_err(|_| Error::Timeout)??;
     // Redis has its own bounded admission deadline. A slow coordinator must not
     // consume the client's protocol handshake budget or prevent local fallback.
-    lease.distributed = distributed_lease(&state, &lease).await?;
+    // Independent quotas run concurrently so the combined admission has one
+    // coordinator deadline, rather than stacking two network waits. If either
+    // rejects, dropping both futures/leases releases the other reservation.
+    let (shared, tcp) = tokio::try_join!(
+        distributed_lease(&state, &lease),
+        tcp_distributed_lease(&state, &lease, config.user_tcp_limit),
+    )?;
+    lease.distributed = shared;
+    lease.tcp_distributed = tcp;
     lease.distributed_speed_limit = state.distributed.as_ref().is_some_and(|v| v.speed_limit);
     lease.admit()?;
     let activity = Activity::new();
@@ -375,7 +389,7 @@ async fn connection(
     let shared_cancel = shared_cancel(&lease);
     let result = tokio::select! { biased;
         _=lease.user.cancel.cancelled()=>Err(Error::Revoked),
-        _=shared_cancel.cancelled()=>Err(Error::Revoked),
+        _=shared_cancel=>Err(Error::Revoked),
         _=activity.expired(session_idle_timeout(&config, transport))=>Err(Error::Timeout),
         result=transfer=>result,
     };
@@ -384,12 +398,44 @@ async fn connection(
     result
 }
 
-fn shared_cancel(lease: &Lease) -> CancellationToken {
-    lease
-        .distributed
-        .as_ref()
-        .map(|v| v.cancel_token())
-        .unwrap_or_default()
+async fn shared_cancel(lease: &Lease) {
+    async fn cancelled(lease: Option<&crate::distributed::DistributedLease>) {
+        match lease {
+            Some(lease) => lease.cancel_token().cancelled().await,
+            None => std::future::pending::<()>().await,
+        }
+    }
+    tokio::select! {
+        _ = cancelled(lease.distributed.as_ref()) => {},
+        _ = cancelled(lease.tcp_distributed.as_ref()) => {},
+    }
+}
+
+fn reserve_tcp(
+    state: &ServerState,
+    credential: &str,
+    source: IpAddr,
+    max_tcp: u32,
+) -> Result<Lease, Error> {
+    let max_connections = state.distributed.as_ref().map_or(0, |v| v.max_connections);
+    state
+        .users
+        .reserve_tcp_limited(credential, source, max_connections, max_tcp)
+}
+
+async fn tcp_distributed_lease(
+    state: &ServerState,
+    lease: &Lease,
+    max_tcp: u32,
+) -> Result<Option<crate::distributed::DistributedLease>, Error> {
+    let Some(coordinator) = state.tcp_distributed.as_ref().filter(|_| max_tcp != 0) else {
+        return Ok(None);
+    };
+    tokio::select! { biased;
+        _ = lease.user.cancel.cancelled() => Err(Error::Revoked),
+        result = coordinator.acquire_with_ip_tracking(lease.user.policy.id, lease.source, 0, max_tcp, 0.0, false)
+            => result.map(Some).map_err(Error::from),
+    }
 }
 
 fn reserve(state: &ServerState, credential: &str, source: IpAddr) -> Result<Lease, Error> {
@@ -954,7 +1000,7 @@ async fn ssr_datagrams(
                         let shared_cancel = shared_cancel(&lease);
                         let result = tokio::select! { biased;
                             _=lease.user.cancel.cancelled()=>Err(Error::Revoked),
-                            _=shared_cancel.cancelled()=>Err(Error::Revoked),
+                            _=shared_cancel=>Err(Error::Revoked),
                             _=activity.expired(session_idle_timeout(&config, Transport::Udp))=>Err(Error::Timeout),
                             result=udp(DatagramInput::Queued(receive), DatagramOutput::Ssr(socket, peer, auth),
                                 &config, &state, &lease, &activity, budget)=>result,

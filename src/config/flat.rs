@@ -1,6 +1,6 @@
 use super::{
     Config, DistributedConfig, PanelConfig, ProxyProtocolConfig, ProxyProtocolMode, ServerConfig,
-    StateConfig,
+    StateConfig, TcpDistributedConfig,
 };
 use crate::{Error, model::InboundProtocol};
 use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
@@ -56,6 +56,11 @@ const KEYS: &[&str] = &[
     "redis_tls",
     "conn_limit_expiry",
     "redis_tcp_limit_enable",
+    "redis_tcp_limit_addr",
+    "redis_tcp_limit_password",
+    "redis_tcp_limit_db",
+    "redis_tcp_limit_tls",
+    "user_tcp_limit",
     "soo_redis_url_env",
     "soo_redis_namespace",
     "soo_redis_timeout_secs",
@@ -67,7 +72,6 @@ const UNSUPPORTED: &[&str] = &[
     "forbidden_bit_torrent",
     "submit_traffic_min_traffic",
     "redis_speed_limit_sync_interval",
-    "user_tcp_limit",
     "user_conn_limit",
     "user_speed_limit",
     "node_speed_limit",
@@ -300,6 +304,7 @@ pub(super) fn parse(text: &str) -> Result<Config, Error> {
             certificate,
             private_key,
             max_connections: f.number("soo_max_connections", 4096, 1, 65536)? as usize,
+            user_tcp_limit: f.number("user_tcp_limit", 0, 0, u32::MAX as u64)? as u32,
             handshake_timeout_secs: f.number("soo_handshake_timeout_secs", 10, 1, 60)?,
             connect_timeout_secs: f.number("soo_connect_timeout_secs", 10, 1, 60)?,
             idle_timeout_secs: f.number("tcp_timeout", 120, 0, 10080)? * 60,
@@ -322,6 +327,7 @@ pub(super) fn parse(text: &str) -> Result<Config, Error> {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from),
         distributed: redis(&f)?,
+        tcp_distributed: tcp_redis(&f)?,
     };
     if !f.has("soo_state_database") {
         config.state.database = automatic_database(&config.scope())
@@ -370,6 +376,13 @@ const SPEED: RedisKeys = RedisKeys {
     password: "redis_speed_limit_password",
     db: "redis_speed_limit_db",
     tls: "redis_speed_limit_tls",
+};
+const TCP: RedisKeys = RedisKeys {
+    enable: "redis_tcp_limit_enable",
+    addr: "redis_tcp_limit_addr",
+    password: "redis_tcp_limit_password",
+    db: "redis_tcp_limit_db",
+    tls: "redis_tcp_limit_tls",
 };
 struct RedisGroup {
     enabled: bool,
@@ -425,9 +438,6 @@ impl RedisKeys {
 }
 
 fn redis(f: &Fields<'_>) -> Result<Option<DistributedConfig>, Error> {
-    if f.boolean("redis_tcp_limit_enable", false)? {
-        return Err(f.error("redis_tcp_limit_enable", "unsupported"));
-    }
     // All supplied fields are validated, including disabled and superseded groups.
     let old = OLD_IP.read(f)?;
     let new = NEW_IP.read(f)?;
@@ -500,6 +510,21 @@ fn redis(f: &Fields<'_>) -> Result<Option<DistributedConfig>, Error> {
     }))
 }
 
+fn tcp_redis(f: &Fields<'_>) -> Result<Option<TcpDistributedConfig>, Error> {
+    let group = TCP.read(f)?;
+    if !group.enabled {
+        return Ok(None);
+    }
+    let url = group.url.ok_or_else(|| f.error(TCP.addr, "required"))?;
+    Ok(Some(TcpDistributedConfig {
+        url: Some(url),
+        url_env: String::new(),
+        namespace: super::tcp_namespace(),
+        lease_secs: super::lease_seconds(),
+        timeout_secs: super::redis_timeout(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,6 +542,36 @@ mod tests {
         let rendered = error.to_string();
         assert!(rendered.contains(&format!("field={field}")), "{rendered}");
         assert!(rendered.contains(&format!("reason={reason}")), "{rendered}");
+    }
+
+    #[test]
+    fn tcp_limit_has_independent_redis_service_and_database_group() {
+        let local = config("user_tcp_limit=9\n");
+        assert_eq!(local.server.user_tcp_limit, 9);
+        assert!(local.tcp_distributed.is_none());
+        let first = config(
+            "user_tcp_limit=9\nredis_tcp_limit_enable=true\nredis_tcp_limit_addr=localhost:6381\nredis_tcp_limit_password=x%25y@z\nredis_tcp_limit_db=3\nredis_tcp_limit_tls=true\nredis_ip_limit_enable=true\nredis_ip_limit_addr=localhost:6380\nsoo_redis_namespace=panel-one\n",
+        );
+        let tcp = first.tcp_distributed.unwrap();
+        let url = redis::Client::open(tcp.url.unwrap()).unwrap();
+        assert_eq!(url.get_connection_info().redis_settings().db(), 3);
+        assert_eq!(tcp.namespace, "shared");
+        assert_ne!(first.distributed.unwrap().namespace, tcp.namespace);
+        let second = config("redis_tcp_limit_enable=true\nredis_tcp_limit_addr=localhost:6381\n");
+        assert_eq!(second.tcp_distributed.unwrap().namespace, tcp.namespace);
+        for value in ["-1", "", "1.5", "4294967296"] {
+            assert!(parse(&format!("{BASE}user_tcp_limit={value}\n")).is_err());
+        }
+        rejected(
+            "redis_tcp_limit_enable=false\nredis_tcp_limit_tls=yes\n",
+            "redis_tcp_limit_tls",
+            "expected_boolean",
+        );
+        rejected(
+            "redis_tcp_limit_enable=true\nredis_tcp_limit_addr=localhost\n",
+            "redis_tcp_limit_addr",
+            "expected_host_port",
+        );
     }
 
     #[test]
@@ -750,8 +805,8 @@ mod tests {
         );
         rejected(
             "redis_tcp_limit_enable=true\n",
-            "redis_tcp_limit_enable",
-            "unsupported",
+            "redis_tcp_limit_addr",
+            "required",
         );
     }
 
